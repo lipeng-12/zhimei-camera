@@ -36,7 +36,12 @@ class TimerManager {
             seconds > MAX_SECONDS -> MAX_SECONDS
             else -> seconds
         }
-        Log.d(TAG, "倒计时设置为: ${getDisplayText()}")
+        if (seconds > MAX_SECONDS || seconds < TIMER_OFF) {
+            Log.w(TAG, "倒计时输入越界: 请求 $seconds 秒，已校正为 ${getDisplayText()} " +
+                    "(合法范围 $MIN_SECONDS~$MAX_SECONDS)")
+        } else {
+            Log.d(TAG, "倒计时设置为: ${getDisplayText()}")
+        }
     }
 
     /**
@@ -59,6 +64,7 @@ class TimerManager {
      */
     fun start(callback: TimerCallback) {
         if (currentDuration == TIMER_OFF) {
+            Log.d(TAG, "倒计时处于关闭状态，直接触发拍摄回调")
             callback.onFinish()
             return
         }
@@ -70,20 +76,25 @@ class TimerManager {
             override fun onTick(millisUntilFinished: Long) {
                 val seconds = (millisUntilFinished / 1000).toInt() + 1
                 isRunning = true
+                Log.v(TAG, "倒计时 tick: 剩余 ${millisUntilFinished}ms（显示 $seconds 秒）")
                 callback.onTick(seconds)
             }
 
             override fun onFinish() {
                 isRunning = false
+                Log.d(TAG, "倒计时正常结束（总时长 ${durationMs}ms）")
                 callback.onFinish()
             }
         }.start()
 
         isRunning = true
-        Log.d(TAG, "倒计时开始: ${currentDuration}秒")
+        Log.i(TAG, "倒计时开始: ${currentDuration}秒")
     }
 
     fun cancel() {
+        if (isRunning || countDownTimer != null) {
+            Log.d(TAG, "倒计时取消: 原定 ${getDisplayText()}")
+        }
         countDownTimer?.cancel()
         countDownTimer = null
         isRunning = false
@@ -95,5 +106,8 @@ class TimerManager {
         return if (currentDuration == TIMER_OFF) "关闭" else "${currentDuration}秒"
     }
 
-    fun release() { cancel() }
+    fun release() {
+        Log.d(TAG, "释放倒计时资源: 当前状态=${getDisplayText()}, 运行中=$isRunning")
+        cancel()
+    }
 }

@@ -7,6 +7,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.util.AttributeSet
+import android.util.Log
 import android.view.View
 import com.zhimei.camera.R
 
@@ -15,6 +16,10 @@ class CompositionOverlay @JvmOverloads constructor(
     attrs: AttributeSet? = null,
     defStyleAttr: Int = 0
 ) : View(context, attrs, defStyleAttr) {
+
+    companion object {
+        private const val TAG = "CompositionOverlay"
+    }
 
     /**
      * 构图类型枚举 - 共12种
@@ -101,6 +106,16 @@ class CompositionOverlay @JvmOverloads constructor(
     }
 
     private val arrowPath = Path()
+
+    /**
+     * 尺寸变化时记录一次。
+     * 注意：只在布局变化时记录，不在 onDraw 内打日志 —— onDraw 每帧都会被调用，
+     * 在其中输出日志会严重刷屏并拖慢渲染。
+     */
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        Log.d(TAG, "构图层尺寸变化: ${oldw}x$oldh → ${w}x$h, 当前构图=${compositionType.displayName}")
+    }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
@@ -323,20 +338,47 @@ class CompositionOverlay @JvmOverloads constructor(
 
     // ===== 公开方法 =====
 
-    fun toggleVisibility() { isVisible = !isVisible; invalidate() }
+    fun toggleVisibility() {
+        isVisible = !isVisible
+        Log.d(TAG, "构图层可见性切换: isVisible=$isVisible")
+        invalidate()
+    }
 
-    fun setCompositionType(type: CompositionType) { compositionType = type; invalidate() }
+    fun setCompositionType(type: CompositionType) {
+        if (compositionType == type) return
+        Log.i(TAG, "构图类型切换: ${compositionType.displayName} → ${type.displayName}")
+        compositionType = type
+        invalidate()
+    }
 
     fun getCompositionType(): CompositionType = compositionType
 
-    fun setGuideInfo(text: String?, tip: String?) { guideText = text; tipText = tip; invalidate() }
+    fun setGuideInfo(text: String?, tip: String?) {
+        if (guideText == text && tipText == tip) return
+        Log.d(TAG, "构图引导文案更新: 主=\"${text ?: ""}\", 副=\"${tip ?: ""}\"")
+        guideText = text
+        tipText = tip
+        invalidate()
+    }
 
     fun setGuideArrow(startX: Float, startY: Float, endX: Float, endY: Float) {
         arrowStartX = startX; arrowStartY = startY; arrowEndX = endX; arrowEndY = endY
-        showArrow = true; invalidate()
+        showArrow = true
+        Log.d(TAG, "显示引导箭头: ($startX, $startY) → ($endX, $endY)")
+        invalidate()
     }
 
-    fun hideGuideArrow() { showArrow = false; invalidate() }
+    fun hideGuideArrow() {
+        if (!showArrow) return
+        Log.d(TAG, "隐藏引导箭头")
+        showArrow = false
+        invalidate()
+    }
 
-    fun setVisible(visible: Boolean) { isVisible = visible; invalidate() }
+    fun setVisible(visible: Boolean) {
+        if (isVisible == visible) return
+        Log.d(TAG, "构图层可见性设置: $isVisible → $visible")
+        isVisible = visible
+        invalidate()
+    }
 }

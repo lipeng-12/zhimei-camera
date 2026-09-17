@@ -5,6 +5,8 @@ import android.graphics.Canvas
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
+import android.os.SystemClock
+import android.util.Log
 
 /**
  * 图像调节器
@@ -27,6 +29,8 @@ import android.graphics.Paint
  */
 object ImageAdjuster {
 
+    private const val TAG = "ImageAdjuster"
+
     /** 锐化强度上限系数（amount = ±20 时对应的权重） */
     private const val MAX_SHARPEN_WEIGHT = 0.6f
 
@@ -40,10 +44,13 @@ object ImageAdjuster {
         whiteBalance: ParameterManager.WhiteBalance,
         sharpness: Int
     ): Boolean {
-        return saturation != 0 ||
+        val visible = saturation != 0 ||
                 contrast != 0 ||
                 sharpness != 0 ||
                 whiteBalance != ParameterManager.WhiteBalance.AUTO
+        Log.v(TAG, "参数可见性判定: 饱和度=$saturation 对比度=$contrast 白平衡=${whiteBalance.displayName} " +
+                "锐度=$sharpness → ${if (visible) "需要处理" else "全部默认，跳过"}")
+        return visible
     }
 
     /**
@@ -58,14 +65,30 @@ object ImageAdjuster {
         whiteBalance: ParameterManager.WhiteBalance,
         sharpness: Int
     ): Bitmap {
+        val startedAt = SystemClock.elapsedRealtime()
+        Log.d(TAG, "开始图像调节: 输入 ${source.width}x${source.height}, 饱和度=$saturation, " +
+                "对比度=$contrast, 白平衡=${whiteBalance.displayName}, 锐度=$sharpness")
+
+        // 白平衡 / 饱和度 / 对比度 合成一个 ColorMatrix，一次绘制完成
+        val matrixStartedAt = SystemClock.elapsedRealtime()
         var bitmap = applyColorMatrix(source, buildColorMatrix(saturation, contrast, whiteBalance))
+        Log.d(TAG, "色彩矩阵应用完成: ${bitmap.width}x${bitmap.height}, " +
+                "耗时=${SystemClock.elapsedRealtime() - matrixStartedAt}ms")
+
         if (sharpness != 0) {
+            val sharpenStartedAt = SystemClock.elapsedRealtime()
             val sharpened = applySharpen(bitmap, sharpness)
             if (sharpened !== bitmap) {
                 bitmap.recycle()
             }
             bitmap = sharpened
+            Log.d(TAG, "锐化完成: ${bitmap.width}x${bitmap.height}, " +
+                    "耗时=${SystemClock.elapsedRealtime() - sharpenStartedAt}ms")
+        } else {
+            Log.d(TAG, "锐化跳过: 强度为 0")
         }
+
+        Log.d(TAG, "图像调节结束: 总耗时=${SystemClock.elapsedRealtime() - startedAt}ms")
         return bitmap
     }
 
@@ -77,20 +100,29 @@ object ImageAdjuster {
         whiteBalance: ParameterManager.WhiteBalance
     ): ColorMatrix {
         val result = ColorMatrix() // 单位阵
+        val applied = mutableListOf<String>()
 
         val wb = whiteBalanceMatrix(whiteBalance)
-        if (wb != null) result.postConcat(wb)
+        if (wb != null) {
+            result.postConcat(wb)
+            applied.add("白平衡(${whiteBalance.displayName})")
+        }
 
         if (saturation != 0) {
             // -20 → 0.8（降饱和），+20 → 1.2（增饱和）
-            val satMatrix = ColorMatrix().apply { setSaturation(1f + saturation / 100f) }
+            val scale = 1f + saturation / 100f
+            val satMatrix = ColorMatrix().apply { setSaturation(scale) }
             result.postConcat(satMatrix)
+            applied.add("饱和度(x${"%.2f".format(scale)})")
         }
 
         if (contrast != 0) {
+            val scale = 1f + contrast / 100f // -20 → 0.8，+20 → 1.2
             result.postConcat(contrastMatrix(contrast))
+            applied.add("对比度(x${"%.2f".format(scale)})")
         }
 
+        Log.v(TAG, "合成 ColorMatrix: ${if (applied.isEmpty()) "无（单位阵）" else applied.joinToString(" + ")}")
         return result
     }
 
@@ -147,6 +179,8 @@ object ImageAdjuster {
             colorFilter = ColorMatrixColorFilter(matrix)
         }
         canvas.drawBitmap(source, 0f, 0f, paint)
+        Log.v(TAG, "ColorMatrix 绘制到新位图: ${source.width}x${source.height}, " +
+                "结果 ${result.byteCount / 1024}KB")
         return result
     }
 
@@ -166,11 +200,19 @@ object ImageAdjuster {
     private fun applySharpen(source: Bitmap, amount: Int): Bitmap {
         val w = source.width
         val h = source.height
-        if (w < 3 || h < 3) return source
+        if (w < 3 || h < 3) {
+            Log.w(TAG, "锐化跳过: 尺寸过小无法卷积 (${w}x$h)")
+            return source
+        }
 
         val k = amount / 20f * MAX_SHARPEN_WEIGHT // -0.6 ~ +0.6
         val centerWeight = 1f + 4f * k
         val sideWeight = -k
+
+        // 内存说明：此处刻意不做整图 IntArray（4000x3000 的两份整图数组约 96MB），
+        // 仅滚动缓存 3 行，实际峰值内存约 3 行 × 4 字节
+        Log.d(TAG, "开始锐化: ${w}x$h, amount=$amount, k=${"%.3f".format(k)}, " +
+                "滚动缓冲约 ${w * 4 * 4 / 1024}KB（未整图分配）")
 
         val result = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
 
@@ -233,6 +275,7 @@ object ImageAdjuster {
         source.getPixels(outRow, 0, w, 0, h - 1, w, 1)
         result.setPixels(outRow, 0, w, 0, h - 1, w, 1)
 
+        Log.v(TAG, "锐化像素处理完成: 输出 ${result.width}x${result.height}")
         return result
     }
 

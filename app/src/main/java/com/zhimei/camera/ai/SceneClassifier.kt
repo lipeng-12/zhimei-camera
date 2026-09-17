@@ -7,6 +7,7 @@ import android.graphics.ImageFormat
 import android.graphics.Matrix
 import android.graphics.Rect
 import android.graphics.YuvImage
+import android.os.SystemClock
 import android.util.Log
 import androidx.camera.core.ImageProxy
 import org.tensorflow.lite.Interpreter
@@ -51,6 +52,9 @@ class SceneClassifier(private val context: Context) {
     private var gpuDelegate: GpuDelegate? = null
     private val labels = listOf("风景", "建筑", "人像", "静物", "美食")
     private var isModelLoaded = false
+
+    /** 降级模式提示只打印一次，避免每帧刷屏 */
+    private var mockModeWarned = false
 
     // ImageNet类别到场景的映射表
     // 风景类：山脉、湖泊、海滩、森林等
@@ -395,11 +399,15 @@ class SceneClassifier(private val context: Context) {
      * 初始化分类器
      */
     fun initialize(): Boolean {
+        val startedAt = SystemClock.elapsedRealtime()
+        Log.i(TAG, "初始化场景分类器: 模型=$MODEL_FILE, 输入=${INPUT_SIZE}x${INPUT_SIZE}x$PIXEL_SIZE, " +
+                "置信度阈值=$CONFIDENCE_THRESHOLD")
         return try {
             // 加载模型文件
             val modelBuffer = loadModelFile()
             if (modelBuffer == null) {
-                Log.w(TAG, "模型文件未找到，启用模拟模式")
+                Log.w(TAG, "模型文件 $MODEL_FILE 未找到，降级为“不识别”模式：" +
+                        "所有帧都会返回 UNKNOWN。排查请确认 app/src/main/assets/ 下已放入模型")
                 isModelLoaded = false
                 return true // 返回true，使用模拟模式
             }
@@ -414,10 +422,12 @@ class SceneClassifier(private val context: Context) {
             // 创建解释器
             interpreter = Interpreter(modelBuffer, options)
             isModelLoaded = true
-            Log.d(TAG, "场景分类器初始化成功（真实模型）")
+            Log.i(TAG, "场景分类器初始化成功（真实模型）: GPU 代理 + 4 线程, " +
+                    "耗时=${SystemClock.elapsedRealtime() - startedAt}ms")
             true
         } catch (e: Exception) {
-            Log.e(TAG, "场景分类器初始化失败，启用模拟模式", e)
+            Log.e(TAG, "场景分类器初始化失败，降级为不识别模式" +
+                    "（耗时=${SystemClock.elapsedRealtime() - startedAt}ms）", e)
             isModelLoaded = false
             true // 返回true，使用模拟模式
         }
@@ -433,9 +443,11 @@ class SceneClassifier(private val context: Context) {
             val fileChannel = inputStream.channel
             val startOffset = fileDescriptor.startOffset
             val declaredLength = fileDescriptor.declaredLength
-            fileChannel.map(FileChannel.MapMode.READ_ONLY, startOffset, declaredLength)
+            val buffer = fileChannel.map(FileChannel.MapMode.READ_ONLY, startOffset, declaredLength)
+            Log.d(TAG, "模型文件映射成功: $MODEL_FILE, ${declaredLength / 1024}KB")
+            buffer
         } catch (e: Exception) {
-            Log.e(TAG, "加载模型文件失败: ${e.message}")
+            Log.e(TAG, "加载模型文件失败 ($MODEL_FILE): ${e.message}")
             null
         }
     }
@@ -444,11 +456,13 @@ class SceneClassifier(private val context: Context) {
      * 分析ImageProxy图像
      */
     fun analyzeImage(imageProxy: ImageProxy): SceneResult? {
+        val startedAt = SystemClock.elapsedRealtime()
         return try {
             // 将ImageProxy转换为Bitmap
             val bitmap = imageProxyToBitmap(imageProxy)
             if (bitmap == null) {
-                Log.e(TAG, "图像转换失败")
+                Log.e(TAG, "图像转换失败: ${imageProxy.width}x${imageProxy.height}, " +
+                        "planes=${imageProxy.planes.size}")
                 return null
             }
 
@@ -456,11 +470,17 @@ class SceneClassifier(private val context: Context) {
             val result = classifyImage(bitmap)
 
             // 释放bitmap
-            bitmap.recycle()
+            if (!bitmap.isRecycled) bitmap.recycle()
 
+            val resultText = if (result == null) {
+                "null"
+            } else {
+                "${result.sceneType.displayName}(${result.getConfidencePercent()}%)"
+            }
+            Log.v(TAG, "单帧分析结束: 耗时=${SystemClock.elapsedRealtime() - startedAt}ms, 结果=$resultText")
             result
         } catch (e: Exception) {
-            Log.e(TAG, "图像分析失败", e)
+            Log.e(TAG, "图像分析失败（耗时=${SystemClock.elapsedRealtime() - startedAt}ms）", e)
             null
         }
     }
@@ -472,11 +492,13 @@ class SceneClassifier(private val context: Context) {
         return try {
             val planes = imageProxy.planes
             if (planes.isEmpty()) {
-                Log.e(TAG, "ImageProxy没有planes")
+                Log.e(TAG, "ImageProxy没有planes，无法转换")
                 return null
             }
 
             val rotationDegrees = imageProxy.imageInfo.rotationDegrees
+            Log.v(TAG, "ImageProxy 转 Bitmap: ${imageProxy.width}x${imageProxy.height}, " +
+                    "planes=${planes.size}, rotation=$rotationDegrees")
 
             // 单 plane（JPEG 格式）直接解码
             // 与 MainActivity.imageProxyToBitmap 保持一致，避免数组越界
@@ -508,11 +530,16 @@ class SceneClassifier(private val context: Context) {
                 yuvImage.compressToJpeg(Rect(0, 0, imageProxy.width, imageProxy.height), 100, out)
                 val imageBytes = out.toByteArray()
 
-                val bitmap = BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size) ?: return null
+                val bitmap = BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size)
+                if (bitmap == null) {
+                    Log.e(TAG, "NV21→JPEG→Bitmap 解码失败: ${imageBytes.size} 字节")
+                    return null
+                }
+                Log.v(TAG, "YUV 三 plane 转码完成: ${bitmap.width}x${bitmap.height}")
                 return rotateBitmap(bitmap, rotationDegrees)
             }
 
-            Log.e(TAG, "不支持的planes数量: ${planes.size}")
+            Log.e(TAG, "不支持的planes数量: ${planes.size}（无法转换为位图）")
             null
         } catch (e: Exception) {
             Log.e(TAG, "ImageProxy转换失败", e)
@@ -526,18 +553,25 @@ class SceneClassifier(private val context: Context) {
     private fun rotateBitmap(bitmap: Bitmap, rotationDegrees: Int): Bitmap {
         if (rotationDegrees == 0) return bitmap
         val matrix = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
-        return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        // 已知差异（见开发日志 T9）：此处入参 bitmap 未回收，每帧会留下一个待 GC 的大位图。
+        // MainActivity.imageProxyToBitmap 中的同名方法已按需回收，本类尚未同步。
+        Log.v(TAG, "旋转矫正 ${rotationDegrees}°: ${bitmap.width}x${bitmap.height} → " +
+                "${rotated.width}x${rotated.height}（源位图未回收，交由 GC）")
+        return rotated
     }
 
     /**
      * 对Bitmap进行分类
      */
     private fun classifyImage(bitmap: Bitmap): SceneResult? {
+        val startedAt = SystemClock.elapsedRealtime()
         return try {
             // 如果模型未加载，使用模拟模式
             if (!isModelLoaded) {
                 return simulateClassification()
             }
+            Log.v(TAG, "开始分类: 输入 ${bitmap.width}x${bitmap.height}, 将缩放至 ${INPUT_SIZE}x${INPUT_SIZE}")
 
             // 调整图像大小
             val resizedBitmap = Bitmap.createScaledBitmap(bitmap, INPUT_SIZE, INPUT_SIZE, true)
@@ -560,7 +594,14 @@ class SceneClassifier(private val context: Context) {
             val outputBuffer = Array(1) { FloatArray(1000) }
 
             // 运行推理
-            interpreter?.run(inputBuffer, outputBuffer)
+            val interpreterRef = interpreter
+            if (interpreterRef == null) {
+                Log.w(TAG, "interpreter 为空（可能已被 close 释放），跳过本次推理")
+                return SceneResult(SceneType.UNKNOWN, 0f)
+            }
+            val inferenceStartedAt = SystemClock.elapsedRealtime()
+            interpreterRef.run(inputBuffer, outputBuffer)
+            val inferenceMs = SystemClock.elapsedRealtime() - inferenceStartedAt
 
             // 获取结果
             val results = outputBuffer[0]
@@ -585,17 +626,19 @@ class SceneClassifier(private val context: Context) {
             val maxSceneIndex = sceneScores.indices.maxByOrNull { sceneScores[it] } ?: -1
             val confidence = sceneScores[maxSceneIndex]
 
-            Log.d(TAG, "场景识别结果: ${labels[maxSceneIndex]} (${(confidence * 100).toInt()}%)")
-            Log.d(TAG, "Top5类别: ${top5Indices.map { "${imagenetLabels[it]}(${(results[it] * 100).toInt()}%)" }}")
+            Log.d(TAG, "场景识别结果: ${labels[maxSceneIndex]} (${(confidence * 100).toInt()}%), " +
+                    "推理耗时=${inferenceMs}ms, 分类总耗时=${SystemClock.elapsedRealtime() - startedAt}ms")
+            Log.v(TAG, "Top5类别: ${top5Indices.map { "${imagenetLabels[it]}(${(results[it] * 100).toInt()}%)" }}")
 
             if (maxSceneIndex >= 0 && confidence >= CONFIDENCE_THRESHOLD) {
                 val sceneType = SceneType.fromIndex(maxSceneIndex)
                 SceneResult(sceneType, confidence)
             } else {
+                Log.d(TAG, "最高置信度 $confidence 低于阈值 $CONFIDENCE_THRESHOLD，判定为未知场景")
                 SceneResult(SceneType.UNKNOWN, confidence)
             }
         } catch (e: Exception) {
-            Log.e(TAG, "图像分类失败", e)
+            Log.e(TAG, "图像分类失败（耗时=${SystemClock.elapsedRealtime() - startedAt}ms）", e)
             null
         }
     }
@@ -614,6 +657,12 @@ class SceneClassifier(private val context: Context) {
      * 不会干扰用户手动调节。接入真实 .tflite 模型后本分支不再触发。
      */
     private fun simulateClassification(): SceneResult {
+        if (!mockModeWarned) {
+            mockModeWarned = true
+            Log.w(TAG, "未加载 $MODEL_FILE，场景识别处于降级模式：所有帧均返回 UNKNOWN，" +
+                    "不会产生任何场景结论，下游也不会套用任何场景参数（这是预期行为，不是故障）")
+        }
+        Log.v(TAG, "降级模式返回: UNKNOWN")
         return SceneResult(SceneType.UNKNOWN, 0f)
     }
 

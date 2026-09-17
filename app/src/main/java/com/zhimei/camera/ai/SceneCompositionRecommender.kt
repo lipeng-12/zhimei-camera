@@ -1,5 +1,6 @@
 package com.zhimei.camera.ai
 
+import android.util.Log
 import com.zhimei.camera.ui.CompositionOverlay
 
 /**
@@ -7,6 +8,10 @@ import com.zhimei.camera.ui.CompositionOverlay
  * 每种场景提供多种构图方案，按推荐度排序
  */
 class SceneCompositionRecommender {
+
+    companion object {
+        private const val TAG = "SceneCompositionRec"
+    }
 
     data class CompositionRecommendation(
         val compositionType: CompositionOverlay.CompositionType,
@@ -20,7 +25,7 @@ class SceneCompositionRecommender {
      * 根据场景返回多种构图推荐（按推荐度排序，第一个是最推荐的）
      */
     fun recommendAll(sceneType: SceneType): List<CompositionRecommendation> {
-        return when (sceneType) {
+        val list = when (sceneType) {
             SceneType.LANDSCAPE -> listOf(
                 CompositionRecommendation(
                     CompositionOverlay.CompositionType.GOLDEN_RATIO,
@@ -235,19 +240,26 @@ class SceneCompositionRecommender {
                 )
             )
         }
+        Log.d(TAG, "场景 ${sceneType.displayName} 推荐 ${list.size} 种构图, " +
+                "首选=${list.first().compositionType.displayName}(${list.first().styleName})")
+        return list
     }
 
     /**
      * 获取当前场景的首选推荐
      */
     fun recommend(sceneType: SceneType): CompositionRecommendation {
-        return recommendAll(sceneType).first()
+        val best = recommendAll(sceneType).first()
+        Log.v(TAG, "首选推荐: ${best.compositionType.displayName} — \"${best.guideText}\"")
+        return best
     }
 
     /**
      * 获取所有构图类型列表
      */
     fun getAllCompositionTypes(): List<Pair<CompositionOverlay.CompositionType, String>> {
-        return CompositionOverlay.CompositionType.values().map { it to it.displayName }
+        val all = CompositionOverlay.CompositionType.values().map { it to it.displayName }
+        Log.d(TAG, "可用构图类型 ${all.size} 种")
+        return all
     }
 }

@@ -8,6 +8,7 @@ import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
+import android.os.SystemClock
 import android.util.Log
 
 /**
@@ -42,7 +43,14 @@ class BeautyProcessor {
         settings: BeautySettings,
         faceBounds: Rect? = null
     ): Bitmap {
-        if (!settings.isEnabled) return original
+        if (!settings.isEnabled) {
+            Log.v(TAG, "美颜跳过: 磨皮/美白/瘦脸均为 0 档")
+            return original
+        }
+
+        val startedAt = SystemClock.elapsedRealtime()
+        Log.d(TAG, "开始美颜: 输入 ${original.width}x${original.height}, 参数=${getSettingsDescription(settings)}, " +
+                "faceBounds=${faceBounds ?: "未提供（全图处理）"}")
 
         val result = original.copy(Bitmap.Config.ARGB_8888, true)
         val canvas = Canvas(result)
@@ -61,9 +69,13 @@ class BeautyProcessor {
         // 真正的瘦脸需要网格变形算法，这里用缩放模拟
         if (settings.slimLevel > 0 && faceBounds != null) {
             // 瘦脸需要更复杂的实现，这里预留接口
-            Log.d(TAG, "瘦脸效果等级: ${settings.slimLevel}（需要网格变形算法）")
+            Log.w(TAG, "瘦脸未生效: 档位=${settings.slimLevel}，需要网格变形算法（当前为预留接口）")
+        } else if (settings.slimLevel > 0) {
+            Log.w(TAG, "瘦脸未生效: 档位=${settings.slimLevel}，但未提供人脸区域（faceBounds 为空）")
         }
 
+        Log.d(TAG, "美颜完成: 输出 ${result.width}x${result.height} (${result.byteCount / 1024}KB), " +
+                "总耗时=${SystemClock.elapsedRealtime() - startedAt}ms")
         return result
     }
 
@@ -79,13 +91,26 @@ class BeautyProcessor {
             else -> 0
         }
 
-        if (radius <= 0) return
+        if (radius <= 0) {
+            Log.d(TAG, "磨皮跳过: 档位=$level 对应模糊半径为 0")
+            return
+        }
 
         // 简化的均值模糊：对区域内每个像素取周围像素的平均值
         val pixels = IntArray(bitmap.width * bitmap.height)
         bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
 
         val tempPixels = pixels.copyOf()
+
+        // 内存提示：此处为整图 IntArray × 2（原图 + 副本）。
+        // 4000x3000 的照片约需 48MB × 2 = 96MB，低内存机型存在 OOM 风险。
+        // ImageAdjuster 的锐化已改为滚动 3 行缓冲，本方法尚未同步改造（见开发日志）。
+        val bufferKb = bitmap.width.toLong() * bitmap.height * 4 * 2 / 1024
+        Log.d(TAG, "磨皮开始: 档位=$level, 半径=$radius, 处理区域=$region, " +
+                "整图缓冲约 ${bufferKb}KB (${bitmap.width}x${bitmap.height})")
+        if (bufferKb > 32 * 1024) {
+            Log.w(TAG, "磨皮内存占用偏高（约 ${bufferKb / 1024}MB），大图连拍时存在 OOM 风险")
+        }
 
         for (y in (region.top + radius).coerceAtLeast(radius) until (region.bottom - radius).coerceAtMost(bitmap.height - radius)) {
             for (x in (region.left + radius).coerceAtLeast(radius) until (region.right - radius).coerceAtMost(bitmap.width - radius)) {
@@ -119,6 +144,7 @@ class BeautyProcessor {
         }
 
         bitmap.setPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+        Log.v(TAG, "磨皮完成: ${bitmap.width}x${bitmap.height}, 档位=$level")
     }
 
     /**
@@ -131,7 +157,12 @@ class BeautyProcessor {
             else -> 0f
         }
 
-        if (brightness <= 0f) return
+        if (brightness <= 0f) {
+            Log.d(TAG, "美白跳过: 档位=$level")
+            return
+        }
+        Log.d(TAG, "美白开始: 档位=$level, 亮度增量=$brightness, " +
+                "区域=${faceBounds ?: "全图 (${canvas.width}x${canvas.height})"}")
 
         // 使用颜色矩阵提高亮度
         val colorMatrix = ColorMatrix(floatArrayOf(
@@ -160,6 +191,7 @@ class BeautyProcessor {
         tempCanvas.drawColor(Color.argb(paint.alpha, 255, 255, 255))
         canvas.drawBitmap(tempBitmap, null, rect, paint)
         tempBitmap.recycle()
+        Log.v(TAG, "美白完成: 叠加 alpha=${paint.alpha}, 临时位图 ${canvas.width}x${canvas.height} 已回收")
     }
 
     /**

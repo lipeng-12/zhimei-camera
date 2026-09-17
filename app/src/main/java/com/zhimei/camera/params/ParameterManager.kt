@@ -91,6 +91,9 @@ class ParameterManager {
     fun applySceneParams(camera: Camera?, sceneType: SceneType) {
         val params = getParamsForScene(sceneType)
         currentParams = params
+        Log.i(TAG, "应用场景参数: ${sceneType.displayName} → 曝光=${params.exposureCompensation}, " +
+                "饱和度=${params.saturation}, 对比度=${params.contrast}, 锐度=${params.sharpness}, " +
+                "白平衡=${params.whiteBalance.displayName}, 对焦=${params.focusMode.displayName}")
         applyToCamera(camera)
     }
 
@@ -98,16 +101,20 @@ class ParameterManager {
      * 将当前参数应用到相机硬件
      */
     private fun applyToCamera(camera: Camera?) {
-        camera ?: return
+        if (camera == null) {
+            Log.w(TAG, "相机尚未就绪，曝光参数未下发到硬件（仅保存在内存中，下次下发时生效）")
+            return
+        }
         try {
             // 曝光补偿
             val exposure = manualExposure ?: currentParams.exposureCompensation
             val range = camera.cameraInfo.exposureState.exposureCompensationRange
             val clamped = exposure.coerceIn(range.lower, range.upper)
             camera.cameraControl.setExposureCompensationIndex(clamped)
-            Log.d(TAG, "曝光补偿: $clamped")
+            Log.d(TAG, "曝光补偿下发: 目标=$exposure, 实际=$clamped " +
+                    "(硬件范围 ${range.lower}~${range.upper}, 来源=${if (manualExposure != null) "手动" else "场景"})")
         } catch (e: Exception) {
-            Log.e(TAG, "应用参数失败", e)
+            Log.e(TAG, "应用相机参数失败 (曝光目标=$currentParams.exposureCompensation)", e)
         }
     }
 
@@ -115,25 +122,31 @@ class ParameterManager {
 
     fun setManualExposure(value: Int, camera: Camera?) {
         manualExposure = value
+        Log.d(TAG, "手动曝光设为 $value（硬件可调，立即下发）")
         applyToCamera(camera)
     }
 
     fun setManualSaturation(value: Int) {
         manualSaturation = value.coerceIn(-20, 20)
+        Log.d(TAG, "手动饱和度设为 $manualSaturation（拍照时由 ImageAdjuster 应用，预览画面不变）")
     }
 
     fun setManualContrast(value: Int) {
         manualContrast = value.coerceIn(-20, 20)
+        Log.d(TAG, "手动对比度设为 $manualContrast（拍照时由 ImageAdjuster 应用，预览画面不变）")
     }
 
     fun setManualSharpness(value: Int) {
         manualSharpness = value.coerceIn(-20, 20)
+        Log.d(TAG, "手动锐度设为 $manualSharpness（拍照时由 ImageAdjuster 卷积应用，预览画面不变）")
     }
 
     fun setManualWhiteBalance(wb: WhiteBalance, camera: Camera?) {
         manualWhiteBalance = wb
-        // CameraX 不直接控制白平衡，需要 Camera2 互操作
-        Log.d(TAG, "白平衡设置为: ${wb.displayName}")
+        // CameraX 不直接控制白平衡，需要 Camera2 互操作；
+        // 当前实现改为拍照时由 ImageAdjuster 以 ColorMatrix 通道增益应用
+        Log.i(TAG, "手动白平衡设为 ${wb.displayName}" +
+                "（CameraX 无硬件白平衡能力，相机绑定=${camera != null}，将在拍照时以色彩矩阵应用）")
     }
 
     // ===== 获取当前值 =====
@@ -149,6 +162,9 @@ class ParameterManager {
      * 清除手动覆盖，恢复场景自动参数
      */
     fun clearManualOverrides() {
+        Log.i(TAG, "清除全部手动覆盖，恢复场景自动参数: 曝光=$manualExposure, 饱和度=$manualSaturation, " +
+                "对比度=$manualContrast, 锐度=$manualSharpness, " +
+                "白平衡=${manualWhiteBalance?.displayName ?: "null"}")
         manualExposure = null
         manualSaturation = null
         manualContrast = null

@@ -6,11 +6,17 @@ import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
+import android.os.SystemClock
+import android.util.Log
 
 /**
  * 滤镜处理器 - 通过ColorMatrix实现热门滤镜效果
  */
 class FilterProcessor {
+
+    companion object {
+        private const val TAG = "FilterProcessor"
+    }
 
     /** 滤镜类型 */
     enum class FilterType(val displayName: String, val iconRes: String) {
@@ -30,15 +36,27 @@ class FilterProcessor {
      * 应用滤镜到Bitmap
      */
     fun applyFilter(bitmap: Bitmap, filterType: FilterType): Bitmap {
-        if (filterType == FilterType.NONE) return bitmap
+        if (filterType == FilterType.NONE) {
+            Log.v(TAG, "滤镜跳过: 原图（不做处理）")
+            return bitmap
+        }
 
+        val startedAt = SystemClock.elapsedRealtime()
+        Log.d(TAG, "应用滤镜 ${filterType.displayName}: 输入 ${bitmap.width}x${bitmap.height}, " +
+                "源位图已回收=${bitmap.isRecycled}")
         val result = bitmap.copy(Bitmap.Config.ARGB_8888, true)
+        if (result == null) {
+            Log.e(TAG, "滤镜拷贝位图失败，返回原图: ${filterType.displayName}")
+            return bitmap
+        }
         val canvas = Canvas(result)
         val paint = Paint().apply {
             isAntiAlias = true
             colorFilter = ColorMatrixColorFilter(getColorMatrix(filterType))
         }
         canvas.drawBitmap(result, 0f, 0f, paint)
+        Log.d(TAG, "滤镜 ${filterType.displayName} 完成: 输出 ${result.width}x${result.height} " +
+                "(${result.byteCount / 1024}KB), 耗时=${SystemClock.elapsedRealtime() - startedAt}ms")
         return result
     }
 
@@ -126,5 +144,9 @@ class FilterProcessor {
     /**
      * 获取所有滤镜列表
      */
-    fun getAllFilters(): List<FilterType> = FilterType.values().toList()
+    fun getAllFilters(): List<FilterType> {
+        val all = FilterType.values().toList()
+        Log.d(TAG, "可用滤镜 ${all.size} 种: ${all.joinToString { it.displayName }}")
+        return all
+    }
 }

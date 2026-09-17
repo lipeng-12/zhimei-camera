@@ -114,21 +114,28 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        Log.i(TAG, "onCreate: 智美相机启动 (SDK=${Build.VERSION.SDK_INT}, 采样间隔=${ANALYSIS_INTERVAL_MS}ms)")
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
         cameraExecutor = Executors.newSingleThreadExecutor()
 
+        // 场景分类器：assets 下无 .tflite 时会自动降级为"不识别"模式（返回 UNKNOWN）
         sceneClassifier = SceneClassifier(this)
-        sceneClassifier?.initialize()
+        val classifierReady = sceneClassifier?.initialize() ?: false
+        Log.i(TAG, "场景分类器初始化结果: ${if (classifierReady) "就绪" else "失败"}")
 
-        if (allPermissionsGranted()) {
+        val permissionGranted = allPermissionsGranted()
+        Log.d(TAG, "相机权限状态: ${if (permissionGranted) "已授权" else "未授权，发起申请"}")
+        if (permissionGranted) {
             startCamera()
         } else {
             ActivityCompat.requestPermissions(this, REQUIRED_PERMISSIONS, REQUEST_CODE_PERMISSIONS)
         }
 
         setupUI()
+        Log.i(TAG, "onCreate 完成: 初始构图=${compositionTypes[currentCompositionIndex].displayName}, " +
+                "初始滤镜=${currentFilter.displayName}, 倒计时=${timerManager.getDisplayText()}")
     }
 
     // ===== UI初始化 =====
@@ -146,6 +153,7 @@ class MainActivity : AppCompatActivity() {
         binding.btnSwitchCamera.setOnClickListener {
             lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK)
                 CameraSelector.LENS_FACING_FRONT else CameraSelector.LENS_FACING_BACK
+            Log.i(TAG, "切换摄像头 → ${if (lensFacing == CameraSelector.LENS_FACING_BACK) "后置" else "前置"}")
             startCamera()
         }
 
@@ -153,6 +161,7 @@ class MainActivity : AppCompatActivity() {
         binding.btnComposition.setOnClickListener {
             currentCompositionIndex = (currentCompositionIndex + 1) % compositionTypes.size
             val type = compositionTypes[currentCompositionIndex]
+            Log.d(TAG, "构图切换 → ${type.displayName} (索引 $currentCompositionIndex/${compositionTypes.size - 1})")
             binding.compositionOverlay.setCompositionType(type)
             binding.compositionOverlay.setGuideInfo(null, null)
             binding.compositionOverlay.hideGuideArrow()
@@ -201,17 +210,28 @@ class MainActivity : AppCompatActivity() {
             isBeautyEnabled = true
             binding.beautyDialog.visibility = View.GONE
             binding.beautyControls.visibility = View.VISIBLE
+            Log.i(TAG, "美颜开启: ${beautyProcessor.getSettingsDescription(beautySettings)}")
         }
         binding.btnBeautyOff.setOnClickListener {
             isBeautyEnabled = false
             binding.beautyDialog.visibility = View.GONE
             binding.beautyControls.visibility = View.GONE
             beautySettings = BeautyProcessor.BeautySettings()
+            Log.i(TAG, "美颜关闭，参数已重置为默认值（磨皮/美白/瘦脸均归零）")
         }
 
-        binding.seekSmooth.setOnSeekBarChangeListener(createBeautyListener { beautySettings = beautySettings.copy(smoothLevel = it) })
-        binding.seekWhiten.setOnSeekBarChangeListener(createBeautyListener { beautySettings = beautySettings.copy(whitenLevel = it) })
-        binding.seekSlim.setOnSeekBarChangeListener(createBeautyListener { beautySettings = beautySettings.copy(slimLevel = it) })
+        binding.seekSmooth.setOnSeekBarChangeListener(createBeautyListener {
+            beautySettings = beautySettings.copy(smoothLevel = it)
+            Log.d(TAG, "磨皮档位设为 $it → 当前美颜: ${beautyProcessor.getSettingsDescription(beautySettings)}")
+        })
+        binding.seekWhiten.setOnSeekBarChangeListener(createBeautyListener {
+            beautySettings = beautySettings.copy(whitenLevel = it)
+            Log.d(TAG, "美白档位设为 $it → 当前美颜: ${beautyProcessor.getSettingsDescription(beautySettings)}")
+        })
+        binding.seekSlim.setOnSeekBarChangeListener(createBeautyListener {
+            beautySettings = beautySettings.copy(slimLevel = it)
+            Log.d(TAG, "瘦脸档位设为 $it → 当前美颜: ${beautyProcessor.getSettingsDescription(beautySettings)}")
+        })
 
         // 相册 - 查看最近拍摄的照片
         binding.btnGallery.setOnClickListener {
@@ -220,6 +240,9 @@ class MainActivity : AppCompatActivity() {
 
         // 初始化滤镜选择面板
         setupFilterChips()
+
+        Log.d(TAG, "UI 初始化完成: 滤镜 ${filterProcessor.getAllFilters().size} 项, " +
+                "构图 ${compositionTypes.size} 种, 美颜面板隐藏=${binding.beautyDialog.visibility != View.VISIBLE}")
     }
 
     private fun createBeautyListener(onChange: (Int) -> Unit): SeekBar.OnSeekBarChangeListener {
@@ -250,6 +273,7 @@ class MainActivity : AppCompatActivity() {
                 setPadding(16, 8, 16, 8)
                 setOnClickListener {
                     currentFilter = filterType
+                    Log.i(TAG, "选择滤镜: ${filterType.iconRes} ${filterType.displayName}")
                     Toast.makeText(this@MainActivity, filterType.displayName, Toast.LENGTH_SHORT).show()
                     // 更新选中状态
                     updateFilterSelection()
@@ -317,9 +341,11 @@ class MainActivity : AppCompatActivity() {
     // ===== 相机启动 =====
 
     private fun startCamera() {
+        Log.i(TAG, "startCamera: 请求相机 (lensFacing=${if (lensFacing == CameraSelector.LENS_FACING_BACK) "后置" else "前置"})")
         val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
         cameraProviderFuture.addListener({
             cameraProvider = cameraProviderFuture.get()
+            Log.d(TAG, "CameraProvider 就绪，准备绑定 Preview / ImageCapture / ImageAnalysis (16:9)")
 
             // 设置PreviewView的实现模式 - 使用兼容模式确保画面正常
             binding.previewView.implementationMode = androidx.camera.view.PreviewView.ImplementationMode.COMPATIBLE
@@ -361,9 +387,11 @@ class MainActivity : AppCompatActivity() {
                 camera = cameraProvider?.bindToLifecycle(
                     this, cameraSelector, preview, imageCapture, imageAnalysis
                 )
-                Log.d(TAG, "相机启动成功")
+                Log.i(TAG, "相机启动成功: 曝光补偿范围=" +
+                        "${camera?.cameraInfo?.exposureState?.exposureCompensationRange}, " +
+                        "分析节流=${ANALYSIS_INTERVAL_MS}ms")
             } catch (e: Exception) {
-                Log.e(TAG, "相机启动失败", e)
+                Log.e(TAG, "相机启动失败 (lensFacing=$lensFacing)", e)
                 Toast.makeText(this, "相机启动失败", Toast.LENGTH_SHORT).show()
             }
         }, ContextCompat.getMainExecutor(this))
@@ -376,6 +404,9 @@ class MainActivity : AppCompatActivity() {
         /** 上次执行分析的时间戳，用于节流 */
         private var lastAnalysisAt = 0L
 
+        /** 已实际执行分析的帧数（被节流丢弃的不计入），用于日志定位 */
+        private var analyzedFrames = 0
+
         /** 上次已下发参数的场景，用于避免重复下发 */
         private var lastAppliedScene: SceneType? = null
 
@@ -383,13 +414,26 @@ class MainActivity : AppCompatActivity() {
             try {
                 // ① 节流：未到采样间隔直接丢弃本帧
                 val now = SystemClock.elapsedRealtime()
-                if (now - lastAnalysisAt < ANALYSIS_INTERVAL_MS) {
+                val gap = now - lastAnalysisAt
+                if (gap < ANALYSIS_INTERVAL_MS) {
+                    // 最高频路径（约 30fps），仅在 verbose 级别记录，避免刷屏
+                    Log.v(TAG, "丢弃帧: 距上次分析 ${gap}ms < ${ANALYSIS_INTERVAL_MS}ms")
                     return
                 }
                 lastAnalysisAt = now
+                analyzedFrames++
 
                 // ② 分析
-                val result = sceneClassifier?.analyzeImage(imageProxy) ?: return
+                val startedAt = now
+                val result = sceneClassifier?.analyzeImage(imageProxy)
+                if (result == null) {
+                    Log.w(TAG, "第 $analyzedFrames 帧分析返回空结果（图像转换失败或推理异常）")
+                    return
+                }
+                Log.v(TAG, "分析第 $analyzedFrames 帧: ${imageProxy.width}x${imageProxy.height} " +
+                        "format=${imageProxy.format} rotation=${imageProxy.imageInfo.rotationDegrees} " +
+                        "耗时=${SystemClock.elapsedRealtime() - startedAt}ms → " +
+                        "${result.sceneType.displayName}(${result.getConfidencePercent()}%)")
 
                 updateSceneUI(result)
                 updateCompositionForScene(result.sceneType)
@@ -398,6 +442,8 @@ class MainActivity : AppCompatActivity() {
                 //    此前每帧都调 applySceneParams()，配合"随机场景"的模拟模式，
                 //    会导致曝光补偿每帧被改写成不同预设值，画面明显抖动
                 if (result.sceneType != lastAppliedScene) {
+                    Log.i(TAG, "场景变化: ${lastAppliedScene?.displayName ?: "(初始)"} → " +
+                            "${result.sceneType.displayName}，置信度=${result.getConfidencePercent()}%")
                     lastAppliedScene = result.sceneType
                     parameterManager.applySceneParams(camera, result.sceneType)
                 }
@@ -405,7 +451,7 @@ class MainActivity : AppCompatActivity() {
                 // 人脸检测暂时禁用（ML Kit在某些设备上会崩溃）
                 // TODO: 后续使用TensorFlow Lite替代ML Kit进行人脸检测
             } catch (e: Exception) {
-                Log.e(TAG, "图像分析失败", e)
+                Log.e(TAG, "图像分析失败（第 $analyzedFrames 帧）", e)
             } finally {
                 imageProxy.close()
             }
@@ -413,6 +459,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateSceneUI(result: SceneResult) {
+        Log.v(TAG, "刷新场景标签: ${result.getDisplayText()}")
         runOnUiThread { binding.chipScene.text = result.getDisplayText() }
     }
 
@@ -421,6 +468,8 @@ class MainActivity : AppCompatActivity() {
         if (sceneType != lastSceneType) {
             lastSceneType = sceneType
             val recommendation = compositionRecommender.recommend(sceneType)
+            Log.d(TAG, "构图提示更新: 场景=${sceneType.displayName} 风格=${recommendation.styleName} " +
+                    "引导=\"${recommendation.guideText}\"")
 
             runOnUiThread {
                 // 只显示提示文字，不改变构图线
@@ -433,7 +482,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun onCaptureClick() {
         // 去掉"正在拍照..."的提示：倒计时模式下这句话会误导用户以为已经拍了
-        if (timerManager.getCurrentDuration() == TimerManager.TIMER_OFF) {
+        val duration = timerManager.getCurrentDuration()
+        Log.d(TAG, "点击快门: 倒计时=${timerManager.getDisplayText()}")
+        if (duration == TimerManager.TIMER_OFF) {
             capturePhoto()
         } else {
             startCountdown()
@@ -441,60 +492,110 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startCountdown() {
+        Log.d(TAG, "启动倒计时: ${timerManager.getCurrentDuration()} 秒")
         binding.tvTimer.visibility = View.VISIBLE
         timerManager.start(object : TimerManager.TimerCallback {
             override fun onTick(secondsRemaining: Int) {
+                Log.v(TAG, "倒计时剩余 $secondsRemaining 秒")
                 runOnUiThread { binding.tvTimer.text = secondsRemaining.toString() }
             }
             override fun onFinish() {
+                Log.d(TAG, "倒计时结束，触发拍照")
                 runOnUiThread {
                     binding.tvTimer.visibility = View.GONE
                     capturePhoto()
                 }
             }
             override fun onCancel() {
+                Log.d(TAG, "倒计时被取消，不触发拍照")
                 runOnUiThread { binding.tvTimer.visibility = View.GONE }
             }
         })
     }
 
     private fun capturePhoto() {
-        val imageCapture = imageCapture ?: return
+        val imageCapture = imageCapture ?: run {
+            Log.w(TAG, "拍照被忽略: imageCapture 尚未就绪（相机可能未成功启动）")
+            return
+        }
         binding.btnCapture.isEnabled = false
+        Log.i(TAG, "开始拍照: 美颜=" +
+                "${if (isBeautyEnabled && beautySettings.isEnabled) beautyProcessor.getSettingsDescription(beautySettings) else "关闭"}, " +
+                "滤镜=${currentFilter.displayName}, 饱和度=${parameterManager.getCurrentSaturation()}, " +
+                "对比度=${parameterManager.getCurrentContrast()}, " +
+                "白平衡=${parameterManager.getCurrentWhiteBalance().displayName}, " +
+                "锐度=${parameterManager.getCurrentSharpness()}")
 
         imageCapture.takePicture(cameraExecutor,
             object : ImageCapture.OnImageCapturedCallback() {
                 override fun onCaptureSuccess(image: ImageProxy) {
+                    val pipelineStartedAt = SystemClock.elapsedRealtime()
                     try {
                         val source = imageProxyToBitmap(image)
-                        if (source != null) {
-                            var bitmap = source
-                            try {
-                                // 应用美颜
-                                if (isBeautyEnabled && beautySettings.isEnabled) {
-                                    bitmap = bitmap.transform { beautyProcessor.applyBeauty(it, beautySettings, lastFaceBounds) }
+                        if (source == null) {
+                            Log.w(TAG, "拍照成功但位图解码失败，放弃后续处理")
+                            return
+                        }
+                        Log.d(TAG, "拍照成功: 原始位图 ${source.width}x${source.height}, " +
+                                "format=${image.format}, rotation=${image.imageInfo.rotationDegrees}")
+
+                        var bitmap = source
+                        try {
+                            // 应用美颜
+                            if (isBeautyEnabled && beautySettings.isEnabled) {
+                                val beautyStartedAt = SystemClock.elapsedRealtime()
+                                bitmap = bitmap.transform {
+                                    beautyProcessor.applyBeauty(it, beautySettings, lastFaceBounds)
                                 }
-                                // 应用饱和度/对比度/白平衡/锐度
-                                // （此前这四个调节项只写进了 ParameterManager 的字段，从未落到画面上）
-                                val saturation = parameterManager.getCurrentSaturation()
-                                val contrast = parameterManager.getCurrentContrast()
-                                val whiteBalance = parameterManager.getCurrentWhiteBalance()
-                                val sharpness = parameterManager.getCurrentSharpness()
-                                if (ImageAdjuster.hasVisibleEffect(saturation, contrast, whiteBalance, sharpness)) {
-                                    bitmap = bitmap.transform { ImageAdjuster.apply(it, saturation, contrast, whiteBalance, sharpness) }
-                                }
-                                // 应用滤镜
-                                if (currentFilter != FilterProcessor.FilterType.NONE) {
-                                    bitmap = bitmap.transform { filterProcessor.applyFilter(it, currentFilter) }
-                                }
-                                saveBitmapToGallery(bitmap)
-                            } finally {
-                                // 中间位图已逐级回收，这里回收最后这张（已写入相册，不再需要）
-                                if (!bitmap.isRecycled) bitmap.recycle()
+                                Log.d(TAG, "① 美颜完成: ${beautyProcessor.getSettingsDescription(beautySettings)}, " +
+                                        "faceBounds=${lastFaceBounds ?: "全图"}, " +
+                                        "耗时=${SystemClock.elapsedRealtime() - beautyStartedAt}ms")
+                            } else {
+                                Log.d(TAG, "① 美颜跳过: isBeautyEnabled=$isBeautyEnabled, 档位=${beautySettings.smoothLevel}/" +
+                                        "${beautySettings.whitenLevel}/${beautySettings.slimLevel}")
                             }
+
+                            // 应用饱和度/对比度/白平衡/锐度
+                            // （此前这四个调节项只写进了 ParameterManager 的字段，从未落到画面上）
+                            val saturation = parameterManager.getCurrentSaturation()
+                            val contrast = parameterManager.getCurrentContrast()
+                            val whiteBalance = parameterManager.getCurrentWhiteBalance()
+                            val sharpness = parameterManager.getCurrentSharpness()
+                            if (ImageAdjuster.hasVisibleEffect(saturation, contrast, whiteBalance, sharpness)) {
+                                val adjustStartedAt = SystemClock.elapsedRealtime()
+                                bitmap = bitmap.transform {
+                                    ImageAdjuster.apply(it, saturation, contrast, whiteBalance, sharpness)
+                                }
+                                Log.d(TAG, "② 参数调节完成: 饱和度=$saturation 对比度=$contrast " +
+                                        "白平衡=${whiteBalance.displayName} 锐度=$sharpness, " +
+                                        "耗时=${SystemClock.elapsedRealtime() - adjustStartedAt}ms")
+                            } else {
+                                Log.d(TAG, "② 参数调节跳过: 四项均为默认值")
+                            }
+
+                            // 应用滤镜
+                            if (currentFilter != FilterProcessor.FilterType.NONE) {
+                                val filterStartedAt = SystemClock.elapsedRealtime()
+                                bitmap = bitmap.transform {
+                                    filterProcessor.applyFilter(it, currentFilter)
+                                }
+                                Log.d(TAG, "③ 滤镜完成: ${currentFilter.displayName}, " +
+                                        "耗时=${SystemClock.elapsedRealtime() - filterStartedAt}ms")
+                            } else {
+                                Log.d(TAG, "③ 滤镜跳过: 当前为原图")
+                            }
+
+                            saveBitmapToGallery(bitmap)
+                            Log.i(TAG, "拍照链路完成: 输出 ${bitmap.width}x${bitmap.height}, " +
+                                    "总耗时=${SystemClock.elapsedRealtime() - pipelineStartedAt}ms")
+                        } finally {
+                            // 中间位图已逐级回收，这里回收最后这张（已写入相册，不再需要）
+                            val wasRecycled = bitmap.isRecycled
+                            if (!wasRecycled) bitmap.recycle()
+                            Log.v(TAG, "末位图已回收（此前已回收=$wasRecycled）")
                         }
                     } catch (e: Exception) {
-                        Log.e(TAG, "处理拍照结果失败", e)
+                        Log.e(TAG, "处理拍照结果失败（已耗时=${SystemClock.elapsedRealtime() - pipelineStartedAt}ms）", e)
                         runOnUiThread { Toast.makeText(this@MainActivity, "拍照处理失败", Toast.LENGTH_SHORT).show() }
                     } finally {
                         image.close()
@@ -503,7 +604,7 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 override fun onError(exception: ImageCaptureException) {
-                    Log.e(TAG, "拍照失败", exception)
+                    Log.e(TAG, "拍照失败: 错误码=${exception.imageCaptureError}", exception)
                     runOnUiThread {
                         binding.btnCapture.isEnabled = true
                         Toast.makeText(this@MainActivity, "拍照失败", Toast.LENGTH_SHORT).show()
@@ -513,9 +614,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun saveBitmapToGallery(bitmap: Bitmap) {
+        val saveStartedAt = SystemClock.elapsedRealtime()
         try {
             val fileName = "ZM_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())}.jpg"
-            Log.d(TAG, "开始保存照片: $fileName")
+            Log.d(TAG, "开始保存照片: $fileName (${bitmap.width}x${bitmap.height}, " +
+                    "${bitmap.byteCount / 1024}KB, recycled=${bitmap.isRecycled})")
 
             val contentValues = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
@@ -535,21 +638,28 @@ class MainActivity : AppCompatActivity() {
                 lastPhotoUri = uri
 
                 val outputStream: OutputStream? = resolver.openOutputStream(uri)
-                outputStream?.use { bitmap.compress(Bitmap.CompressFormat.JPEG, 95, it) }
-                Log.d(TAG, "照片写入成功")
+                if (outputStream == null) {
+                    Log.e(TAG, "打开 MediaStore 输出流失败，照片未写入: $uri")
+                } else {
+                    outputStream.use { bitmap.compress(Bitmap.CompressFormat.JPEG, 95, it) }
+                    Log.d(TAG, "JPEG 压缩并写入成功: $fileName, " +
+                            "耗时=${SystemClock.elapsedRealtime() - saveStartedAt}ms")
+                }
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     contentValues.clear()
                     contentValues.put(MediaStore.Images.Media.IS_PENDING, 0)
-                    resolver.update(uri, contentValues, null, null)
+                    val updatedRows = resolver.update(uri, contentValues, null, null)
+                    Log.d(TAG, "清除 IS_PENDING: 影响行数=$updatedRows")
                 }
+                Log.i(TAG, "照片已保存到相册: $uri (总耗时=${SystemClock.elapsedRealtime() - saveStartedAt}ms)")
                 runOnUiThread { Toast.makeText(this, "照片已保存到相册", Toast.LENGTH_SHORT).show() }
             } else {
-                Log.e(TAG, "MediaStore URI为空")
+                Log.e(TAG, "MediaStore URI 为空，无法创建照片文件")
                 runOnUiThread { Toast.makeText(this, "保存失败：无法创建文件", Toast.LENGTH_SHORT).show() }
             }
         } catch (e: Exception) {
-            Log.e(TAG, "保存照片失败", e)
+            Log.e(TAG, "保存照片失败（已耗时=${SystemClock.elapsedRealtime() - saveStartedAt}ms）", e)
             runOnUiThread { Toast.makeText(this, "保存失败: ${e.message}", Toast.LENGTH_SHORT).show() }
         }
     }
@@ -561,9 +671,12 @@ class MainActivity : AppCompatActivity() {
             // 检查planes数量
             val planes = imageProxy.planes
             if (planes.isEmpty()) {
-                Log.e(TAG, "ImageProxy没有planes")
+                Log.e(TAG, "ImageProxy没有planes，无法转换")
                 return null
             }
+            Log.v(TAG, "ImageProxy 转 Bitmap: ${imageProxy.width}x${imageProxy.height}, " +
+                    "format=${imageProxy.format}, planes=${planes.size}, " +
+                    "rotation=${imageProxy.imageInfo.rotationDegrees}")
 
             // 如果只有1个plane（JPEG格式），直接解码
             if (planes.size == 1) {
@@ -571,6 +684,11 @@ class MainActivity : AppCompatActivity() {
                 val bytes = ByteArray(buffer.remaining())
                 buffer.get(bytes)
                 val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                if (bitmap == null) {
+                    Log.e(TAG, "JPEG 解码失败: ${bytes.size} 字节")
+                    return null
+                }
+                Log.d(TAG, "JPEG 单 plane 解码完成: ${bitmap.width}x${bitmap.height} (${bytes.size / 1024}KB)")
                 return rotateBitmap(bitmap, imageProxy.imageInfo.rotationDegrees)
             }
 
@@ -590,10 +708,15 @@ class MainActivity : AppCompatActivity() {
                 val out = ByteArrayOutputStream()
                 yuvImage.compressToJpeg(Rect(0, 0, imageProxy.width, imageProxy.height), 100, out)
                 val bitmap = BitmapFactory.decodeByteArray(out.toByteArray(), 0, out.size())
+                if (bitmap == null) {
+                    Log.e(TAG, "NV21→JPEG→Bitmap 解码失败: nv21=${nv21.size} 字节")
+                    return null
+                }
+                Log.v(TAG, "YUV 三 plane 转码完成: ${bitmap.width}x${bitmap.height}, nv21=${nv21.size / 1024}KB")
                 return rotateBitmap(bitmap, imageProxy.imageInfo.rotationDegrees)
             }
 
-            Log.e(TAG, "不支持的planes数量: ${planes.size}")
+            Log.e(TAG, "不支持的planes数量: ${planes.size}（无法转换为位图）")
             null
         } catch (e: Exception) {
             Log.e(TAG, "ImageProxy转换失败", e)
@@ -607,7 +730,13 @@ class MainActivity : AppCompatActivity() {
         val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
         // createBitmap 不保证一定返回新对象（旋转角为 360 的倍数时可能复用原图），
         // 只有确实产生了新位图才回收旧的，避免误回收正在使用的那张
-        if (rotated !== bitmap) bitmap.recycle()
+        if (rotated !== bitmap) {
+            bitmap.recycle()
+            Log.v(TAG, "旋转矫正 ${rotationDegrees}°: ${bitmap.width}x${bitmap.height} → " +
+                    "${rotated.width}x${rotated.height}，旋转前的位图已回收")
+        } else {
+            Log.v(TAG, "旋转矫正 ${rotationDegrees}°: 复用原对象，不做回收")
+        }
         return rotated
     }
 
@@ -619,17 +748,30 @@ class MainActivity : AppCompatActivity() {
      * 若处理器返回的是同一对象（未实际处理），则跳过回收，避免误回收正在使用的位图。
      */
     private fun Bitmap.transform(block: (Bitmap) -> Bitmap): Bitmap {
+        val stepStartedAt = SystemClock.elapsedRealtime()
+        // 先取出宽高：位图回收后不宜再读取尺寸属性
+        val inWidth = width
+        val inHeight = height
         val result = try {
             block(this)
         } catch (e: Exception) {
+            Log.e(TAG, "位图处理抛出异常，已回收入参位图 ($inWidth x $inHeight)", e)
             recycle()
             throw e
         }
-        if (result !== this) recycle()
+        if (result !== this) {
+            recycle()
+            Log.v(TAG, "位图已替换: $inWidth x $inHeight → ${result.width}x${result.height}, " +
+                    "旧位图已回收, 耗时=${SystemClock.elapsedRealtime() - stepStartedAt}ms")
+        } else {
+            Log.v(TAG, "位图未发生替换（处理器返回原对象），跳过回收, " +
+                    "耗时=${SystemClock.elapsedRealtime() - stepStartedAt}ms")
+        }
         return result
     }
 
     private fun openLastPhoto() {
+        Log.d(TAG, "打开相册: lastPhotoUri=$lastPhotoUri")
         try {
             // 如果有最后一张照片的URI，直接打开
             if (lastPhotoUri != null) {
@@ -637,6 +779,7 @@ class MainActivity : AppCompatActivity() {
                 intent.setDataAndType(lastPhotoUri, "image/jpeg")
                 intent.addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 startActivity(intent)
+                Log.d(TAG, "直接打开本次会话最近拍摄的照片: $lastPhotoUri")
                 return
             }
 
@@ -662,12 +805,14 @@ class MainActivity : AppCompatActivity() {
                     intent.setDataAndType(uri, "image/jpeg")
                     intent.addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     startActivity(intent)
+                    Log.d(TAG, "从 MediaStore 找回最近一张照片: $uri")
                 } else {
+                    Log.i(TAG, "相册查询无结果: ZhimeiCamera 目录下暂无照片 (cursor 为空或结果集为空)")
                     Toast.makeText(this, "还没有拍摄照片", Toast.LENGTH_SHORT).show()
                 }
             }
         } catch (e: Exception) {
-            Log.e(TAG, "打开照片失败", e)
+            Log.e(TAG, "打开照片失败 (目标=$lastPhotoUri)", e)
             Toast.makeText(this, "无法打开照片", Toast.LENGTH_SHORT).show()
         }
     }
@@ -679,9 +824,14 @@ class MainActivity : AppCompatActivity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQUEST_CODE_PERMISSIONS) {
+            val resultText = permissions.zip(grantResults.toTypedArray()).joinToString { (perm, result) ->
+                "${perm.substringAfterLast('.')}=${if (result == PackageManager.PERMISSION_GRANTED) "授予" else "拒绝"}"
+            }
             if (allPermissionsGranted()) {
+                Log.i(TAG, "相机权限申请结果: $resultText")
                 startCamera()
             } else {
+                Log.w(TAG, "相机权限被拒绝: $resultText，再次发起申请")
                 Toast.makeText(this, "需要相机权限才能使用，请在设置中授权", Toast.LENGTH_LONG).show()
                 // 再次请求权限，而不是直接关闭
                 ActivityCompat.requestPermissions(this, REQUIRED_PERMISSIONS, REQUEST_CODE_PERMISSIONS)
@@ -691,8 +841,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        Log.i(TAG, "onDestroy: 释放相机线程池 / 场景分类器 / 倒计时资源")
         cameraExecutor.shutdown()
         sceneClassifier?.close()
         timerManager.release()
+        Log.d(TAG, "资源释放完成")
     }
 }
