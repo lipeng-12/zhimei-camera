@@ -1,0 +1,4 @@
+# 强制 shell 脚本使用 LF 换行
+# Windows 下 git 默认会把换行转成 CRLF，会导致 .sh 在 bash 中执行时报
+# "bad interpreter: No such file or directory"，故显式锁定为 LF。
+*.sh text eol=lf
