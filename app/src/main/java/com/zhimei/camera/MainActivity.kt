@@ -27,6 +27,8 @@ import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -36,7 +38,6 @@ import com.zhimei.camera.ai.SceneCompositionRecommender
 import com.zhimei.camera.ai.SceneResult
 import com.zhimei.camera.ai.SceneType
 import com.zhimei.camera.beauty.BeautyProcessor
-import com.zhimei.camera.beauty.FaceDetectorHelper
 import com.zhimei.camera.databinding.ActivityMainBinding
 import com.zhimei.camera.filter.FilterProcessor
 import com.zhimei.camera.params.ImageAdjuster
@@ -71,7 +72,6 @@ class MainActivity : AppCompatActivity() {
     private val parameterManager = ParameterManager()
 
     // 美颜
-    private var faceDetector: FaceDetectorHelper? = null
     private val beautyProcessor = BeautyProcessor()
     private var beautySettings = BeautyProcessor.BeautySettings()
     private var lastFaceBounds: Rect? = null
@@ -121,9 +121,6 @@ class MainActivity : AppCompatActivity() {
 
         sceneClassifier = SceneClassifier(this)
         sceneClassifier?.initialize()
-
-        faceDetector = FaceDetectorHelper()
-        faceDetector?.initialize()
 
         if (allPermissionsGranted()) {
             startCamera()
@@ -327,9 +324,15 @@ class MainActivity : AppCompatActivity() {
             // 设置PreviewView的实现模式 - 使用兼容模式确保画面正常
             binding.previewView.implementationMode = androidx.camera.view.PreviewView.ImplementationMode.COMPATIBLE
 
+            // 16:9 分辨率策略
+            // setTargetAspectRatio 自 CameraX 1.3 起已弃用，改用 ResolutionSelector
+            val resolutionSelector = ResolutionSelector.Builder()
+                .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+                .build()
+
             // 设置预览 - 16:9比例
             val preview = Preview.Builder()
-                .setTargetAspectRatio(androidx.camera.core.AspectRatio.RATIO_16_9)
+                .setResolutionSelector(resolutionSelector)
                 .build()
                 .also {
                     it.setSurfaceProvider(binding.previewView.surfaceProvider)
@@ -337,13 +340,13 @@ class MainActivity : AppCompatActivity() {
 
             // 设置拍照 - 16:9比例
             imageCapture = ImageCapture.Builder()
-                .setTargetAspectRatio(androidx.camera.core.AspectRatio.RATIO_16_9)
+                .setResolutionSelector(resolutionSelector)
                 .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
                 .build()
 
             // 设置图像分析
             val imageAnalysis = ImageAnalysis.Builder()
-                .setTargetAspectRatio(androidx.camera.core.AspectRatio.RATIO_16_9)
+                .setResolutionSelector(resolutionSelector)
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .build()
                 .also { it.setAnalyzer(cameraExecutor, SceneAnalyzer()) }
@@ -426,29 +429,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun detectFaceForBeauty(imageProxy: ImageProxy) {
-        try {
-            val bitmap = imageProxyToBitmap(imageProxy) ?: return
-            faceDetector?.detectFaces(bitmap, imageProxy.imageInfo.rotationDegrees,
-                object : FaceDetectorHelper.DetectionCallback {
-                    override fun onFacesDetected(faces: List<FaceDetectorHelper.FaceInfo>) {
-                        if (faces.isNotEmpty()) {
-                            lastFaceBounds = faces[0].bounds
-                            if (!isBeautyEnabled) {
-                                runOnUiThread { binding.beautyDialog.visibility = View.VISIBLE }
-                            }
-                        }
-                    }
-                    override fun onDetectionError(e: Exception) {
-                        Log.e(TAG, "人脸检测失败", e)
-                    }
-                })
-            bitmap.recycle()
-        } catch (e: Exception) {
-            Log.e(TAG, "人脸检测流程异常", e)
-        }
-    }
-
     // ===== 拍照流程 =====
 
     private fun onCaptureClick() {
@@ -486,26 +466,32 @@ class MainActivity : AppCompatActivity() {
             object : ImageCapture.OnImageCapturedCallback() {
                 override fun onCaptureSuccess(image: ImageProxy) {
                     try {
-                        var bitmap = imageProxyToBitmap(image)
-                        if (bitmap != null) {
-                            // 应用美颜
-                            if (isBeautyEnabled && beautySettings.isEnabled) {
-                                bitmap = beautyProcessor.applyBeauty(bitmap, beautySettings, lastFaceBounds)
+                        val source = imageProxyToBitmap(image)
+                        if (source != null) {
+                            var bitmap = source
+                            try {
+                                // 应用美颜
+                                if (isBeautyEnabled && beautySettings.isEnabled) {
+                                    bitmap = bitmap.transform { beautyProcessor.applyBeauty(it, beautySettings, lastFaceBounds) }
+                                }
+                                // 应用饱和度/对比度/白平衡/锐度
+                                // （此前这四个调节项只写进了 ParameterManager 的字段，从未落到画面上）
+                                val saturation = parameterManager.getCurrentSaturation()
+                                val contrast = parameterManager.getCurrentContrast()
+                                val whiteBalance = parameterManager.getCurrentWhiteBalance()
+                                val sharpness = parameterManager.getCurrentSharpness()
+                                if (ImageAdjuster.hasVisibleEffect(saturation, contrast, whiteBalance, sharpness)) {
+                                    bitmap = bitmap.transform { ImageAdjuster.apply(it, saturation, contrast, whiteBalance, sharpness) }
+                                }
+                                // 应用滤镜
+                                if (currentFilter != FilterProcessor.FilterType.NONE) {
+                                    bitmap = bitmap.transform { filterProcessor.applyFilter(it, currentFilter) }
+                                }
+                                saveBitmapToGallery(bitmap)
+                            } finally {
+                                // 中间位图已逐级回收，这里回收最后这张（已写入相册，不再需要）
+                                if (!bitmap.isRecycled) bitmap.recycle()
                             }
-                            // 应用饱和度/对比度/白平衡/锐度
-                            // （此前这四个调节项只写进了 ParameterManager 的字段，从未落到画面上）
-                            val saturation = parameterManager.getCurrentSaturation()
-                            val contrast = parameterManager.getCurrentContrast()
-                            val whiteBalance = parameterManager.getCurrentWhiteBalance()
-                            val sharpness = parameterManager.getCurrentSharpness()
-                            if (ImageAdjuster.hasVisibleEffect(saturation, contrast, whiteBalance, sharpness)) {
-                                bitmap = ImageAdjuster.apply(bitmap, saturation, contrast, whiteBalance, sharpness)
-                            }
-                            // 应用滤镜
-                            if (currentFilter != FilterProcessor.FilterType.NONE) {
-                                bitmap = filterProcessor.applyFilter(bitmap, currentFilter)
-                            }
-                            saveBitmapToGallery(bitmap)
                         }
                     } catch (e: Exception) {
                         Log.e(TAG, "处理拍照结果失败", e)
@@ -618,7 +604,29 @@ class MainActivity : AppCompatActivity() {
     private fun rotateBitmap(bitmap: Bitmap?, rotationDegrees: Int): Bitmap? {
         if (bitmap == null || rotationDegrees == 0) return bitmap
         val matrix = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
-        return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        // createBitmap 不保证一定返回新对象（旋转角为 360 的倍数时可能复用原图），
+        // 只有确实产生了新位图才回收旧的，避免误回收正在使用的那张
+        if (rotated !== bitmap) bitmap.recycle()
+        return rotated
+    }
+
+    /**
+     * 用处理器生成新位图，并在替换后回收旧位图。
+     *
+     * 拍照链路中「美颜 → 参数调节 → 滤镜」每一步都会产生一张新位图，
+     * 旧位图若不回收，连拍时多张大图同时驻留内存，低内存机型容易 OOM。
+     * 若处理器返回的是同一对象（未实际处理），则跳过回收，避免误回收正在使用的位图。
+     */
+    private fun Bitmap.transform(block: (Bitmap) -> Bitmap): Bitmap {
+        val result = try {
+            block(this)
+        } catch (e: Exception) {
+            recycle()
+            throw e
+        }
+        if (result !== this) recycle()
+        return result
     }
 
     private fun openLastPhoto() {
@@ -685,7 +693,6 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
         cameraExecutor.shutdown()
         sceneClassifier?.close()
-        faceDetector?.close()
         timerManager.release()
     }
 }
