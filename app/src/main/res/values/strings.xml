@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">智美相机</string>
+
+    <!-- 相机相关 -->
+    <string name="camera_permission_required">需要相机权限才能使用拍照功能</string>
+    <string name="storage_permission_required">需要存储权限才能保存照片</string>
+    <string name="switch_camera">切换摄像头</string>
+    <string name="take_photo">拍照</string>
+
+    <!-- 场景识别 -->
+    <string name="scene_landscape">风景</string>
+    <string name="scene_architecture">建筑</string>
+    <string name="scene_portrait">人像</string>
+    <string name="scene_still_life">静物</string>
+    <string name="scene_food">美食</string>
+    <string name="scene_unknown">识别中...</string>
+
+    <!-- 构图辅助 -->
+    <string name="composition_rule_of_thirds">三分法</string>
+    <string name="composition_golden_ratio">黄金分割</string>
+    <string name="composition_leading_lines">引导线</string>
+    <string name="composition_grid">九宫格</string>
+
+    <!-- 参数调节 -->
+    <string name="exposure">曝光</string>
+    <string name="saturation">饱和度</string>
+    <string name="contrast">对比度</string>
+    <string name="sharpness">锐度</string>
+    <string name="white_balance">白平衡</string>
+
+    <!-- 滤镜 -->
+    <string name="filter">滤镜</string>
+    <string name="filter_none">原图</string>
+    <string name="filter_fanhua">繁华如梦</string>
+    <string name="filter_shiguang">拾光</string>
+    <string name="filter_jiaopian">胶片</string>
+    <string name="filter_heibai">黑白</string>
+    <string name="filter_rixi">日系</string>
+    <string name="filter_gangfeng">港风</string>
+    <string name="filter_qingxin">清新</string>
+    <string name="filter_nuanyang">暖阳</string>
+    <string name="filter_senxi">森系</string>
+
+    <!-- 美颜相关 -->
+    <string name="beauty_on">开启美颜</string>
+    <string name="beauty_off">关闭美颜</string>
+    <string name="beauty_smooth">磨皮</string>
+    <string name="beauty_whiten">美白</string>
+    <string name="beauty_slim">瘦脸</string>
+    <string name="beauty_light">轻度</string>
+    <string name="beauty_medium">中度</string>
+    <string name="beauty_heavy">重度</string>
+
+    <!-- 倒计时 -->
+    <string name="timer_off">关闭</string>
+    <string name="timer_3s">3秒</string>
+    <string name="timer_5s">5秒</string>
+    <string name="timer_10s">10秒</string>
+    <string name="timer_custom">自定义</string>
+
+    <!-- 提示信息 -->
+    <string name="photo_saved">照片已保存</string>
+    <string name="error_camera">相机错误</string>
+    <string name="error_save">保存失败</string>
+
+    <!-- 操作指引 -->
+    <string name="guide_raise_lens">镜头抬高%d°</string>
+    <string name="guide_move_left">向左平移手机</string>
+    <string name="guide_move_right">向右平移手机</string>
+    <string name="guide_move_forward">靠近主体</string>
+    <string name="guide_move_backward">远离主体</string>
+    <string name="guide_place_subject">将主体放在%s</string>
+    <string name="guide_golden_point">黄金分割点</string>
+    <string name="guide_third_line">三分线交叉点</string>
+</resources>

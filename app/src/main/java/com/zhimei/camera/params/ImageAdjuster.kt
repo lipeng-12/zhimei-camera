@@ -1,0 +1,251 @@
+package com.zhimei.camera.params
+
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Paint
+
+/**
+ * 图像调节器
+ *
+ * 把 ParameterManager 中"手动/场景调节值"真正落到画面上。
+ *
+ * 背景：此前饱和度、对比度、锐度三个滑块只把值存进 ParameterManager 的字段，
+ * 全项目没有任何消费方；白平衡更是只执行了一句 Log。
+ * 结果是这些控件"看着能拖、画面毫无变化"。本类补上缺失的这一步。
+ *
+ * 取值口径（与 UI 滑块范围一致）：
+ *  - saturation 饱和度：-20 ~ +20
+ *  - contrast   对比度：-20 ~ +20
+ *  - sharpness  锐度  ：-20 ~ +20
+ *  - whiteBalance 白平衡：WhiteBalance 枚举 → 通道增益
+ *
+ * 实现说明：
+ *  - 饱和度/对比度/白平衡都是逐像素线性变换，用 ColorMatrix 一次性合成后绘制，开销极低
+ *  - 锐化在数学上是卷积，ColorMatrix 做不到，另用 3x3 拉普拉斯核实现
+ */
+object ImageAdjuster {
+
+    /** 锐化强度上限系数（amount = ±20 时对应的权重） */
+    private const val MAX_SHARPEN_WEIGHT = 0.6f
+
+    /**
+     * 判断这组参数是否会产生可见变化。
+     * 全部为默认值时直接跳过处理，省掉一次整图拷贝。
+     */
+    fun hasVisibleEffect(
+        saturation: Int,
+        contrast: Int,
+        whiteBalance: ParameterManager.WhiteBalance,
+        sharpness: Int
+    ): Boolean {
+        return saturation != 0 ||
+                contrast != 0 ||
+                sharpness != 0 ||
+                whiteBalance != ParameterManager.WhiteBalance.AUTO
+    }
+
+    /**
+     * 依次应用 白平衡 → 饱和度 → 对比度 → 锐度。
+     *
+     * @return 处理后的新 Bitmap；调用方不再使用入参时需自行 recycle
+     */
+    fun apply(
+        source: Bitmap,
+        saturation: Int,
+        contrast: Int,
+        whiteBalance: ParameterManager.WhiteBalance,
+        sharpness: Int
+    ): Bitmap {
+        var bitmap = applyColorMatrix(source, buildColorMatrix(saturation, contrast, whiteBalance))
+        if (sharpness != 0) {
+            val sharpened = applySharpen(bitmap, sharpness)
+            if (sharpened !== bitmap) {
+                bitmap.recycle()
+            }
+            bitmap = sharpened
+        }
+        return bitmap
+    }
+
+    // ===== 色彩三件套（ColorMatrix） =====
+
+    private fun buildColorMatrix(
+        saturation: Int,
+        contrast: Int,
+        whiteBalance: ParameterManager.WhiteBalance
+    ): ColorMatrix {
+        val result = ColorMatrix() // 单位阵
+
+        val wb = whiteBalanceMatrix(whiteBalance)
+        if (wb != null) result.postConcat(wb)
+
+        if (saturation != 0) {
+            // -20 → 0.8（降饱和），+20 → 1.2（增饱和）
+            val satMatrix = ColorMatrix().apply { setSaturation(1f + saturation / 100f) }
+            result.postConcat(satMatrix)
+        }
+
+        if (contrast != 0) {
+            result.postConcat(contrastMatrix(contrast))
+        }
+
+        return result
+    }
+
+    /**
+     * 对比度矩阵：以中灰(127.5)为轴心缩放
+     * out = (in - 127.5) * c + 127.5
+     */
+    private fun contrastMatrix(contrast: Int): ColorMatrix {
+        val c = 1f + contrast / 100f // -20 → 0.8，+20 → 1.2
+        val t = (1f - c) * 127.5f
+        return ColorMatrix(
+            floatArrayOf(
+                c, 0f, 0f, 0f, t,
+                0f, c, 0f, 0f, t,
+                0f, 0f, c, 0f, t,
+                0f, 0f, 0f, 1f, 0f
+            )
+        )
+    }
+
+    /**
+     * 白平衡矩阵：用 RGB 通道增益模拟色温偏移。
+     *
+     * 思路是"抵消环境光造成的偏色"：
+     *  - 阴天/阴影的光偏冷 → 补暖（加红、减蓝）
+     *  - 白炽灯的光偏暖 → 降温（减红、加蓝）
+     *  - 荧光灯偏绿 → 轻微补品红
+     *
+     * AUTO 返回 null，表示不做任何改动。
+     */
+    private fun whiteBalanceMatrix(whiteBalance: ParameterManager.WhiteBalance): ColorMatrix? {
+        val (r, g, b) = when (whiteBalance) {
+            ParameterManager.WhiteBalance.AUTO -> return null
+            ParameterManager.WhiteBalance.DAYLIGHT -> Triple(1.00f, 1.00f, 1.00f)
+            ParameterManager.WhiteBalance.CLOUDY -> Triple(1.08f, 1.00f, 0.93f)
+            ParameterManager.WhiteBalance.INCANDESCENT -> Triple(0.90f, 1.00f, 1.12f)
+            ParameterManager.WhiteBalance.FLUORESCENT -> Triple(1.03f, 0.97f, 1.04f)
+            ParameterManager.WhiteBalance.SHADE -> Triple(1.11f, 1.00f, 0.90f)
+        }
+        return ColorMatrix(
+            floatArrayOf(
+                r, 0f, 0f, 0f, 0f,
+                0f, g, 0f, 0f, 0f,
+                0f, 0f, b, 0f, 0f,
+                0f, 0f, 0f, 1f, 0f
+            )
+        )
+    }
+
+    private fun applyColorMatrix(source: Bitmap, matrix: ColorMatrix): Bitmap {
+        val result = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(result)
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+            colorFilter = ColorMatrixColorFilter(matrix)
+        }
+        canvas.drawBitmap(source, 0f, 0f, paint)
+        return result
+    }
+
+    // ===== 锐化（3x3 卷积） =====
+
+    /**
+     * 锐化 / 柔化，等价于 Unsharp Mask 的简化形式：
+     *
+     *   out = center * (1 + 4k) - k * (上 + 下 + 左 + 右)
+     *
+     * k > 0 时增强边缘（锐化），k < 0 时平滑（柔化）。
+     *
+     * 内存策略：不一次性分配整图 IntArray
+     * （4000x3000 的两份整图数组约 96MB，低端机上极易 OOM），
+     * 改为滚动缓存 3 行 + 逐行写回。
+     */
+    private fun applySharpen(source: Bitmap, amount: Int): Bitmap {
+        val w = source.width
+        val h = source.height
+        if (w < 3 || h < 3) return source
+
+        val k = amount / 20f * MAX_SHARPEN_WEIGHT // -0.6 ~ +0.6
+        val centerWeight = 1f + 4f * k
+        val sideWeight = -k
+
+        val result = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+
+        // 滚动三行像素缓存
+        var prev = IntArray(w)
+        var cur = IntArray(w)
+        var next = IntArray(w)
+        val outRow = IntArray(w)
+
+        source.getPixels(prev, 0, w, 0, 0, w, 1)
+        source.getPixels(cur, 0, w, 0, 1, w, 1)
+        if (h > 2) source.getPixels(next, 0, w, 0, 2, w, 1)
+
+        // 首行无上一行，原样搬运
+        result.setPixels(prev, 0, w, 0, 0, w, 1)
+
+        for (y in 1 until h - 1) {
+            // 左右边界列无法卷积，原样搬运
+            outRow[0] = cur[0]
+            outRow[w - 1] = cur[w - 1]
+
+            for (x in 1 until w - 1) {
+                val p = cur[x]
+                val pr = (p shr 16) and 0xFF
+                val pg = (p shr 8) and 0xFF
+                val pb = p and 0xFF
+
+                val nr = sharpenChannel(
+                    pr, centerWeight, sideWeight,
+                    (prev[x] shr 16) and 0xFF, (next[x] shr 16) and 0xFF,
+                    (cur[x - 1] shr 16) and 0xFF, (cur[x + 1] shr 16) and 0xFF
+                )
+                val ng = sharpenChannel(
+                    pg, centerWeight, sideWeight,
+                    (prev[x] shr 8) and 0xFF, (next[x] shr 8) and 0xFF,
+                    (cur[x - 1] shr 8) and 0xFF, (cur[x + 1] shr 8) and 0xFF
+                )
+                val nb = sharpenChannel(
+                    pb, centerWeight, sideWeight,
+                    prev[x] and 0xFF, next[x] and 0xFF,
+                    cur[x - 1] and 0xFF, cur[x + 1] and 0xFF
+                )
+
+                outRow[x] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
+            }
+
+            result.setPixels(outRow, 0, w, 0, y, w, 1)
+
+            // 向上滚动一行
+            if (y + 2 < h) {
+                val recycled = prev
+                prev = cur
+                cur = next
+                next = recycled
+                source.getPixels(next, 0, w, 0, y + 2, w, 1)
+            }
+        }
+
+        // 末行同样无下一行，原样搬运
+        source.getPixels(outRow, 0, w, 0, h - 1, w, 1)
+        result.setPixels(outRow, 0, w, 0, h - 1, w, 1)
+
+        return result
+    }
+
+    private fun sharpenChannel(
+        value: Int,
+        centerWeight: Float,
+        sideWeight: Float,
+        up: Int,
+        down: Int,
+        left: Int,
+        right: Int
+    ): Int {
+        val v = centerWeight * value + sideWeight * (up + down + left + right)
+        return v.toInt().coerceIn(0, 255)
+    }
+}

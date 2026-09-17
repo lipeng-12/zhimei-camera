@@ -1,0 +1,130 @@
+package com.zhimei.camera.filter
+
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Paint
+
+/**
+ * 滤镜处理器 - 通过ColorMatrix实现热门滤镜效果
+ */
+class FilterProcessor {
+
+    /** 滤镜类型 */
+    enum class FilterType(val displayName: String, val iconRes: String) {
+        NONE("原图", "⚪"),
+        FANHUA("繁华如梦", "🌸"),
+        SHIGUANG("拾光", "📷"),
+        JIAOPIAN("胶片", "🎞️"),
+        HEIBAI("黑白", "⚫"),
+        RIXI("日系", "🍃"),
+        GANGFENG("港风", "🌆"),
+        QINGXIN("清新", "💧"),
+        NUANYANG("暖阳", "☀️"),
+        SENXI("森系", "🌲")
+    }
+
+    /**
+     * 应用滤镜到Bitmap
+     */
+    fun applyFilter(bitmap: Bitmap, filterType: FilterType): Bitmap {
+        if (filterType == FilterType.NONE) return bitmap
+
+        val result = bitmap.copy(Bitmap.Config.ARGB_8888, true)
+        val canvas = Canvas(result)
+        val paint = Paint().apply {
+            isAntiAlias = true
+            colorFilter = ColorMatrixColorFilter(getColorMatrix(filterType))
+        }
+        canvas.drawBitmap(result, 0f, 0f, paint)
+        return result
+    }
+
+    /**
+     * 获取滤镜对应的ColorMatrix
+     */
+    private fun getColorMatrix(filterType: FilterType): ColorMatrix {
+        return when (filterType) {
+            FilterType.NONE -> ColorMatrix()
+
+            // 繁华如梦：暖金色调，饱和度略降，高光偏暖
+            FilterType.FANHUA -> ColorMatrix(floatArrayOf(
+                1.1f, 0.1f, 0.0f, 0f, 15f,
+                0.0f, 1.0f, 0.0f, 0f, 8f,
+                0.0f, 0.0f, 0.85f, 0f, 0f,
+                0f, 0f, 0f, 1f, 0f
+            ))
+
+            // 拍光：复古胶片感，低对比度，偏青绿
+            FilterType.SHIGUANG -> ColorMatrix(floatArrayOf(
+                0.9f, 0.1f, 0.0f, 0f, 10f,
+                0.05f, 0.95f, 0.05f, 0f, 5f,
+                0.0f, 0.1f, 0.85f, 0f, 15f,
+                0f, 0f, 0f, 1f, 0f
+            ))
+
+            // 胶片：经典胶片色调，偏暖黄，暗部偏绿
+            FilterType.JIAOPIAN -> ColorMatrix(floatArrayOf(
+                1.05f, 0.15f, 0.0f, 0f, 8f,
+                0.0f, 1.0f, 0.05f, 0f, 4f,
+                0.0f, 0.05f, 0.85f, 0f, 10f,
+                0f, 0f, 0f, 1f, 0f
+            ))
+
+            // 黑白：经典黑白，保留层次感
+            FilterType.HEIBAI -> ColorMatrix(floatArrayOf(
+                0.3f, 0.59f, 0.11f, 0f, 0f,
+                0.3f, 0.59f, 0.11f, 0f, 0f,
+                0.3f, 0.59f, 0.11f, 0f, 0f,
+                0f, 0f, 0f, 1f, 0f
+            ))
+
+            // 日系：低饱和、偏青蓝、高亮度、柔和
+            FilterType.RIXI -> ColorMatrix(floatArrayOf(
+                0.85f, 0.05f, 0.05f, 0f, 15f,
+                0.0f, 0.9f, 0.05f, 0f, 10f,
+                0.05f, 0.1f, 0.95f, 0f, 20f,
+                0f, 0f, 0f, 1f, 0f
+            ))
+
+            // 港风：高对比度、偏青绿暗部、暖色高光
+            FilterType.GANGFENG -> ColorMatrix(floatArrayOf(
+                1.15f, 0.05f, 0.0f, 0f, 5f,
+                0.0f, 1.05f, 0.05f, 0f, 3f,
+                0.0f, 0.1f, 0.9f, 0f, 8f,
+                0f, 0f, 0f, 1f, 0f
+            ))
+
+            // 清新：高亮度、低对比、偏绿蓝
+            FilterType.QINGXIN -> ColorMatrix(floatArrayOf(
+                0.95f, 0.05f, 0.0f, 0f, 12f,
+                0.0f, 1.05f, 0.05f, 0f, 10f,
+                0.0f, 0.05f, 0.95f, 0f, 15f,
+                0f, 0f, 0f, 1f, 0f
+            ))
+
+            // 暖阳：暖色调、高亮度、偏橙黄
+            FilterType.NUANYANG -> ColorMatrix(floatArrayOf(
+                1.15f, 0.1f, 0.0f, 0f, 12f,
+                0.05f, 1.05f, 0.0f, 0f, 6f,
+                0.0f, 0.0f, 0.8f, 0f, 0f,
+                0f, 0f, 0f, 1f, 0f
+            ))
+
+            // 森系：偏绿、低对比、自然清新
+            FilterType.SENXI -> ColorMatrix(floatArrayOf(
+                0.9f, 0.05f, 0.0f, 0f, 8f,
+                0.05f, 1.1f, 0.05f, 0f, 8f,
+                0.0f, 0.1f, 0.85f, 0f, 5f,
+                0f, 0f, 0f, 1f, 0f
+            ))
+        }
+    }
+
+    /**
+     * 获取所有滤镜列表
+     */
+    fun getAllFilters(): List<FilterType> = FilterType.values().toList()
+}

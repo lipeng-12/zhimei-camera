@@ -1,0 +1,411 @@
+<?xml version="1.0" encoding="utf-8"?>
+<androidx.constraintlayout.widget.ConstraintLayout
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/black"
+    tools:context=".MainActivity">
+
+    <!-- 相机预览 - 全屏显示 -->
+    <androidx.camera.view.PreviewView
+        android:id="@+id/previewView"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        app:layout_constraintTop_toTopOf="parent"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:scaleType="fillCenter" />
+
+    <!-- 构图辅助线叠加层 -->
+    <com.zhimei.camera.ui.CompositionOverlay
+        android:id="@+id/compositionOverlay"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        app:layout_constraintTop_toTopOf="@id/previewView"
+        app:layout_constraintBottom_toBottomOf="@id/previewView"
+        app:layout_constraintStart_toStartOf="@id/previewView"
+        app:layout_constraintEnd_toEndOf="@id/previewView" />
+
+    <!-- 顶部信息栏 -->
+    <LinearLayout
+        android:id="@+id/topBar"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:padding="12dp"
+        app:layout_constraintTop_toTopOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintEnd_toEndOf="parent">
+
+        <!-- 场景识别标签（隐藏显示，保留功能） -->
+        <com.google.android.material.chip.Chip
+            android:id="@+id/chipScene"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="@string/scene_unknown"
+            android:visibility="gone"
+            style="@style/Widget.ZhimeiCamera.SceneChip"
+            app:chipIcon="@drawable/ic_scene"
+            app:chipIconTint="@color/white" />
+
+        <View
+            android:layout_width="0dp"
+            android:layout_height="0dp"
+            android:layout_weight="1" />
+
+        <!-- 滤镜按钮 -->
+        <ImageButton
+            android:id="@+id/btnFilter"
+            android:layout_width="44dp"
+            android:layout_height="44dp"
+            android:src="@drawable/ic_filter"
+            android:background="@drawable/bg_icon_button"
+            android:contentDescription="滤镜"
+            style="@style/Widget.ZhimeiCamera.IconButton" />
+
+        <!-- 构图切换按钮 -->
+        <ImageButton
+            android:id="@+id/btnComposition"
+            android:layout_width="44dp"
+            android:layout_height="44dp"
+            android:src="@drawable/ic_composition"
+            android:background="@drawable/bg_icon_button"
+            android:contentDescription="@string/composition_grid"
+            style="@style/Widget.ZhimeiCamera.IconButton"
+            android:layout_marginStart="6dp" />
+
+        <!-- 定时器按钮 -->
+        <ImageButton
+            android:id="@+id/btnTimer"
+            android:layout_width="44dp"
+            android:layout_height="44dp"
+            android:src="@drawable/ic_timer"
+            android:background="@drawable/bg_icon_button"
+            android:contentDescription="@string/timer_off"
+            style="@style/Widget.ZhimeiCamera.IconButton"
+            android:layout_marginStart="6dp" />
+    </LinearLayout>
+
+    <!-- 右侧参数调节面板 -->
+    <ScrollView
+        android:id="@+id/paramsPanel"
+        android:layout_width="wrap_content"
+        android:layout_height="0dp"
+        android:padding="4dp"
+        android:layout_marginEnd="4dp"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintTop_toBottomOf="@id/topBar"
+        app:layout_constraintBottom_toTopOf="@id/bottomBar">
+
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:gravity="center_horizontal">
+
+            <!-- 曝光补偿 -->
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/exposure"
+                android:textColor="@color/white_70"
+                android:textSize="10sp" />
+            <com.google.android.material.slider.Slider
+                android:id="@+id/sliderExposure"
+                android:layout_width="110dp"
+                android:layout_height="wrap_content"
+                android:valueFrom="-2"
+                android:valueTo="2"
+                android:stepSize="0.5"
+                android:value="0"
+                app:thumbColor="@color/white"
+                app:trackColorActive="@color/white"
+                app:trackColorInactive="@color/white_30"
+                app:labelBehavior="gone" />
+
+            <!-- 饱和度 -->
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/saturation"
+                android:textColor="@color/white_70"
+                android:textSize="10sp" />
+            <com.google.android.material.slider.Slider
+                android:id="@+id/sliderSaturation"
+                android:layout_width="110dp"
+                android:layout_height="wrap_content"
+                android:valueFrom="-20"
+                android:valueTo="20"
+                android:stepSize="5"
+                android:value="0"
+                app:thumbColor="@color/white"
+                app:trackColorActive="@color/white"
+                app:trackColorInactive="@color/white_30"
+                app:labelBehavior="gone" />
+
+            <!-- 对比度 -->
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/contrast"
+                android:textColor="@color/white_70"
+                android:textSize="10sp" />
+            <com.google.android.material.slider.Slider
+                android:id="@+id/sliderContrast"
+                android:layout_width="110dp"
+                android:layout_height="wrap_content"
+                android:valueFrom="-20"
+                android:valueTo="20"
+                android:stepSize="5"
+                android:value="0"
+                app:thumbColor="@color/white"
+                app:trackColorActive="@color/white"
+                app:trackColorInactive="@color/white_30"
+                app:labelBehavior="gone" />
+
+            <!-- 锐度 -->
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/sharpness"
+                android:textColor="@color/white_70"
+                android:textSize="10sp" />
+            <com.google.android.material.slider.Slider
+                android:id="@+id/sliderSharpness"
+                android:layout_width="110dp"
+                android:layout_height="wrap_content"
+                android:valueFrom="-20"
+                android:valueTo="20"
+                android:stepSize="5"
+                android:value="0"
+                app:thumbColor="@color/white"
+                app:trackColorActive="@color/white"
+                app:trackColorInactive="@color/white_30"
+                app:labelBehavior="gone" />
+
+            <!-- 白平衡按钮 -->
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnWhiteBalance"
+                android:layout_width="wrap_content"
+                android:layout_height="36dp"
+                android:text="AWB"
+                android:textSize="10sp"
+                android:textColor="@color/white"
+                app:backgroundTint="@color/white_30"
+                app:cornerRadius="12dp"
+                android:layout_marginTop="4dp" />
+        </LinearLayout>
+    </ScrollView>
+
+    <!-- 底部控制栏 -->
+    <LinearLayout
+        android:id="@+id/bottomBar"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:padding="16dp"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintEnd_toEndOf="parent">
+
+        <!-- 相册预览 -->
+        <ImageButton
+            android:id="@+id/btnGallery"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:src="@drawable/ic_gallery"
+            android:background="@drawable/bg_icon_button"
+            android:contentDescription="相册"
+            style="@style/Widget.ZhimeiCamera.IconButton" />
+
+        <View
+            android:layout_width="0dp"
+            android:layout_height="0dp"
+            android:layout_weight="1" />
+
+        <!-- 拍照按钮 -->
+        <com.google.android.material.floatingactionbutton.FloatingActionButton
+            android:id="@+id/btnCapture"
+            android:layout_width="72dp"
+            android:layout_height="72dp"
+            android:src="@drawable/ic_camera"
+            android:contentDescription="@string/take_photo"
+            app:backgroundTint="@color/white"
+            app:fabSize="normal"
+            app:shapeAppearanceOverlay="@style/Widget.ZhimeiCamera.FabShape" />
+
+        <View
+            android:layout_width="0dp"
+            android:layout_height="0dp"
+            android:layout_weight="1" />
+
+        <!-- 切换摄像头 -->
+        <ImageButton
+            android:id="@+id/btnSwitchCamera"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:src="@drawable/ic_switch_camera"
+            android:background="@drawable/bg_icon_button"
+            android:contentDescription="@string/switch_camera"
+            style="@style/Widget.ZhimeiCamera.IconButton" />
+    </LinearLayout>
+
+    <!-- 倒计时显示 -->
+    <TextView
+        android:id="@+id/tvTimer"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:textSize="72sp"
+        android:textColor="@color/white"
+        android:textStyle="bold"
+        android:visibility="gone"
+        app:layout_constraintTop_toTopOf="parent"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintEnd_toEndOf="parent" />
+
+    <!-- 滤镜选择面板（底部水平滚动） -->
+    <LinearLayout
+        android:id="@+id/filterPanel"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:padding="8dp"
+        android:background="@color/white_30"
+        android:visibility="gone"
+        app:layout_constraintBottom_toTopOf="@id/bottomBar"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintEnd_toEndOf="parent">
+
+        <HorizontalScrollView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:scrollbars="none">
+
+            <LinearLayout
+                android:id="@+id/filterChips"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal" />
+        </HorizontalScrollView>
+    </LinearLayout>
+
+    <!-- 美颜选择弹窗 -->
+    <LinearLayout
+        android:id="@+id/beautyDialog"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:background="@drawable/bg_beauty_dialog"
+        android:padding="16dp"
+        android:visibility="gone"
+        app:layout_constraintTop_toTopOf="parent"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintEnd_toEndOf="parent">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="检测到人脸"
+            android:textColor="@color/white"
+            android:textSize="16sp"
+            android:layout_gravity="center_horizontal" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnBeautyOn"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/beauty_on"
+            android:layout_marginTop="16dp"
+            style="@style/Widget.ZhimeiCamera.BeautyButton" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnBeautyOff"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/beauty_off"
+            android:layout_marginTop="8dp"
+            style="@style/Widget.Material3.Button.TextButton" />
+    </LinearLayout>
+
+    <!-- 美颜强度调节 -->
+    <LinearLayout
+        android:id="@+id/beautyControls"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="8dp"
+        android:visibility="gone"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toTopOf="@id/previewView"
+        app:layout_constraintBottom_toTopOf="@id/bottomBar"
+        android:layout_marginStart="8dp">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="@string/beauty_smooth"
+            android:textColor="@color/pink_light"
+            android:textSize="10sp" />
+        <SeekBar
+            android:id="@+id/seekSmooth"
+            android:layout_width="110dp"
+            android:layout_height="wrap_content"
+            android:max="2"
+            android:progress="0"
+            android:progressTint="@color/pink_light"
+            android:thumbTint="@color/pink_light" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="@string/beauty_whiten"
+            android:textColor="@color/pink_light"
+            android:textSize="10sp" />
+        <SeekBar
+            android:id="@+id/seekWhiten"
+            android:layout_width="110dp"
+            android:layout_height="wrap_content"
+            android:max="2"
+            android:progress="0"
+            android:progressTint="@color/pink_light"
+            android:thumbTint="@color/pink_light" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="@string/beauty_slim"
+            android:textColor="@color/pink_light"
+            android:textSize="10sp" />
+        <SeekBar
+            android:id="@+id/seekSlim"
+            android:layout_width="110dp"
+            android:layout_height="wrap_content"
+            android:max="2"
+            android:progress="0"
+            android:progressTint="@color/pink_light"
+            android:thumbTint="@color/pink_light" />
+    </LinearLayout>
+
+    <!-- 操作指引文字 -->
+    <TextView
+        android:id="@+id/tvGuide"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:textColor="@color/white_70"
+        android:textSize="14sp"
+        android:background="@drawable/bg_guide_text"
+        android:padding="8dp"
+        android:visibility="gone"
+        app:layout_constraintBottom_toTopOf="@id/bottomBar"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintEnd_toEndOf="parent"
+        android:layout_marginBottom="16dp" />
+
+</androidx.constraintlayout.widget.ConstraintLayout>

@@ -1,0 +1,691 @@
+package com.zhimei.camera
+
+import android.Manifest
+import android.content.ContentValues
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.ImageFormat
+import android.graphics.Matrix
+import android.graphics.Rect
+import android.graphics.YuvImage
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.os.SystemClock
+import android.provider.MediaStore
+import android.util.Log
+import android.view.View
+import android.widget.SeekBar
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.camera.core.Camera
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import com.google.android.material.button.MaterialButton
+import com.zhimei.camera.ai.SceneClassifier
+import com.zhimei.camera.ai.SceneCompositionRecommender
+import com.zhimei.camera.ai.SceneResult
+import com.zhimei.camera.ai.SceneType
+import com.zhimei.camera.beauty.BeautyProcessor
+import com.zhimei.camera.beauty.FaceDetectorHelper
+import com.zhimei.camera.databinding.ActivityMainBinding
+import com.zhimei.camera.filter.FilterProcessor
+import com.zhimei.camera.params.ImageAdjuster
+import com.zhimei.camera.params.ParameterManager
+import com.zhimei.camera.timer.TimerManager
+import com.zhimei.camera.ui.CompositionOverlay
+import java.io.ByteArrayOutputStream
+import java.io.OutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var binding: ActivityMainBinding
+    private lateinit var cameraExecutor: ExecutorService
+
+    // 相机
+    private var cameraProvider: ProcessCameraProvider? = null
+    private var camera: Camera? = null
+    private var imageCapture: ImageCapture? = null
+    private var lensFacing = CameraSelector.LENS_FACING_BACK
+
+    // AI模块
+    private var sceneClassifier: SceneClassifier? = null
+    private val compositionRecommender = SceneCompositionRecommender()
+    private var lastSceneType: SceneType = SceneType.UNKNOWN
+
+    // 参数管理
+    private val parameterManager = ParameterManager()
+
+    // 美颜
+    private var faceDetector: FaceDetectorHelper? = null
+    private val beautyProcessor = BeautyProcessor()
+    private var beautySettings = BeautyProcessor.BeautySettings()
+    private var lastFaceBounds: Rect? = null
+    private var isBeautyEnabled = false
+
+    // 倒计时
+    private val timerManager = TimerManager()
+
+    // 滤镜
+    private val filterProcessor = FilterProcessor()
+    private var currentFilter = FilterProcessor.FilterType.NONE
+
+    // 最后一张照片URI
+    private var lastPhotoUri: android.net.Uri? = null
+
+    // 构图 - 默认只显示九宫格
+    private val compositionTypes = listOf(
+        CompositionOverlay.CompositionType.GRID,
+        CompositionOverlay.CompositionType.RULE_OF_THIRDS,
+        CompositionOverlay.CompositionType.GOLDEN_RATIO,
+        CompositionOverlay.CompositionType.CENTER,
+        CompositionOverlay.CompositionType.NONE
+    )
+    private var currentCompositionIndex = 0
+
+    companion object {
+        private const val TAG = "MainActivity"
+        private const val REQUEST_CODE_PERMISSIONS = 10
+        private val REQUIRED_PERMISSIONS = arrayOf(Manifest.permission.CAMERA)
+
+        /**
+         * 图像分析的采样间隔（毫秒）。
+         *
+         * 借鉴 Shotune 的"采样 + 门控"思路：CameraX 预览约 30fps，
+         * 逐帧做 YUV→JPEG→Bitmap→推理 会产生大量临时对象并高频触发 GC，
+         * 同时让 runOnUiThread 每帧排队。实测每 500ms 取一帧已足够。
+         */
+        private const val ANALYSIS_INTERVAL_MS = 500L
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        binding = ActivityMainBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+
+        cameraExecutor = Executors.newSingleThreadExecutor()
+
+        sceneClassifier = SceneClassifier(this)
+        sceneClassifier?.initialize()
+
+        faceDetector = FaceDetectorHelper()
+        faceDetector?.initialize()
+
+        if (allPermissionsGranted()) {
+            startCamera()
+        } else {
+            ActivityCompat.requestPermissions(this, REQUIRED_PERMISSIONS, REQUEST_CODE_PERMISSIONS)
+        }
+
+        setupUI()
+    }
+
+    // ===== UI初始化 =====
+
+    private fun setupUI() {
+        // 拍照
+        binding.btnCapture.setOnClickListener {
+            onCaptureClick()
+        }
+        // 确保按钮可用
+        binding.btnCapture.isEnabled = true
+        binding.btnCapture.isClickable = true
+
+        // 切换摄像头
+        binding.btnSwitchCamera.setOnClickListener {
+            lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK)
+                CameraSelector.LENS_FACING_FRONT else CameraSelector.LENS_FACING_BACK
+            startCamera()
+        }
+
+        // 构图切换 - 只在几种简单构图之间切换
+        binding.btnComposition.setOnClickListener {
+            currentCompositionIndex = (currentCompositionIndex + 1) % compositionTypes.size
+            val type = compositionTypes[currentCompositionIndex]
+            binding.compositionOverlay.setCompositionType(type)
+            binding.compositionOverlay.setGuideInfo(null, null)
+            binding.compositionOverlay.hideGuideArrow()
+            Toast.makeText(this, type.displayName, Toast.LENGTH_SHORT).show()
+        }
+
+        // 定时器：短按循环，长按自定义
+        binding.btnTimer.setOnClickListener {
+            timerManager.cycleTimerMode()
+            binding.btnTimer.contentDescription = timerManager.getDisplayText()
+            Toast.makeText(this, "倒计时: ${timerManager.getDisplayText()}", Toast.LENGTH_SHORT).show()
+        }
+        binding.btnTimer.setOnLongClickListener {
+            showCustomTimerDialog()
+            true
+        }
+
+        // 滤镜按钮
+        binding.btnFilter.setOnClickListener { toggleFilterPanel() }
+
+        // 白平衡按钮
+        binding.btnWhiteBalance.setOnClickListener { showWhiteBalanceDialog() }
+
+        // 曝光滑块
+        binding.sliderExposure.addOnChangeListener { _, value, fromUser ->
+            if (fromUser) parameterManager.setManualExposure(value.toInt(), camera)
+        }
+
+        // 饱和度滑块
+        binding.sliderSaturation.addOnChangeListener { _, value, fromUser ->
+            if (fromUser) parameterManager.setManualSaturation(value.toInt())
+        }
+
+        // 对比度滑块
+        binding.sliderContrast.addOnChangeListener { _, value, fromUser ->
+            if (fromUser) parameterManager.setManualContrast(value.toInt())
+        }
+
+        // 锐度滑块
+        binding.sliderSharpness.addOnChangeListener { _, value, fromUser ->
+            if (fromUser) parameterManager.setManualSharpness(value.toInt())
+        }
+
+        // 美颜
+        binding.btnBeautyOn.setOnClickListener {
+            isBeautyEnabled = true
+            binding.beautyDialog.visibility = View.GONE
+            binding.beautyControls.visibility = View.VISIBLE
+        }
+        binding.btnBeautyOff.setOnClickListener {
+            isBeautyEnabled = false
+            binding.beautyDialog.visibility = View.GONE
+            binding.beautyControls.visibility = View.GONE
+            beautySettings = BeautyProcessor.BeautySettings()
+        }
+
+        binding.seekSmooth.setOnSeekBarChangeListener(createBeautyListener { beautySettings = beautySettings.copy(smoothLevel = it) })
+        binding.seekWhiten.setOnSeekBarChangeListener(createBeautyListener { beautySettings = beautySettings.copy(whitenLevel = it) })
+        binding.seekSlim.setOnSeekBarChangeListener(createBeautyListener { beautySettings = beautySettings.copy(slimLevel = it) })
+
+        // 相册 - 查看最近拍摄的照片
+        binding.btnGallery.setOnClickListener {
+            openLastPhoto()
+        }
+
+        // 初始化滤镜选择面板
+        setupFilterChips()
+    }
+
+    private fun createBeautyListener(onChange: (Int) -> Unit): SeekBar.OnSeekBarChangeListener {
+        return object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (fromUser) onChange(progress)
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        }
+    }
+
+    // ===== 滤镜面板 =====
+
+    private fun setupFilterChips() {
+        val container = binding.filterChips
+        container.removeAllViews()
+
+        filterProcessor.getAllFilters().forEach { filterType ->
+            val chip = MaterialButton(this).apply {
+                text = "${filterType.iconRes} ${filterType.displayName}"
+                textSize = 12f
+                setTextColor(getColor(R.color.white))
+                backgroundTintList = android.content.res.ColorStateList.valueOf(
+                    if (filterType == currentFilter) getColor(R.color.white_70)
+                    else getColor(R.color.white_30)
+                )
+                setPadding(16, 8, 16, 8)
+                setOnClickListener {
+                    currentFilter = filterType
+                    Toast.makeText(this@MainActivity, filterType.displayName, Toast.LENGTH_SHORT).show()
+                    // 更新选中状态
+                    updateFilterSelection()
+                }
+            }
+            container.addView(chip)
+        }
+    }
+
+    private fun updateFilterSelection() {
+        val container = binding.filterChips
+        for (i in 0 until container.childCount) {
+            val chip = container.getChildAt(i) as? MaterialButton ?: continue
+            val filterType = filterProcessor.getAllFilters()[i]
+            chip.backgroundTintList = android.content.res.ColorStateList.valueOf(
+                if (filterType == currentFilter) getColor(R.color.white_70)
+                else getColor(R.color.white_30)
+            )
+        }
+    }
+
+    private fun toggleFilterPanel() {
+        binding.filterPanel.visibility =
+            if (binding.filterPanel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+    }
+
+    // ===== 白平衡选择 =====
+
+    private fun showWhiteBalanceDialog() {
+        val wbOptions = ParameterManager.WhiteBalance.values()
+        val names = wbOptions.map { it.displayName }.toTypedArray()
+
+        AlertDialog.Builder(this)
+            .setTitle("白平衡")
+            .setSingleChoiceItems(names, wbOptions.indexOf(parameterManager.getCurrentWhiteBalance())) { dialog, which ->
+                parameterManager.setManualWhiteBalance(wbOptions[which], camera)
+                binding.btnWhiteBalance.text = wbOptions[which].displayName
+                dialog.dismiss()
+            }
+            .show()
+    }
+
+    // ===== 自定义倒计时 =====
+
+    private fun showCustomTimerDialog() {
+        val input = android.widget.EditText(this).apply {
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            hint = "输入秒数 (1-60)"
+            setText(timerManager.getCurrentDuration().toString())
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("自定义倒计时")
+            .setView(input)
+            .setPositiveButton("确定") { _, _ ->
+                val seconds = input.text.toString().toIntOrNull() ?: 0
+                timerManager.setDuration(seconds)
+                binding.btnTimer.contentDescription = timerManager.getDisplayText()
+                Toast.makeText(this, "倒计时: ${timerManager.getDisplayText()}", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    // ===== 相机启动 =====
+
+    private fun startCamera() {
+        val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
+        cameraProviderFuture.addListener({
+            cameraProvider = cameraProviderFuture.get()
+
+            // 设置PreviewView的实现模式 - 使用兼容模式确保画面正常
+            binding.previewView.implementationMode = androidx.camera.view.PreviewView.ImplementationMode.COMPATIBLE
+
+            // 设置预览 - 16:9比例
+            val preview = Preview.Builder()
+                .setTargetAspectRatio(androidx.camera.core.AspectRatio.RATIO_16_9)
+                .build()
+                .also {
+                    it.setSurfaceProvider(binding.previewView.surfaceProvider)
+                }
+
+            // 设置拍照 - 16:9比例
+            imageCapture = ImageCapture.Builder()
+                .setTargetAspectRatio(androidx.camera.core.AspectRatio.RATIO_16_9)
+                .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                .build()
+
+            // 设置图像分析
+            val imageAnalysis = ImageAnalysis.Builder()
+                .setTargetAspectRatio(androidx.camera.core.AspectRatio.RATIO_16_9)
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .build()
+                .also { it.setAnalyzer(cameraExecutor, SceneAnalyzer()) }
+
+            // 设置相机选择器
+            val cameraSelector = CameraSelector.Builder()
+                .requireLensFacing(lensFacing)
+                .build()
+
+            try {
+                cameraProvider?.unbindAll()
+                camera = cameraProvider?.bindToLifecycle(
+                    this, cameraSelector, preview, imageCapture, imageAnalysis
+                )
+                Log.d(TAG, "相机启动成功")
+            } catch (e: Exception) {
+                Log.e(TAG, "相机启动失败", e)
+                Toast.makeText(this, "相机启动失败", Toast.LENGTH_SHORT).show()
+            }
+        }, ContextCompat.getMainExecutor(this))
+    }
+
+    // ===== 场景分析 =====
+
+    private inner class SceneAnalyzer : ImageAnalysis.Analyzer {
+
+        /** 上次执行分析的时间戳，用于节流 */
+        private var lastAnalysisAt = 0L
+
+        /** 上次已下发参数的场景，用于避免重复下发 */
+        private var lastAppliedScene: SceneType? = null
+
+        override fun analyze(imageProxy: ImageProxy) {
+            try {
+                // ① 节流：未到采样间隔直接丢弃本帧
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastAnalysisAt < ANALYSIS_INTERVAL_MS) {
+                    return
+                }
+                lastAnalysisAt = now
+
+                // ② 分析
+                val result = sceneClassifier?.analyzeImage(imageProxy) ?: return
+
+                updateSceneUI(result)
+                updateCompositionForScene(result.sceneType)
+
+                // ③ 只在场景真正变化时才下发参数
+                //    此前每帧都调 applySceneParams()，配合"随机场景"的模拟模式，
+                //    会导致曝光补偿每帧被改写成不同预设值，画面明显抖动
+                if (result.sceneType != lastAppliedScene) {
+                    lastAppliedScene = result.sceneType
+                    parameterManager.applySceneParams(camera, result.sceneType)
+                }
+
+                // 人脸检测暂时禁用（ML Kit在某些设备上会崩溃）
+                // TODO: 后续使用TensorFlow Lite替代ML Kit进行人脸检测
+            } catch (e: Exception) {
+                Log.e(TAG, "图像分析失败", e)
+            } finally {
+                imageProxy.close()
+            }
+        }
+    }
+
+    private fun updateSceneUI(result: SceneResult) {
+        runOnUiThread { binding.chipScene.text = result.getDisplayText() }
+    }
+
+    private fun updateCompositionForScene(sceneType: SceneType) {
+        // 场景切换时只更新提示文字，不改变构图类型
+        if (sceneType != lastSceneType) {
+            lastSceneType = sceneType
+            val recommendation = compositionRecommender.recommend(sceneType)
+
+            runOnUiThread {
+                // 只显示提示文字，不改变构图线
+                binding.compositionOverlay.setGuideInfo(recommendation.guideText, recommendation.tip)
+            }
+        }
+    }
+
+    private fun detectFaceForBeauty(imageProxy: ImageProxy) {
+        try {
+            val bitmap = imageProxyToBitmap(imageProxy) ?: return
+            faceDetector?.detectFaces(bitmap, imageProxy.imageInfo.rotationDegrees,
+                object : FaceDetectorHelper.DetectionCallback {
+                    override fun onFacesDetected(faces: List<FaceDetectorHelper.FaceInfo>) {
+                        if (faces.isNotEmpty()) {
+                            lastFaceBounds = faces[0].bounds
+                            if (!isBeautyEnabled) {
+                                runOnUiThread { binding.beautyDialog.visibility = View.VISIBLE }
+                            }
+                        }
+                    }
+                    override fun onDetectionError(e: Exception) {
+                        Log.e(TAG, "人脸检测失败", e)
+                    }
+                })
+            bitmap.recycle()
+        } catch (e: Exception) {
+            Log.e(TAG, "人脸检测流程异常", e)
+        }
+    }
+
+    // ===== 拍照流程 =====
+
+    private fun onCaptureClick() {
+        // 去掉"正在拍照..."的提示：倒计时模式下这句话会误导用户以为已经拍了
+        if (timerManager.getCurrentDuration() == TimerManager.TIMER_OFF) {
+            capturePhoto()
+        } else {
+            startCountdown()
+        }
+    }
+
+    private fun startCountdown() {
+        binding.tvTimer.visibility = View.VISIBLE
+        timerManager.start(object : TimerManager.TimerCallback {
+            override fun onTick(secondsRemaining: Int) {
+                runOnUiThread { binding.tvTimer.text = secondsRemaining.toString() }
+            }
+            override fun onFinish() {
+                runOnUiThread {
+                    binding.tvTimer.visibility = View.GONE
+                    capturePhoto()
+                }
+            }
+            override fun onCancel() {
+                runOnUiThread { binding.tvTimer.visibility = View.GONE }
+            }
+        })
+    }
+
+    private fun capturePhoto() {
+        val imageCapture = imageCapture ?: return
+        binding.btnCapture.isEnabled = false
+
+        imageCapture.takePicture(cameraExecutor,
+            object : ImageCapture.OnImageCapturedCallback() {
+                override fun onCaptureSuccess(image: ImageProxy) {
+                    try {
+                        var bitmap = imageProxyToBitmap(image)
+                        if (bitmap != null) {
+                            // 应用美颜
+                            if (isBeautyEnabled && beautySettings.isEnabled) {
+                                bitmap = beautyProcessor.applyBeauty(bitmap, beautySettings, lastFaceBounds)
+                            }
+                            // 应用饱和度/对比度/白平衡/锐度
+                            // （此前这四个调节项只写进了 ParameterManager 的字段，从未落到画面上）
+                            val saturation = parameterManager.getCurrentSaturation()
+                            val contrast = parameterManager.getCurrentContrast()
+                            val whiteBalance = parameterManager.getCurrentWhiteBalance()
+                            val sharpness = parameterManager.getCurrentSharpness()
+                            if (ImageAdjuster.hasVisibleEffect(saturation, contrast, whiteBalance, sharpness)) {
+                                bitmap = ImageAdjuster.apply(bitmap, saturation, contrast, whiteBalance, sharpness)
+                            }
+                            // 应用滤镜
+                            if (currentFilter != FilterProcessor.FilterType.NONE) {
+                                bitmap = filterProcessor.applyFilter(bitmap, currentFilter)
+                            }
+                            saveBitmapToGallery(bitmap)
+                        }
+                    } catch (e: Exception) {
+                        Log.e(TAG, "处理拍照结果失败", e)
+                        runOnUiThread { Toast.makeText(this@MainActivity, "拍照处理失败", Toast.LENGTH_SHORT).show() }
+                    } finally {
+                        image.close()
+                        runOnUiThread { binding.btnCapture.isEnabled = true }
+                    }
+                }
+
+                override fun onError(exception: ImageCaptureException) {
+                    Log.e(TAG, "拍照失败", exception)
+                    runOnUiThread {
+                        binding.btnCapture.isEnabled = true
+                        Toast.makeText(this@MainActivity, "拍照失败", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            })
+    }
+
+    private fun saveBitmapToGallery(bitmap: Bitmap) {
+        try {
+            val fileName = "ZM_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())}.jpg"
+            Log.d(TAG, "开始保存照片: $fileName")
+
+            val contentValues = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/ZhimeiCamera")
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                }
+            }
+
+            val resolver = contentResolver
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, contentValues)
+            Log.d(TAG, "MediaStore URI: $uri")
+
+            if (uri != null) {
+                // 保存最后一张照片的URI
+                lastPhotoUri = uri
+
+                val outputStream: OutputStream? = resolver.openOutputStream(uri)
+                outputStream?.use { bitmap.compress(Bitmap.CompressFormat.JPEG, 95, it) }
+                Log.d(TAG, "照片写入成功")
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    contentValues.clear()
+                    contentValues.put(MediaStore.Images.Media.IS_PENDING, 0)
+                    resolver.update(uri, contentValues, null, null)
+                }
+                runOnUiThread { Toast.makeText(this, "照片已保存到相册", Toast.LENGTH_SHORT).show() }
+            } else {
+                Log.e(TAG, "MediaStore URI为空")
+                runOnUiThread { Toast.makeText(this, "保存失败：无法创建文件", Toast.LENGTH_SHORT).show() }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "保存照片失败", e)
+            runOnUiThread { Toast.makeText(this, "保存失败: ${e.message}", Toast.LENGTH_SHORT).show() }
+        }
+    }
+
+    // ===== 工具方法 =====
+
+    private fun imageProxyToBitmap(imageProxy: ImageProxy): Bitmap? {
+        return try {
+            // 检查planes数量
+            val planes = imageProxy.planes
+            if (planes.isEmpty()) {
+                Log.e(TAG, "ImageProxy没有planes")
+                return null
+            }
+
+            // 如果只有1个plane（JPEG格式），直接解码
+            if (planes.size == 1) {
+                val buffer = planes[0].buffer
+                val bytes = ByteArray(buffer.remaining())
+                buffer.get(bytes)
+                val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                return rotateBitmap(bitmap, imageProxy.imageInfo.rotationDegrees)
+            }
+
+            // 如果有3个planes（YUV格式），使用NV21转换
+            if (planes.size >= 3) {
+                val yBuffer = planes[0].buffer
+                val uBuffer = planes[1].buffer
+                val vBuffer = planes[2].buffer
+                val ySize = yBuffer.remaining()
+                val uSize = uBuffer.remaining()
+                val vSize = vBuffer.remaining()
+                val nv21 = ByteArray(ySize + uSize + vSize)
+                yBuffer.get(nv21, 0, ySize)
+                vBuffer.get(nv21, ySize, vSize)
+                uBuffer.get(nv21, ySize + vSize, uSize)
+                val yuvImage = YuvImage(nv21, ImageFormat.NV21, imageProxy.width, imageProxy.height, null)
+                val out = ByteArrayOutputStream()
+                yuvImage.compressToJpeg(Rect(0, 0, imageProxy.width, imageProxy.height), 100, out)
+                val bitmap = BitmapFactory.decodeByteArray(out.toByteArray(), 0, out.size())
+                return rotateBitmap(bitmap, imageProxy.imageInfo.rotationDegrees)
+            }
+
+            Log.e(TAG, "不支持的planes数量: ${planes.size}")
+            null
+        } catch (e: Exception) {
+            Log.e(TAG, "ImageProxy转换失败", e)
+            null
+        }
+    }
+
+    private fun rotateBitmap(bitmap: Bitmap?, rotationDegrees: Int): Bitmap? {
+        if (bitmap == null || rotationDegrees == 0) return bitmap
+        val matrix = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
+        return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+    }
+
+    private fun openLastPhoto() {
+        try {
+            // 如果有最后一张照片的URI，直接打开
+            if (lastPhotoUri != null) {
+                val intent = android.content.Intent(android.content.Intent.ACTION_VIEW)
+                intent.setDataAndType(lastPhotoUri, "image/jpeg")
+                intent.addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                startActivity(intent)
+                return
+            }
+
+            // 如果没有保存的URI，查询最新的照片
+            val projection = arrayOf(MediaStore.Images.Media._ID)
+            val sortOrder = "${MediaStore.Images.Media.DATE_ADDED} DESC"
+            val cursor = contentResolver.query(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                projection,
+                "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?",
+                arrayOf("%ZhimeiCamera%"),
+                sortOrder
+            )
+
+            cursor?.use {
+                if (it.moveToFirst()) {
+                    val id = it.getLong(it.getColumnIndexOrThrow(MediaStore.Images.Media._ID))
+                    val uri = android.content.ContentUris.withAppendedId(
+                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id
+                    )
+                    lastPhotoUri = uri
+                    val intent = android.content.Intent(android.content.Intent.ACTION_VIEW)
+                    intent.setDataAndType(uri, "image/jpeg")
+                    intent.addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    startActivity(intent)
+                } else {
+                    Toast.makeText(this, "还没有拍摄照片", Toast.LENGTH_SHORT).show()
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "打开照片失败", e)
+            Toast.makeText(this, "无法打开照片", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun allPermissionsGranted() = REQUIRED_PERMISSIONS.all {
+        ContextCompat.checkSelfPermission(baseContext, it) == PackageManager.PERMISSION_GRANTED
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQUEST_CODE_PERMISSIONS) {
+            if (allPermissionsGranted()) {
+                startCamera()
+            } else {
+                Toast.makeText(this, "需要相机权限才能使用，请在设置中授权", Toast.LENGTH_LONG).show()
+                // 再次请求权限，而不是直接关闭
+                ActivityCompat.requestPermissions(this, REQUIRED_PERMISSIONS, REQUEST_CODE_PERMISSIONS)
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        cameraExecutor.shutdown()
+        sceneClassifier?.close()
+        faceDetector?.close()
+        timerManager.release()
+    }
+}

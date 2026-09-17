@@ -1,0 +1,342 @@
+package com.zhimei.camera.ui
+
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.DashPathEffect
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
+import android.util.AttributeSet
+import android.view.View
+import com.zhimei.camera.R
+
+class CompositionOverlay @JvmOverloads constructor(
+    context: Context,
+    attrs: AttributeSet? = null,
+    defStyleAttr: Int = 0
+) : View(context, attrs, defStyleAttr) {
+
+    /**
+     * 构图类型枚举 - 共12种
+     */
+    enum class CompositionType(val displayName: String) {
+        NONE("关闭"),
+        RULE_OF_THIRDS("三分法"),
+        GOLDEN_RATIO("黄金分割"),
+        LEADING_LINES("引导线"),
+        GRID("九宫格"),
+        DIAGONAL("对角线"),
+        SYMMETRY("对称"),
+        FRAME_IN_FRAME("框架"),
+        CENTER("中心"),
+        S_CURVE("S曲线"),
+        TRIANGLE("三角形"),
+        NEGATIVE_SPACE("留白")
+    }
+
+    private var compositionType = CompositionType.GRID
+    private var isVisible = true
+
+    // 动态指引信息
+    private var guideText: String? = null
+    private var tipText: String? = null
+
+    // 引导箭头
+    private var arrowStartX = 0f
+    private var arrowStartY = 0f
+    private var arrowEndX = 0f
+    private var arrowEndY = 0f
+    private var showArrow = false
+
+    // 画笔
+    private val linePaint = Paint().apply {
+        color = context.getColor(R.color.composition_line)
+        strokeWidth = 2f
+        style = Paint.Style.STROKE
+        isAntiAlias = true
+    }
+
+    private val dashLinePaint = Paint().apply {
+        color = context.getColor(R.color.composition_line)
+        strokeWidth = 2f
+        style = Paint.Style.STROKE
+        isAntiAlias = true
+        pathEffect = DashPathEffect(floatArrayOf(10f, 10f), 0f)
+    }
+
+    private val highlightPaint = Paint().apply {
+        color = context.getColor(R.color.composition_highlight)
+        style = Paint.Style.FILL
+        isAntiAlias = true
+    }
+
+    private val guideTextPaint = Paint().apply {
+        color = context.getColor(R.color.white)
+        textSize = 40f
+        isAntiAlias = true
+        textAlign = Paint.Align.CENTER
+        setShadowLayer(4f, 2f, 2f, 0x80000000.toInt())
+    }
+
+    private val tipTextPaint = Paint().apply {
+        color = context.getColor(R.color.white_70)
+        textSize = 30f
+        isAntiAlias = true
+        textAlign = Paint.Align.CENTER
+        setShadowLayer(3f, 1f, 1f, 0x80000000.toInt())
+    }
+
+    private val arrowPaint = Paint().apply {
+        color = context.getColor(R.color.composition_guide_arrow)
+        strokeWidth = 3f
+        style = Paint.Style.STROKE
+        isAntiAlias = true
+        strokeCap = Paint.Cap.ROUND
+    }
+
+    private val arrowHeadPaint = Paint().apply {
+        color = context.getColor(R.color.composition_guide_arrow)
+        style = Paint.Style.FILL
+        isAntiAlias = true
+    }
+
+    private val arrowPath = Path()
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        if (!isVisible) return
+
+        val w = width.toFloat()
+        val h = height.toFloat()
+
+        when (compositionType) {
+            CompositionType.RULE_OF_THIRDS -> drawRuleOfThirds(canvas, w, h)
+            CompositionType.GOLDEN_RATIO -> drawGoldenRatio(canvas, w, h)
+            CompositionType.LEADING_LINES -> drawLeadingLines(canvas, w, h)
+            CompositionType.GRID -> drawGrid(canvas, w, h)
+            CompositionType.DIAGONAL -> drawDiagonal(canvas, w, h)
+            CompositionType.SYMMETRY -> drawSymmetry(canvas, w, h)
+            CompositionType.FRAME_IN_FRAME -> drawFrameInFrame(canvas, w, h)
+            CompositionType.CENTER -> drawCenter(canvas, w, h)
+            CompositionType.S_CURVE -> drawSCurve(canvas, w, h)
+            CompositionType.TRIANGLE -> drawTriangle(canvas, w, h)
+            CompositionType.NEGATIVE_SPACE -> drawNegativeSpace(canvas, w, h)
+            CompositionType.NONE -> {}
+        }
+
+        if (showArrow) {
+            drawGuideArrow(canvas, arrowStartX, arrowStartY, arrowEndX, arrowEndY)
+        }
+
+        guideText?.let { text ->
+            val bgRect = RectF(
+                w / 2 - guideTextPaint.measureText(text) / 2 - 16f,
+                h - 180f,
+                w / 2 + guideTextPaint.measureText(text) / 2 + 16f,
+                h - 130f
+            )
+            val bgPaint = Paint().apply { color = 0x80000000.toInt(); isAntiAlias = true }
+            canvas.drawRoundRect(bgRect, 8f, 8f, bgPaint)
+            canvas.drawText(text, w / 2, h - 148f, guideTextPaint)
+        }
+
+        tipText?.let { text ->
+            canvas.drawText(text, w / 2, h - 110f, tipTextPaint)
+        }
+    }
+
+    // ===== 12种构图绘制 =====
+
+    /** 三分法/九宫格 */
+    private fun drawRuleOfThirds(canvas: Canvas, w: Float, h: Float) {
+        val tw = w / 3; val th = h / 3
+        canvas.drawLine(tw, 0f, tw, h, linePaint)
+        canvas.drawLine(tw * 2, 0f, tw * 2, h, linePaint)
+        canvas.drawLine(0f, th, w, th, linePaint)
+        canvas.drawLine(0f, th * 2, w, th * 2, linePaint)
+        listOf(tw to th, tw * 2 to th, tw to th * 2, tw * 2 to th * 2).forEach { (x, y) ->
+            canvas.drawCircle(x, y, 8f, highlightPaint)
+        }
+    }
+
+    /** 黄金分割 */
+    private fun drawGoldenRatio(canvas: Canvas, w: Float, h: Float) {
+        val r = 1.618f; val gw = w / r; val gh = h / r
+        canvas.drawLine(gw, 0f, gw, h, dashLinePaint)
+        canvas.drawLine(w - gw, 0f, w - gw, h, dashLinePaint)
+        canvas.drawLine(0f, gh, w, gh, dashLinePaint)
+        canvas.drawLine(0f, h - gh, w, h - gh, dashLinePaint)
+        listOf(gw to gh, w - gw to gh, gw to h - gh, w - gw to h - gh).forEach { (x, y) ->
+            canvas.drawCircle(x, y, 10f, highlightPaint)
+        }
+    }
+
+    /** 引导线（四角汇聚到中心） */
+    private fun drawLeadingLines(canvas: Canvas, w: Float, h: Float) {
+        val cx = w / 2; val cy = h / 2
+        canvas.drawLine(0f, h, cx, cy, linePaint)
+        canvas.drawLine(w, h, cx, cy, linePaint)
+        canvas.drawLine(0f, 0f, cx, cy, linePaint)
+        canvas.drawLine(w, 0f, cx, cy, linePaint)
+        canvas.drawCircle(cx, cy, 12f, highlightPaint)
+    }
+
+    /** 九宫格（4x4网格） */
+    private fun drawGrid(canvas: Canvas, w: Float, h: Float) {
+        val n = 4; val cw = w / n; val ch = h / n
+        for (i in 1 until n) {
+            canvas.drawLine(cw * i, 0f, cw * i, h, linePaint)
+            canvas.drawLine(0f, ch * i, w, ch * i, linePaint)
+        }
+    }
+
+    /** 对角线构图 */
+    private fun drawDiagonal(canvas: Canvas, w: Float, h: Float) {
+        canvas.drawLine(0f, 0f, w, h, linePaint)
+        canvas.drawLine(w, 0f, 0f, h, linePaint)
+        // 交叉点
+        canvas.drawCircle(w / 2, h / 2, 10f, highlightPaint)
+        // 对角区域提示
+        val zonePaint = Paint().apply { color = 0x20FFFFFF; isAntiAlias = true; style = Paint.Style.FILL }
+        val path = Path()
+        path.moveTo(0f, 0f); path.lineTo(w / 2, 0f); path.lineTo(0f, h / 2); path.close()
+        canvas.drawPath(path, zonePaint)
+        val path2 = Path()
+        path2.moveTo(w, h); path2.lineTo(w / 2, h); path2.lineTo(w, h / 2); path2.close()
+        canvas.drawPath(path2, zonePaint)
+    }
+
+    /** 对称构图 */
+    private fun drawSymmetry(canvas: Canvas, w: Float, h: Float) {
+        // 中轴线
+        canvas.drawLine(w / 2, 0f, w / 2, h, linePaint)
+        // 中横线
+        canvas.drawLine(0f, h / 2, w, h / 2, linePaint)
+        // 对称区域标记
+        val symPaint = Paint().apply { color = 0x15FFFFFF; isAntiAlias = true; style = Paint.Style.FILL }
+        canvas.drawRect(0f, 0f, w / 2, h, symPaint)
+        // 对称箭头
+        val arrowSize = 30f
+        // 左箭头
+        canvas.drawLine(w / 2 - arrowSize, h / 2, w / 2 - 8f, h / 2, arrowPaint)
+        // 右箭头
+        canvas.drawLine(w / 2 + arrowSize, h / 2, w / 2 + 8f, h / 2, arrowPaint)
+    }
+
+    /** 框架构图（内框） */
+    private fun drawFrameInFrame(canvas: Canvas, w: Float, h: Float) {
+        val margin = 0.12f
+        val left = w * margin; val top = h * margin
+        val right = w * (1 - margin); val bottom = h * (1 - margin)
+        // 外框（虚线）
+        canvas.drawRect(left, top, right, bottom, dashLinePaint)
+        // 内框（实线）
+        val innerMargin = 0.25f
+        val il = w * innerMargin; val it = h * innerMargin
+        val ir = w * (1 - innerMargin); val ib = h * (1 - innerMargin)
+        canvas.drawRect(il, it, ir, ib, linePaint)
+        // 连接角
+        canvas.drawLine(left, top, il, it, linePaint)
+        canvas.drawLine(right, top, ir, it, linePaint)
+        canvas.drawLine(left, bottom, il, ib, linePaint)
+        canvas.drawLine(right, bottom, ir, ib, linePaint)
+    }
+
+    /** 中心构图 */
+    private fun drawCenter(canvas: Canvas, w: Float, h: Float) {
+        val cx = w / 2; val cy = h / 2
+        // 十字准星
+        canvas.drawLine(cx - 40, cy, cx + 40, cy, linePaint)
+        canvas.drawLine(cx, cy - 40, cx, cy + 40, linePaint)
+        // 中心圆
+        canvas.drawCircle(cx, cy, 30f, linePaint)
+        canvas.drawCircle(cx, cy, 60f, dashLinePaint)
+        // 中心点
+        canvas.drawCircle(cx, cy, 6f, highlightPaint)
+    }
+
+    /** S曲线构图 */
+    private fun drawSCurve(canvas: Canvas, w: Float, h: Float) {
+        val path = Path()
+        path.moveTo(0f, h * 0.8f)
+        path.cubicTo(w * 0.3f, h * 0.6f, w * 0.7f, h * 0.4f, w, h * 0.2f)
+        canvas.drawPath(path, linePaint)
+        // 辅助虚线
+        val dashPath = Path()
+        dashPath.moveTo(0f, h * 0.85f)
+        dashPath.cubicTo(w * 0.3f, h * 0.65f, w * 0.7f, h * 0.45f, w, h * 0.25f)
+        canvas.drawPath(dashPath, dashLinePaint)
+        // 起止点
+        canvas.drawCircle(0f, h * 0.8f, 8f, highlightPaint)
+        canvas.drawCircle(w, h * 0.2f, 8f, highlightPaint)
+    }
+
+    /** 三角形构图 */
+    private fun drawTriangle(canvas: Canvas, w: Float, h: Float) {
+        val path = Path()
+        path.moveTo(w / 2, h * 0.15f)
+        path.lineTo(w * 0.1f, h * 0.85f)
+        path.lineTo(w * 0.9f, h * 0.85f)
+        path.close()
+        canvas.drawPath(path, linePaint)
+        // 顶点高亮
+        canvas.drawCircle(w / 2, h * 0.15f, 8f, highlightPaint)
+        canvas.drawCircle(w * 0.1f, h * 0.85f, 8f, highlightPaint)
+        canvas.drawCircle(w * 0.9f, h * 0.85f, 8f, highlightPaint)
+    }
+
+    /** 留白构图 */
+    private fun drawNegativeSpace(canvas: Canvas, w: Float, h: Float) {
+        // 主体区域（小矩形）
+        val subjectArea = RectF(w * 0.6f, h * 0.55f, w * 0.9f, h * 0.85f)
+        canvas.drawRect(subjectArea, linePaint)
+        canvas.drawCircle(subjectArea.centerX(), subjectArea.centerY(), 8f, highlightPaint)
+        // 留白区域标记
+        val spacePaint = Paint().apply { color = 0x10FFFFFF; isAntiAlias = true; style = Paint.Style.FILL }
+        val spacePath = Path()
+        spacePath.addRect(RectF(0f, 0f, w, h), Path.Direction.CW)
+        spacePath.addRect(subjectArea, Path.Direction.CCW)
+        canvas.drawPath(spacePath, spacePaint)
+        // 箭头指向主体
+        drawGuideArrow(canvas, w * 0.2f, h * 0.3f, subjectArea.centerX(), subjectArea.centerY())
+    }
+
+    // ===== 辅助绘制 =====
+
+    private fun drawGuideArrow(canvas: Canvas, sx: Float, sy: Float, ex: Float, ey: Float) {
+        arrowPath.reset()
+        arrowPath.moveTo(sx, sy)
+        arrowPath.lineTo(ex, ey)
+        canvas.drawPath(arrowPath, arrowPaint)
+
+        val angle = Math.atan2((ey - sy).toDouble(), (ex - sx).toDouble())
+        val arrowSize = 24f; val arrowAngle = Math.PI / 6
+        val ax1 = ex - arrowSize * Math.cos(angle - arrowAngle).toFloat()
+        val ay1 = ey - arrowSize * Math.sin(angle - arrowAngle).toFloat()
+        val ax2 = ex - arrowSize * Math.cos(angle + arrowAngle).toFloat()
+        val ay2 = ey - arrowSize * Math.sin(angle + arrowAngle).toFloat()
+
+        val headPath = Path()
+        headPath.moveTo(ex, ey); headPath.lineTo(ax1, ay1); headPath.lineTo(ax2, ay2); headPath.close()
+        canvas.drawPath(headPath, arrowHeadPaint)
+    }
+
+    // ===== 公开方法 =====
+
+    fun toggleVisibility() { isVisible = !isVisible; invalidate() }
+
+    fun setCompositionType(type: CompositionType) { compositionType = type; invalidate() }
+
+    fun getCompositionType(): CompositionType = compositionType
+
+    fun setGuideInfo(text: String?, tip: String?) { guideText = text; tipText = tip; invalidate() }
+
+    fun setGuideArrow(startX: Float, startY: Float, endX: Float, endY: Float) {
+        arrowStartX = startX; arrowStartY = startY; arrowEndX = endX; arrowEndY = endY
+        showArrow = true; invalidate()
+    }
+
+    fun hideGuideArrow() { showArrow = false; invalidate() }
+
+    fun setVisible(visible: Boolean) { isVisible = visible; invalidate() }
+}
