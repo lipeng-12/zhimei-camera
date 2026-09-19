@@ -2,6 +2,7 @@ package com.zhimei.camera
 
 import android.Manifest
 import android.content.ContentValues
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Rect
@@ -37,6 +38,8 @@ import com.zhimei.camera.beauty.BeautyProcessor
 import com.zhimei.camera.camera.DeviceCapability
 import com.zhimei.camera.camera.FrameConverter
 import com.zhimei.camera.databinding.ActivityMainBinding
+import com.zhimei.camera.debug.PerfMonitor
+import com.zhimei.camera.debug.PerfOverlay
 import com.zhimei.camera.filter.FilterProcessor
 import com.zhimei.camera.params.ImageAdjuster
 import com.zhimei.camera.params.ParameterManager
@@ -69,6 +72,18 @@ class MainActivity : AppCompatActivity() {
      * 这样无需为每台机型写死分支，用户换手机也不用改代码。
      */
     private var deviceCapabilities: DeviceCapability.Capabilities? = null
+
+    /**
+     * 性能仪表（M1-05）。
+     *
+     * 仅在**可调试包**中创建：正式发布不会显示，避免影响用户。
+     * 用于实时查看 UI 帧率 / 分析耗时 / 推理耗时 / 内存，
+     * 让每次代码改动都能立刻看出是变好还是变坏。
+     */
+    private var perfMonitor: PerfMonitor? = null
+
+    /** 性能仪表是否已展开（默认隐藏，长按顶部信息栏切换）。 */
+    private var perfOverlayVisible = false
 
     // AI模块
     private var sceneClassifier: SceneClassifier? = null
@@ -154,6 +169,7 @@ class MainActivity : AppCompatActivity() {
             ActivityCompat.requestPermissions(this, REQUIRED_PERMISSIONS, REQUEST_CODE_PERMISSIONS)
         }
 
+        setupPerfMonitor()
         setupUI()
         Log.i(TAG, "onCreate 完成: 初始构图=${compositionTypes[currentCompositionIndex].displayName}, " +
                 "初始滤镜=${currentFilter.displayName}, 倒计时=${timerManager.getDisplayText()}")
@@ -162,6 +178,17 @@ class MainActivity : AppCompatActivity() {
     // ===== UI初始化 =====
 
     private fun setupUI() {
+        // 性能仪表切换（M1-05）：长按顶部信息栏显隐。
+        // 仅在可调试包中响应，正式包长按无反应。
+        binding.topBar.setOnLongClickListener {
+            if (perfMonitor == null) {
+                Log.d(TAG, "长按顶部栏：当前为正式包，性能仪表不可用")
+                return@setOnLongClickListener false
+            }
+            setPerfOverlayVisible(!perfOverlayVisible)
+            true
+        }
+
         // 拍照
         binding.btnCapture.setOnClickListener {
             onCaptureClick()
@@ -455,13 +482,18 @@ class MainActivity : AppCompatActivity() {
                 // ② 分析
                 val startedAt = now
                 val result = sceneClassifier?.analyzeImage(imageProxy)
+                val costMs = SystemClock.elapsedRealtime() - startedAt
+
+                // 上报性能仪表（M1-05）：成功与失败都记录，便于发现异常帧
+                perfMonitor?.recordAnalysis(costMs, sceneClassifier?.lastInferenceMs ?: -1L)
+
                 if (result == null) {
-                    Log.w(TAG, "第 $analyzedFrames 帧分析返回空结果（图像转换失败或推理异常）")
+                    Log.w(TAG, "第 $analyzedFrames 帧分析返回空结果（图像转换失败或推理异常），耗时=${costMs}ms")
                     return
                 }
                 Log.v(TAG, "分析第 $analyzedFrames 帧: ${imageProxy.width}x${imageProxy.height} " +
                         "format=${imageProxy.format} rotation=${imageProxy.imageInfo.rotationDegrees} " +
-                        "耗时=${SystemClock.elapsedRealtime() - startedAt}ms → " +
+                        "耗时=${costMs}ms → " +
                         "${result.sceneType.displayName}(${result.getConfidencePercent()}%)")
 
                 updateSceneUI(result)
@@ -695,6 +727,84 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // ===== 性能仪表（M1-05，仅调试包可见）=====
+
+    /**
+     * 初始化性能仪表。
+     *
+     * 仅**可调试包**启用：正式发布不创建采集器，长按也不会显示，避免影响用户与耗电。
+     * 这里用 `ApplicationInfo.FLAG_DEBUGGABLE` 判断，而不是 `BuildConfig.DEBUG`，
+     * 因为本项目未开启 `buildFeatures.buildConfig`，用系统标志更省事且同样可靠。
+     */
+    private fun setupPerfMonitor() {
+        val debuggable = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (!debuggable) {
+            Log.i(TAG, "正式包：性能仪表不启用")
+            return
+        }
+        perfMonitor = PerfMonitor(this) { snapshot -> renderPerfSnapshot(snapshot) }
+        Log.i(TAG, "性能仪表已就绪（长按顶部信息栏显隐）")
+    }
+
+    /**
+     * 切换性能仪表显隐。
+     *
+     * 展开时才启动采集、收起时立即停止——采集涉及 FrameMetrics 与每秒内存查询，
+     * 不需要时应该完全停掉，避免"为了看性能反而把性能拖慢"。
+     */
+    private fun setPerfOverlayVisible(visible: Boolean) {
+        perfOverlayVisible = visible
+        binding.perfOverlay.visibility = if (visible) View.VISIBLE else View.GONE
+        if (visible) {
+            binding.perfOverlay.setTitle("性能仪表 · 长按顶部收起")
+            perfMonitor?.start()
+        } else {
+            perfMonitor?.stop()
+        }
+        Log.i(TAG, "性能仪表${if (visible) "已展开（开始采集）" else "已收起（停止采集）"}")
+    }
+
+    /** 把一次快照渲染成仪表上的若干行（每秒一次，不在 onDraw 中做任何格式化）。 */
+    private fun renderPerfSnapshot(s: PerfMonitor.Snapshot) {
+        if (!perfOverlayVisible) return
+        val lines = listOf(
+            PerfOverlay.Line(
+                label = "主线程",
+                value = if (s.uiFps < 0) "—" else String.format(Locale.US, "%.1f fps", s.uiFps),
+                level = when {
+                    s.uiFps < 0 -> PerfOverlay.Level.NORMAL
+                    s.uiFps < 30 -> PerfOverlay.Level.BAD
+                    s.uiFps < 45 -> PerfOverlay.Level.WARN
+                    else -> PerfOverlay.Level.GOOD
+                }
+            ),
+            PerfOverlay.Line(
+                "卡顿帧", "${s.jankFrames}",
+                if (s.jankFrames > 5) PerfOverlay.Level.WARN else PerfOverlay.Level.NORMAL
+            ),
+            PerfOverlay.Line(
+                "分析", String.format(Locale.US, "%.1f 次/秒 · %d ms", s.analysisFps, s.analysisMs),
+                if (s.analysisMs > 60) PerfOverlay.Level.WARN else PerfOverlay.Level.NORMAL
+            ),
+            PerfOverlay.Line(
+                "推理",
+                if (s.inferenceMs < 0) "未接入模型" else "${s.inferenceMs} ms",
+                if (s.inferenceMs > 100) PerfOverlay.Level.WARN else PerfOverlay.Level.NORMAL
+            ),
+            PerfOverlay.Line("Java堆", String.format(Locale.US, "%.1f MB", s.javaHeapMb)),
+            PerfOverlay.Line("Native堆", String.format(Locale.US, "%.1f MB", s.nativeHeapMb)),
+            PerfOverlay.Line(
+                "PSS", String.format(Locale.US, "%.1f MB", s.pssMb),
+                when {
+                    s.pssMb > 400 -> PerfOverlay.Level.BAD
+                    s.pssMb > 300 -> PerfOverlay.Level.WARN
+                    else -> PerfOverlay.Level.GOOD
+                }
+            )
+        )
+        binding.perfOverlay.update(lines)
+    }
+
     // ===== 工具方法 =====
 
     // 2026-09-19：原 imageProxyToBitmap / rotateBitmap 两个方法已删除，
@@ -827,6 +937,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         sceneClassifier?.close()
+        perfMonitor?.stop()
         timerManager.release()
         Log.i(TAG, "资源释放完成（耗时=${SystemClock.elapsedRealtime() - releaseStartedAt}ms）")
     }

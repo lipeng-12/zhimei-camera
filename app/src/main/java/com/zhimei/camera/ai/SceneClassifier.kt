@@ -48,6 +48,15 @@ class SceneClassifier(private val context: Context) {
     private val labels = listOf("风景", "建筑", "人像", "静物", "美食")
     private var isModelLoaded = false
 
+    /**
+     * 最近一次推理耗时（毫秒），未推理过时为 -1。
+     *
+     * 供性能仪表（M1-05）读取：分析线程写入、主线程读取，故标记 `@Volatile` 保证可见性。
+     */
+    @Volatile
+    var lastInferenceMs: Long = -1L
+        private set
+
     /** 降级模式提示只打印一次，避免每帧刷屏 */
     private var mockModeWarned = false
 
@@ -539,6 +548,8 @@ class SceneClassifier(private val context: Context) {
             val inferenceStartedAt = SystemClock.elapsedRealtime()
             interpreterRef.run(inputBuffer, outputBuffer)
             val inferenceMs = SystemClock.elapsedRealtime() - inferenceStartedAt
+            // 上报给性能仪表（M1-05）
+            lastInferenceMs = inferenceMs
 
             // 获取结果
             val results = outputBuffer[0]
