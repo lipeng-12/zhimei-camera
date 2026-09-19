@@ -45,6 +45,8 @@ import com.zhimei.camera.debug.PerfOverlay
 import com.zhimei.camera.filter.FilterProcessor
 import com.zhimei.camera.params.ImageAdjuster
 import com.zhimei.camera.params.ParameterManager
+import com.zhimei.camera.settings.Settings
+import com.zhimei.camera.settings.SettingsStore
 import com.zhimei.camera.timer.TimerManager
 import com.zhimei.camera.ui.CompositionOverlay
 import java.io.OutputStream
@@ -108,6 +110,13 @@ class MainActivity : AppCompatActivity() {
     private var beautySettings = BeautyProcessor.BeautySettings()
     private var lastFaceBounds: Rect? = null
     private var isBeautyEnabled = false
+
+    /**
+     * 设置持久化（M1-06）。在 [onCreate] 中初始化并加载一次。
+     *
+     * 用法：读走 [SettingsStore.current]（同步、零阻塞）；写调用 `setXxx()`（内存立即生效、异步落盘）。
+     */
+    private lateinit var settingsStore: SettingsStore
 
     // 倒计时
     private val timerManager = TimerManager()
@@ -192,6 +201,12 @@ class MainActivity : AppCompatActivity() {
             ActivityCompat.requestPermissions(this, REQUIRED_PERMISSIONS, REQUEST_CODE_PERMISSIONS)
         }
 
+        // 设置持久化（M1-06）：读回上次的开关与选择并应用，重启后不丢。
+        // 刻意放在 setupUI() 之前 —— 这样界面首次渲染就已经是"上次的样子"，
+        // 不会先显示默认值再跳变。
+        settingsStore = SettingsStore.get(this)
+        applySavedSettings(settingsStore.loadBlocking())
+
         setupPerfMonitor()
         setupUI()
         Log.i(TAG, "onCreate 完成: 初始构图=${compositionTypes[currentCompositionIndex].displayName}, " +
@@ -236,12 +251,14 @@ class MainActivity : AppCompatActivity() {
             binding.compositionOverlay.setCompositionType(type)
             binding.compositionOverlay.setGuideInfo(null, null)
             binding.compositionOverlay.hideGuideArrow()
+            settingsStore.setCompositionType(type.name)  // 持久化（M1-06）
             Toast.makeText(this, type.displayName, Toast.LENGTH_SHORT).show()
         }
 
         // 定时器：短按循环，长按自定义
         binding.btnTimer.setOnClickListener {
             timerManager.cycleTimerMode()
+            settingsStore.setTimerSeconds(timerManager.getCurrentDuration())  // 持久化（M1-06）
             binding.btnTimer.contentDescription = timerManager.getDisplayText()
             Toast.makeText(this, "倒计时: ${timerManager.getDisplayText()}", Toast.LENGTH_SHORT).show()
         }
@@ -281,6 +298,7 @@ class MainActivity : AppCompatActivity() {
             isBeautyEnabled = true
             binding.beautyDialog.visibility = View.GONE
             binding.beautyControls.visibility = View.VISIBLE
+            settingsStore.setBeautyEnabled(true)  // 持久化（M1-06）
             Log.i(TAG, "美颜开启: ${beautyProcessor.getSettingsDescription(beautySettings)}")
         }
         binding.btnBeautyOff.setOnClickListener {
@@ -288,6 +306,7 @@ class MainActivity : AppCompatActivity() {
             binding.beautyDialog.visibility = View.GONE
             binding.beautyControls.visibility = View.GONE
             beautySettings = BeautyProcessor.BeautySettings()
+            settingsStore.setBeautyEnabled(false)  // 持久化（M1-06）
             Log.i(TAG, "美颜关闭，参数已重置为默认值（磨皮/美白/瘦脸均归零）")
         }
 
@@ -345,6 +364,7 @@ class MainActivity : AppCompatActivity() {
                 setOnClickListener {
                     currentFilter = filterType
                     Log.i(TAG, "选择滤镜: ${filterType.iconRes} ${filterType.displayName}")
+                    settingsStore.setFilter(filterType.name)  // 持久化（M1-06）
                     Toast.makeText(this@MainActivity, filterType.displayName, Toast.LENGTH_SHORT).show()
                     // 更新选中状态
                     updateFilterSelection()
@@ -402,6 +422,7 @@ class MainActivity : AppCompatActivity() {
             .setPositiveButton("确定") { _, _ ->
                 val seconds = input.text.toString().toIntOrNull() ?: 0
                 timerManager.setDuration(seconds)
+                settingsStore.setTimerSeconds(timerManager.getCurrentDuration())  // 持久化（M1-06）
                 binding.btnTimer.contentDescription = timerManager.getDisplayText()
                 Toast.makeText(this, "倒计时: ${timerManager.getDisplayText()}", Toast.LENGTH_SHORT).show()
             }
@@ -751,6 +772,39 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ===== 性能仪表（M1-05，仅调试包可见）=====
+
+    /**
+     * 把持久化的设置应用到运行时状态与界面（M1-06）。
+     *
+     * 恢复时全部采用「**按名字查找，找不到就退回默认值**」，而不是按枚举下标 ——
+     * 下标会随枚举增删或调序而错位（体检问题 13 就是这类脆弱写法），存名字天然免疫。
+     */
+    private fun applySavedSettings(saved: Settings) {
+        // ① 滤镜
+        currentFilter = FilterProcessor.FilterType.values()
+            .firstOrNull { it.name == saved.filterName }
+            ?: FilterProcessor.FilterType.NONE
+
+        // ② 构图辅助线
+        val guideIndex = compositionTypes.indexOfFirst { it.name == saved.compositionType }
+        currentCompositionIndex = if (guideIndex >= 0) guideIndex else 0
+        binding.compositionOverlay.setCompositionType(compositionTypes[currentCompositionIndex])
+
+        // ③ 倒计时时长
+        timerManager.setDuration(saved.timerSeconds)
+        binding.btnTimer.contentDescription = timerManager.getDisplayText()
+
+        // ④ 美颜开关
+        isBeautyEnabled = saved.beautyEnabled
+
+        Log.i(
+            TAG,
+            "已恢复上次设置：滤镜=${currentFilter.displayName}，" +
+                    "构图=${compositionTypes[currentCompositionIndex].displayName}，" +
+                    "倒计时=${timerManager.getDisplayText()}，" +
+                    "美颜=${if (isBeautyEnabled) "开" else "关"}"
+        )
+    }
 
     /**
      * 初始化性能仪表。

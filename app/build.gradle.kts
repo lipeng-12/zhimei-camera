@@ -81,6 +81,12 @@ dependencies {
     // 结论：**"代码里没用到"不等于"可以移除"**，依赖还承担着版本冲突解决的职责。
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
 
+    // DataStore —— 设置项持久化（M1-06）
+    // 版本选 **1.0.0** 而非 1.1.x：自 1.1.0 起该库改为 Kotlin Multiplatform，
+    // 根 aar 只剩一个 AndroidManifest.xml（真正的代码在 `-android` 子模块中），
+    // 依赖解析多一层间接；1.0.0 是普通 Android 库、依赖更简单，在受限网络下更稳妥。
+    implementation("androidx.datastore:datastore-preferences:1.0.0")
+
     // 已于 M1-01 移除的依赖：
     //   androidx.lifecycle:lifecycle-runtime-ktx / lifecycle-viewmodel-ktx
     //     —— 代码里未使用 lifecycleScope / ViewModel 等 ktx 扩展，可安全移除。
