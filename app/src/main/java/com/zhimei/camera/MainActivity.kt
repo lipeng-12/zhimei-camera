@@ -31,6 +31,7 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.google.android.material.button.MaterialButton
 import com.zhimei.camera.ai.ModelAssets
+import com.zhimei.camera.ai.ModelRunner
 import com.zhimei.camera.ai.SceneClassifier
 import com.zhimei.camera.ai.SceneCompositionRecommender
 import com.zhimei.camera.ai.SceneResult
@@ -174,6 +175,14 @@ class MainActivity : AppCompatActivity() {
         // 能否被 TFLite 加载、输入输出张量形状是什么。
         // 这既让"模型有没有打进包"变得可见，也为 M1-03 的推理封装提供尺寸依据。
         modelInfos = ModelAssets.scan(this)
+
+        // 推理管线自检（M1-03 的验收手段）：对每个可加载的模型跑一次**真实推理**，
+        // 验证「加载 → 预处理 → 推理 → 读输出」整条链路可用，并打印张量形状、耗时与取值范围。
+        // 自检清单直接取自扫描结果（不硬编码文件名），新增模型会自动纳入。
+        // 仅在可调试包执行：GPU 初始化有百毫秒级开销，不宜拖慢正式包启动。
+        if (isDebuggable()) {
+            ModelRunner.selfTest(this, modelInfos.filter { it.loadable }.map { it.name })
+        }
 
         val permissionGranted = allPermissionsGranted()
         Log.d(TAG, "相机权限状态: ${if (permissionGranted) "已授权" else "未授权，发起申请"}")
@@ -747,18 +756,25 @@ class MainActivity : AppCompatActivity() {
      * 初始化性能仪表。
      *
      * 仅**可调试包**启用：正式发布不创建采集器，长按也不会显示，避免影响用户与耗电。
-     * 这里用 `ApplicationInfo.FLAG_DEBUGGABLE` 判断，而不是 `BuildConfig.DEBUG`，
-     * 因为本项目未开启 `buildFeatures.buildConfig`，用系统标志更省事且同样可靠。
      */
     private fun setupPerfMonitor() {
-        val debuggable = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
-        if (!debuggable) {
+        if (!isDebuggable()) {
             Log.i(TAG, "正式包：性能仪表不启用")
             return
         }
         perfMonitor = PerfMonitor(this) { snapshot -> renderPerfSnapshot(snapshot) }
         Log.i(TAG, "性能仪表已就绪（长按顶部信息栏显隐）")
     }
+
+    /**
+     * 是否可调试包。
+     *
+     * 用 `ApplicationInfo.FLAG_DEBUGGABLE` 判断，而不是 `BuildConfig.DEBUG`：
+     * 本项目未开启 `buildFeatures.buildConfig`，用系统标志更省事且同样可靠。
+     * 调试包专有的能力（性能仪表、模型管线自检）统一走此处判断，保证口径只有一处。
+     */
+    private fun isDebuggable(): Boolean =
+        (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
 
     /**
      * 切换性能仪表显隐。

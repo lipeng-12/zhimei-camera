@@ -6,9 +6,6 @@ import android.util.Log
 import org.tensorflow.lite.DataType
 import org.tensorflow.lite.Interpreter
 import org.tensorflow.lite.Tensor
-import java.io.FileInputStream
-import java.nio.MappedByteBuffer
-import java.nio.channels.FileChannel
 
 /**
  * 模型资源清单与自检（M1-02）。
@@ -114,7 +111,8 @@ object ModelAssets {
     private fun inspect(context: Context, name: String, path: String, sizeKb: Long): ModelInfo {
         var interpreter: Interpreter? = null
         return try {
-            val buffer = loadModelFile(context, path)
+            // mmap 加载统一走 ModelRunner，全项目只保留一处实现（避免多份代码分叉）
+            val buffer = ModelRunner.mapModelFile(context, path)
             interpreter = Interpreter(buffer, Interpreter.Options().setNumThreads(1))
 
             val inputShapes = (0 until interpreter.inputTensorCount)
@@ -163,19 +161,6 @@ object ModelAssets {
         } catch (e: Exception) {
             Log.e(TAG, "  [$path] 读取体积失败：${e.message}")
             -1L
-        }
-    }
-
-    /** 以 mmap 方式映射模型文件（零拷贝，TFLite 推荐做法）。 */
-    private fun loadModelFile(context: Context, path: String): MappedByteBuffer {
-        context.assets.openFd(path).use { fd ->
-            FileInputStream(fd.fileDescriptor).use { fis ->
-                return fis.channel.map(
-                    FileChannel.MapMode.READ_ONLY,
-                    fd.startOffset,
-                    fd.declaredLength
-                )
-            }
         }
     }
 

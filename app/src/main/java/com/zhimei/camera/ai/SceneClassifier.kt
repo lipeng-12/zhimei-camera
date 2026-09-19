@@ -6,34 +6,26 @@ import android.os.SystemClock
 import android.util.Log
 import androidx.camera.core.ImageProxy
 import com.zhimei.camera.camera.FrameConverter
-import org.tensorflow.lite.Interpreter
-import org.tensorflow.lite.gpu.GpuDelegate
-import java.io.FileInputStream
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
-import java.nio.MappedByteBuffer
-import java.nio.channels.FileChannel
 
 /**
- * 场景分类器 - 使用TensorFlow Lite进行场景识别
- * 使用MobileNet V2模型，将ImageNet 1000类映射到5种场景
+ * 场景分类器 —— 基于 TensorFlow Lite 的场景识别。
+ *
+ * 使用 MobileNet 系列模型，把 ImageNet 1000 类映射到本项目关心的 5 种场景。
+ *
+ * ## 与 M1-03 的分工
+ * 本类**只负责业务**：ImageNet 类别 → 场景的映射、置信度阈值判定、降级策略。
+ * 「加载模型 / GPU 委托 / 缩放归一化 / 推理 / GPU 降级兜底」全部交给 [ModelRunner]，
+ * 本类不再自己维护解释器 —— 这样后续人脸、分割、关键点等模型可以共用同一条经过验证的通路。
+ *
+ * 输入尺寸也不在本类硬编码：模型多大就按多大预处理，换模型无需改这里。
  */
 class SceneClassifier(private val context: Context) {
 
     companion object {
         private const val TAG = "SceneClassifier"
 
-        /** 模型文件名，需放在 app/src/main/assets/ 下 */
+        /** 模型文件名，需放在 `app/src/main/assets/models/` 下（模型资源区，见 docs/模型清单.md） */
         private const val MODEL_FILE = "scene_model.tflite"
-
-        /** MobileNet V2 输入边长 */
-        private const val INPUT_SIZE = 224
-
-        /** 每像素通道数（RGB） */
-        private const val PIXEL_SIZE = 3
-
-        /** 每个 float 占 4 字节 */
-        private const val FLOAT_SIZE = 4
 
         /**
          * 判定为"识别成功"的最低置信度。
@@ -43,19 +35,24 @@ class SceneClassifier(private val context: Context) {
         private const val CONFIDENCE_THRESHOLD = 0.30f
     }
 
-    private var interpreter: Interpreter? = null
-    private var gpuDelegate: GpuDelegate? = null
+    /**
+     * 推理器（M1-03 通用封装）。
+     * `null` 表示模型不可用 —— 此时进入降级模式，所有帧返回 UNKNOWN。
+     */
+    private var runner: ModelRunner? = null
+
     private val labels = listOf("风景", "建筑", "人像", "静物", "美食")
-    private var isModelLoaded = false
+
+    /** 模型是否可用。为 false 时 [classifyImage] 直接走降级分支。 */
+    private val isModelLoaded: Boolean get() = runner != null
 
     /**
      * 最近一次推理耗时（毫秒），未推理过时为 -1。
      *
-     * 供性能仪表（M1-05）读取：分析线程写入、主线程读取，故标记 `@Volatile` 保证可见性。
+     * 供性能仪表（M1-05）读取：分析线程写入、主线程读取。
+     * 此处转发自 [ModelRunner] —— 耗时统计统一由它维护（可见性保证也在那一层）。
      */
-    @Volatile
-    var lastInferenceMs: Long = -1L
-        private set
+    val lastInferenceMs: Long get() = runner?.lastInferenceMs ?: -1L
 
     /** 降级模式提示只打印一次，避免每帧刷屏 */
     private var mockModeWarned = false
@@ -400,64 +397,37 @@ class SceneClassifier(private val context: Context) {
     )
 
     /**
-     * 初始化分类器
+     * 初始化分类器。
+     *
+     * **始终返回 `true`**：模型不可用不算初始化失败，而是进入降级模式
+     * （所有帧返回 UNKNOWN，不干扰用户手动调节）。这样相机本身的功能不受影响。
      */
     fun initialize(): Boolean {
         val startedAt = SystemClock.elapsedRealtime()
-        Log.i(TAG, "初始化场景分类器: 模型=$MODEL_FILE, 输入=${INPUT_SIZE}x${INPUT_SIZE}x$PIXEL_SIZE, " +
-                "置信度阈值=$CONFIDENCE_THRESHOLD")
-        return try {
-            // 加载模型文件
-            val modelBuffer = loadModelFile()
-            if (modelBuffer == null) {
-                Log.w(TAG, "模型文件 $MODEL_FILE 未找到，降级为“不识别”模式：" +
-                        "所有帧都会返回 UNKNOWN。排查请确认 app/src/main/assets/ 下已放入模型")
-                isModelLoaded = false
-                return true // 返回true，使用模拟模式
-            }
+        Log.i(TAG, "初始化场景分类器: 模型=$MODEL_FILE, 置信度阈值=$CONFIDENCE_THRESHOLD")
 
-            // 配置GPU加速
-            gpuDelegate = GpuDelegate()
-            val options = Interpreter.Options().apply {
-                addDelegate(gpuDelegate)
-                setNumThreads(4)
-            }
+        // 模型加载、GPU 委托与降级兜底全部交给 ModelRunner（M1-03）
+        val loaded = ModelRunner.load(context, MODEL_FILE)
+        runner = loaded
 
-            // 创建解释器
-            interpreter = Interpreter(modelBuffer, options)
-            isModelLoaded = true
-            Log.i(TAG, "场景分类器初始化成功（真实模型）: GPU 代理 + 4 线程, " +
-                    "耗时=${SystemClock.elapsedRealtime() - startedAt}ms")
-            true
-        } catch (e: Exception) {
-            Log.e(TAG, "场景分类器初始化失败，降级为不识别模式" +
-                    "（耗时=${SystemClock.elapsedRealtime() - startedAt}ms）", e)
-            isModelLoaded = false
-            true // 返回true，使用模拟模式
+        if (loaded == null) {
+            Log.w(
+                TAG,
+                "模型 $MODEL_FILE 不可用，场景识别进入降级模式：所有帧返回 UNKNOWN，" +
+                        "下游不会套用任何场景参数（这是预期行为，不是故障）。" +
+                        "排查：确认 app/src/main/assets/models/ 下已放入该模型"
+            )
+        } else {
+            Log.i(TAG, "场景分类器就绪（真实模型），耗时=${SystemClock.elapsedRealtime() - startedAt}ms")
         }
+        return true
     }
 
     /**
-     * 加载模型文件
-     */
-    private fun loadModelFile(): MappedByteBuffer? {
-        return try {
-            val fileDescriptor = context.assets.openFd(MODEL_FILE)
-            val inputStream = FileInputStream(fileDescriptor.fileDescriptor)
-            val fileChannel = inputStream.channel
-            val startOffset = fileDescriptor.startOffset
-            val declaredLength = fileDescriptor.declaredLength
-            val buffer = fileChannel.map(FileChannel.MapMode.READ_ONLY, startOffset, declaredLength)
-            Log.d(TAG, "模型文件映射成功: $MODEL_FILE, ${declaredLength / 1024}KB")
-            buffer
-        } catch (e: Exception) {
-            Log.e(TAG, "加载模型文件失败 ($MODEL_FILE): ${e.message}")
-            null
-        }
-    }
-
-    /**
-     * 分析ImageProxy图像
+     * 分析 ImageProxy 图像，返回场景结果。
+     *
+     * 返回 `null` 表示本帧分析未成功（图像转换失败或推理异常），调用方应跳过本帧。
+     * 模型不可用时返回 UNKNOWN（而非 null），以区分"识别不出"与"处理失败"。
      */
     fun analyzeImage(imageProxy: ImageProxy): SceneResult? {
         val startedAt = SystemClock.elapsedRealtime()
@@ -504,58 +474,29 @@ class SceneClassifier(private val context: Context) {
     private fun classifyImage(bitmap: Bitmap): SceneResult? {
         val startedAt = SystemClock.elapsedRealtime()
         return try {
-            // 如果模型未加载，使用模拟模式
-            if (!isModelLoaded) {
-                return simulateClassification()
-            }
-            Log.v(TAG, "开始分类: 输入 ${bitmap.width}x${bitmap.height}, 将缩放至 ${INPUT_SIZE}x${INPUT_SIZE}")
+            // 模型不可用则走降级模式（返回 UNKNOWN，不干扰用户手动调节）
+            val runnerRef = runner ?: return simulateClassification()
 
-            // 调整图像大小
-            val resizedBitmap = Bitmap.createScaledBitmap(bitmap, INPUT_SIZE, INPUT_SIZE, true)
+            Log.v(TAG, "开始分类: 输入 ${bitmap.width}x${bitmap.height}, 模型输入=${runnerRef.inputSpec}")
 
-            // 准备输入数据
-            val inputBuffer = ByteBuffer.allocateDirect(INPUT_SIZE * INPUT_SIZE * PIXEL_SIZE * FLOAT_SIZE)
-            inputBuffer.order(ByteOrder.nativeOrder())
-
-            val pixels = IntArray(INPUT_SIZE * INPUT_SIZE)
-            resizedBitmap.getPixels(pixels, 0, INPUT_SIZE, 0, 0, INPUT_SIZE, INPUT_SIZE)
-
-            // ★ 修复 T10（2026-09-19）：像素已全部取出，缩放位图至此不再被使用，立即回收。
-            // 旧实现漏了这一步，每帧都会留下一张 224x224（约 200KB）的位图等待 GC，
-            // 长时间预览会产生大量垃圾对象、加重 GC 压力。
-            // 注意：createScaledBitmap 在尺寸恰好相同时可能直接复用原对象，
-            // 此时绝不能回收，否则会误释放调用方仍在使用的位图。
-            if (resizedBitmap !== bitmap && !resizedBitmap.isRecycled) {
-                resizedBitmap.recycle()
+            // ★ 缩放 / 通道转换 / 归一化 / 推理 / GPU 降级兜底，全部交给 ModelRunner（M1-03）。
+            // 旧实现在这里自己写了约 50 行预处理，且每帧都 new 一个 ByteBuffer 与 IntArray；
+            // 输入尺寸还硬编码成 224 —— 换模型就会静默出错。现已全部删除。
+            val results = runnerRef.runImage(bitmap)
+            if (results == null) {
+                Log.e(TAG, "推理未成功（具体原因见 ModelRunner 日志），本帧放弃")
+                return null
             }
 
-            // 归一化像素值到0-1
-            for (pixel in pixels) {
-                inputBuffer.putFloat(((pixel shr 16) and 0xFF) / 255.0f) // R
-                inputBuffer.putFloat(((pixel shr 8) and 0xFF) / 255.0f)  // G
-                inputBuffer.putFloat((pixel and 0xFF) / 255.0f)          // B
+            // 输出长度必须与标签表配套，否则下面的下标映射会错位甚至越界
+            if (results.size < imagenetLabels.size) {
+                Log.e(TAG, "模型输出长度 ${results.size} 小于标签表 ${imagenetLabels.size}，" +
+                        "二者不配套（当前标签为 ImageNet 1000 类），本帧放弃")
+                return null
             }
 
-            // 准备输出数据 - MobileNet V2输出1000个类别
-            val outputBuffer = Array(1) { FloatArray(1000) }
-
-            // 运行推理
-            val interpreterRef = interpreter
-            if (interpreterRef == null) {
-                Log.w(TAG, "interpreter 为空（可能已被 close 释放），跳过本次推理")
-                return SceneResult(SceneType.UNKNOWN, 0f)
-            }
-            val inferenceStartedAt = SystemClock.elapsedRealtime()
-            interpreterRef.run(inputBuffer, outputBuffer)
-            val inferenceMs = SystemClock.elapsedRealtime() - inferenceStartedAt
-            // 上报给性能仪表（M1-05）
-            lastInferenceMs = inferenceMs
-
-            // 获取结果
-            val results = outputBuffer[0]
-
-            // 找到置信度最高的前5个类别
-            val top5Indices = results.indices.sortedByDescending { results[it] }.take(5)
+            // 找到置信度最高的前5个类别（限定在标签表范围内比较）
+            val top5Indices = (0 until imagenetLabels.size).sortedByDescending { results[it] }.take(5)
 
             // 将ImageNet类别映射到我们的5种场景
             val sceneScores = FloatArray(5) // 0:风景, 1:建筑, 2:人像, 3:静物, 4:美食
@@ -575,7 +516,8 @@ class SceneClassifier(private val context: Context) {
             val confidence = sceneScores[maxSceneIndex]
 
             Log.d(TAG, "场景识别结果: ${labels[maxSceneIndex]} (${(confidence * 100).toInt()}%), " +
-                    "推理耗时=${inferenceMs}ms, 分类总耗时=${SystemClock.elapsedRealtime() - startedAt}ms")
+                    "推理耗时=${runnerRef.lastInferenceMs}ms（模式=${runnerRef.computeUnit}）, " +
+                    "分类总耗时=${SystemClock.elapsedRealtime() - startedAt}ms")
             Log.v(TAG, "Top5类别: ${top5Indices.map { "${imagenetLabels[it]}(${(results[it] * 100).toInt()}%)" }}")
 
             if (maxSceneIndex >= 0 && confidence >= CONFIDENCE_THRESHOLD) {
@@ -618,12 +560,13 @@ class SceneClassifier(private val context: Context) {
      * 释放资源
      */
     fun close() {
+        // 先摘掉引用再释放：即使释放过程抛异常，本类也不会再拿到一个已释放的实例去推理。
+        // 分析线程若正在推理，ModelRunner 内部的锁会保证等到它结束（M1-03）。
+        val runnerRef = runner
+        runner = null
         try {
-            interpreter?.close()
-            gpuDelegate?.close()
-            interpreter = null
-            gpuDelegate = null
-            Log.d(TAG, "场景分类器资源已释放")
+            runnerRef?.close()
+            Log.d(TAG, "场景分类器资源已释放（${runnerRef?.summary() ?: "本次未加载模型"}）")
         } catch (e: Exception) {
             Log.e(TAG, "释放资源失败", e)
         }
