@@ -30,6 +30,7 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.google.android.material.button.MaterialButton
+import com.zhimei.camera.ai.ModelAssets
 import com.zhimei.camera.ai.SceneClassifier
 import com.zhimei.camera.ai.SceneCompositionRecommender
 import com.zhimei.camera.ai.SceneResult
@@ -84,6 +85,14 @@ class MainActivity : AppCompatActivity() {
 
     /** 性能仪表是否已展开（默认隐藏，长按顶部信息栏切换）。 */
     private var perfOverlayVisible = false
+
+    /**
+     * 已放入 `assets/models/` 的模型清单（启动时自检一次）。
+     *
+     * 记录每个模型的名字、体积与输入/输出张量形状，
+     * 供 M1-03 的通用推理封装决定输入尺寸与输出解析方式。
+     */
+    private var modelInfos: List<ModelAssets.ModelInfo> = emptyList()
 
     // AI模块
     private var sceneClassifier: SceneClassifier? = null
@@ -160,6 +169,11 @@ class MainActivity : AppCompatActivity() {
         // 运行时探测后即可让相关功能"有就启用、没有就隐藏"，不依赖用户上报机型。
         deviceCapabilities = DeviceCapability.detect(this)
         Log.i(TAG, "本机相机能力: ${deviceCapabilities?.summary()}")
+
+        // 模型资源自检（M1-02）：确认 assets/models 下有哪些模型、体积多大、
+        // 能否被 TFLite 加载、输入输出张量形状是什么。
+        // 这既让"模型有没有打进包"变得可见，也为 M1-03 的推理封装提供尺寸依据。
+        modelInfos = ModelAssets.scan(this)
 
         val permissionGranted = allPermissionsGranted()
         Log.d(TAG, "相机权限状态: ${if (permissionGranted) "已授权" else "未授权，发起申请"}")

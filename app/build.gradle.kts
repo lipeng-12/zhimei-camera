@@ -36,6 +36,14 @@ android {
         jvmTarget = "17"
     }
 
+    // 模型文件必须**不压缩**存放。
+    // assets/openFd() 只对未压缩资源有效，而 AGP 默认会压缩 .tflite，
+    // 一旦被压缩，TFLite 就无法用 mmap 零拷贝加载（会抛 "probably compressed"）。
+    // 详见 ai/ModelAssets.kt 的说明。
+    androidResources {
+        noCompress += "tflite"
+    }
+
     buildFeatures {
         viewBinding = true
     }
