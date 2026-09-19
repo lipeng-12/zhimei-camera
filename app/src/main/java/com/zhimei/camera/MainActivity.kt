@@ -4,11 +4,7 @@ import android.Manifest
 import android.content.ContentValues
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.ImageFormat
-import android.graphics.Matrix
 import android.graphics.Rect
-import android.graphics.YuvImage
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -38,19 +34,21 @@ import com.zhimei.camera.ai.SceneCompositionRecommender
 import com.zhimei.camera.ai.SceneResult
 import com.zhimei.camera.ai.SceneType
 import com.zhimei.camera.beauty.BeautyProcessor
+import com.zhimei.camera.camera.DeviceCapability
+import com.zhimei.camera.camera.FrameConverter
 import com.zhimei.camera.databinding.ActivityMainBinding
 import com.zhimei.camera.filter.FilterProcessor
 import com.zhimei.camera.params.ImageAdjuster
 import com.zhimei.camera.params.ParameterManager
 import com.zhimei.camera.timer.TimerManager
 import com.zhimei.camera.ui.CompositionOverlay
-import java.io.ByteArrayOutputStream
 import java.io.OutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 class MainActivity : AppCompatActivity() {
 
@@ -62,6 +60,15 @@ class MainActivity : AppCompatActivity() {
     private var camera: Camera? = null
     private var imageCapture: ImageCapture? = null
     private var lensFacing = CameraSelector.LENS_FACING_BACK
+
+    /**
+     * 本机相机硬件能力快照（启动时探测一次）。
+     *
+     * 供后续「M4-04 智能焦段推荐」「M7-04 长焦 / 长曝光 / 实况 / RAW」按能力启用或自动隐藏：
+     * 有长焦才显示镜头切换、支持 RAW 才显示 RAW 开关、支持手动曝光才启用长曝光。
+     * 这样无需为每台机型写死分支，用户换手机也不用改代码。
+     */
+    private var deviceCapabilities: DeviceCapability.Capabilities? = null
 
     // AI模块
     private var sceneClassifier: SceneClassifier? = null
@@ -110,6 +117,15 @@ class MainActivity : AppCompatActivity() {
          * 同时让 runOnUiThread 每帧排队。实测每 500ms 取一帧已足够。
          */
         private const val ANALYSIS_INTERVAL_MS = 500L
+
+        /**
+         * 等待分析线程池终止的最长时间（毫秒）。
+         *
+         * 释放场景分类器（含 TFLite native Interpreter）前必须确认分析线程已停止，
+         * 否则可能出现"分析线程正在推理、主线程已把 Interpreter 释放"的竞态。
+         * 单帧分析通常在数十毫秒内完成，500ms 足够；超时也会继续释放，只是记录警告。
+         */
+        private const val EXECUTOR_SHUTDOWN_TIMEOUT_MS = 500L
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -124,6 +140,11 @@ class MainActivity : AppCompatActivity() {
         sceneClassifier = SceneClassifier(this)
         val classifierReady = sceneClassifier?.initialize() ?: false
         Log.i(TAG, "场景分类器初始化结果: ${if (classifierReady) "就绪" else "失败"}")
+
+        // 硬件能力自动探测（M1-08）：长焦 / RAW / 手动曝光等能力因机型而异，
+        // 运行时探测后即可让相关功能"有就启用、没有就隐藏"，不依赖用户上报机型。
+        deviceCapabilities = DeviceCapability.detect(this)
+        Log.i(TAG, "本机相机能力: ${deviceCapabilities?.summary()}")
 
         val permissionGranted = allPermissionsGranted()
         Log.d(TAG, "相机权限状态: ${if (permissionGranted) "已授权" else "未授权，发起申请"}")
@@ -371,11 +392,19 @@ class MainActivity : AppCompatActivity() {
                 .build()
 
             // 设置图像分析
+            // ★ 输出格式设为 RGBA_8888（2026-09-19 体检雷 1 修复配套）：
+            // 旧实现让 CameraX 输出 YUV_420_888，再由 App 自己手写 YUV→NV21 转换，
+            // 那份转换既没处理 stride 又搞错了色度顺序，导致偏色/错位且机型间表现不一。
+            // 现在交给 CameraX 直接输出 RGBA，FrameConverter 走"一次内存拷贝"的快速路径，
+            // 既绕开了易错的转换逻辑，也省掉了 YUV→JPEG→Bitmap 的编码解码开销。
+            // 若机型不支持该格式，CameraX 会自动代为转换，不会失败。
             val imageAnalysis = ImageAnalysis.Builder()
                 .setResolutionSelector(resolutionSelector)
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
                 .build()
                 .also { it.setAnalyzer(cameraExecutor, SceneAnalyzer()) }
+            Log.i(TAG, "图像分析器已配置: 输出格式=RGBA_8888, 节流=${ANALYSIS_INTERVAL_MS}ms")
 
             // 设置相机选择器
             val cameraSelector = CameraSelector.Builder()
@@ -531,7 +560,9 @@ class MainActivity : AppCompatActivity() {
                 override fun onCaptureSuccess(image: ImageProxy) {
                     val pipelineStartedAt = SystemClock.elapsedRealtime()
                     try {
-                        val source = imageProxyToBitmap(image)
+                        // 统一走 FrameConverter（2026-09-19：原先本类与 SceneClassifier
+                        // 各有一份已分叉的实现，是 T9 泄漏的根源，现收敛为全项目唯一实现）
+                        val source = FrameConverter.imageProxyToBitmap(image)
                         if (source == null) {
                             Log.w(TAG, "拍照成功但位图解码失败，放弃后续处理")
                             return
@@ -666,79 +697,10 @@ class MainActivity : AppCompatActivity() {
 
     // ===== 工具方法 =====
 
-    private fun imageProxyToBitmap(imageProxy: ImageProxy): Bitmap? {
-        return try {
-            // 检查planes数量
-            val planes = imageProxy.planes
-            if (planes.isEmpty()) {
-                Log.e(TAG, "ImageProxy没有planes，无法转换")
-                return null
-            }
-            Log.v(TAG, "ImageProxy 转 Bitmap: ${imageProxy.width}x${imageProxy.height}, " +
-                    "format=${imageProxy.format}, planes=${planes.size}, " +
-                    "rotation=${imageProxy.imageInfo.rotationDegrees}")
-
-            // 如果只有1个plane（JPEG格式），直接解码
-            if (planes.size == 1) {
-                val buffer = planes[0].buffer
-                val bytes = ByteArray(buffer.remaining())
-                buffer.get(bytes)
-                val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                if (bitmap == null) {
-                    Log.e(TAG, "JPEG 解码失败: ${bytes.size} 字节")
-                    return null
-                }
-                Log.d(TAG, "JPEG 单 plane 解码完成: ${bitmap.width}x${bitmap.height} (${bytes.size / 1024}KB)")
-                return rotateBitmap(bitmap, imageProxy.imageInfo.rotationDegrees)
-            }
-
-            // 如果有3个planes（YUV格式），使用NV21转换
-            if (planes.size >= 3) {
-                val yBuffer = planes[0].buffer
-                val uBuffer = planes[1].buffer
-                val vBuffer = planes[2].buffer
-                val ySize = yBuffer.remaining()
-                val uSize = uBuffer.remaining()
-                val vSize = vBuffer.remaining()
-                val nv21 = ByteArray(ySize + uSize + vSize)
-                yBuffer.get(nv21, 0, ySize)
-                vBuffer.get(nv21, ySize, vSize)
-                uBuffer.get(nv21, ySize + vSize, uSize)
-                val yuvImage = YuvImage(nv21, ImageFormat.NV21, imageProxy.width, imageProxy.height, null)
-                val out = ByteArrayOutputStream()
-                yuvImage.compressToJpeg(Rect(0, 0, imageProxy.width, imageProxy.height), 100, out)
-                val bitmap = BitmapFactory.decodeByteArray(out.toByteArray(), 0, out.size())
-                if (bitmap == null) {
-                    Log.e(TAG, "NV21→JPEG→Bitmap 解码失败: nv21=${nv21.size} 字节")
-                    return null
-                }
-                Log.v(TAG, "YUV 三 plane 转码完成: ${bitmap.width}x${bitmap.height}, nv21=${nv21.size / 1024}KB")
-                return rotateBitmap(bitmap, imageProxy.imageInfo.rotationDegrees)
-            }
-
-            Log.e(TAG, "不支持的planes数量: ${planes.size}（无法转换为位图）")
-            null
-        } catch (e: Exception) {
-            Log.e(TAG, "ImageProxy转换失败", e)
-            null
-        }
-    }
-
-    private fun rotateBitmap(bitmap: Bitmap?, rotationDegrees: Int): Bitmap? {
-        if (bitmap == null || rotationDegrees == 0) return bitmap
-        val matrix = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
-        val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
-        // createBitmap 不保证一定返回新对象（旋转角为 360 的倍数时可能复用原图），
-        // 只有确实产生了新位图才回收旧的，避免误回收正在使用的那张
-        if (rotated !== bitmap) {
-            bitmap.recycle()
-            Log.v(TAG, "旋转矫正 ${rotationDegrees}°: ${bitmap.width}x${bitmap.height} → " +
-                    "${rotated.width}x${rotated.height}，旋转前的位图已回收")
-        } else {
-            Log.v(TAG, "旋转矫正 ${rotationDegrees}°: 复用原对象，不做回收")
-        }
-        return rotated
-    }
+    // 2026-09-19：原 imageProxyToBitmap / rotateBitmap 两个方法已删除，
+    // 统一改为调用 camera/FrameConverter.kt 中的唯一实现。
+    // 删除原因：本类与 SceneClassifier 各存一份同名实现且已分叉（一处回收位图、一处不回收），
+    // 既是 T9 位图泄漏的根源，也让 YUV 转换的错误写法被复制传播了两份。
 
     /**
      * 用处理器生成新位图，并在替换后回收旧位图。
@@ -841,10 +803,31 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        Log.i(TAG, "onDestroy: 释放相机线程池 / 场景分类器 / 倒计时资源")
-        cameraExecutor.shutdown()
+        Log.i(TAG, "onDestroy: 开始释放资源（分析线程池 / 场景分类器 / 倒计时）")
+        val releaseStartedAt = SystemClock.elapsedRealtime()
+
+        // ★ 修复体检雷 2（2026-09-19）：必须先让分析线程真正停下来，再释放它正在使用的资源。
+        // 旧顺序是 shutdown()（仅拒绝新任务，不打断正在执行的任务）→ 立刻 close() 分类器。
+        // 若此刻分析线程恰好正在执行 interpreter.run()，主线程就把 native Interpreter 释放了，
+        // 分析线程随即访问已释放内存：轻则抛异常、重则 native 崩溃，
+        // 表现为"App 偶发闪退且无法复现"，是极难排查的一类问题。
+        // 正确顺序：shutdownNow（请求中断）→ awaitTermination（等线程真正结束）→ 再释放分类器。
+        cameraExecutor.shutdownNow()
+        val terminated = try {
+            cameraExecutor.awaitTermination(EXECUTOR_SHUTDOWN_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            Log.w(TAG, "等待分析线程终止时被中断")
+            false
+        }
+        if (terminated) {
+            Log.d(TAG, "分析线程池已终止，可安全释放场景分类器")
+        } else {
+            Log.w(TAG, "分析线程池在 ${EXECUTOR_SHUTDOWN_TIMEOUT_MS}ms 内未终止，仍继续释放资源")
+        }
+
         sceneClassifier?.close()
         timerManager.release()
-        Log.d(TAG, "资源释放完成")
+        Log.i(TAG, "资源释放完成（耗时=${SystemClock.elapsedRealtime() - releaseStartedAt}ms）")
     }
 }

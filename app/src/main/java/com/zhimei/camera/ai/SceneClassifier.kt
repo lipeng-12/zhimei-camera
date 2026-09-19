@@ -2,17 +2,12 @@ package com.zhimei.camera.ai
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.ImageFormat
-import android.graphics.Matrix
-import android.graphics.Rect
-import android.graphics.YuvImage
 import android.os.SystemClock
 import android.util.Log
 import androidx.camera.core.ImageProxy
+import com.zhimei.camera.camera.FrameConverter
 import org.tensorflow.lite.Interpreter
 import org.tensorflow.lite.gpu.GpuDelegate
-import java.io.ByteArrayOutputStream
 import java.io.FileInputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -458,8 +453,17 @@ class SceneClassifier(private val context: Context) {
     fun analyzeImage(imageProxy: ImageProxy): SceneResult? {
         val startedAt = SystemClock.elapsedRealtime()
         return try {
-            // 将ImageProxy转换为Bitmap
-            val bitmap = imageProxyToBitmap(imageProxy)
+            // ★ 先判模型、再解码（2026-09-19 体检雷 3 修复）
+            // 旧实现在这里无条件把整帧转成 Bitmap，进 classifyImage 后才发现"模型没加载"，
+            // 于是把刚解出来的位图直接丢弃 —— 每帧白做一次全尺寸 YUV 解码，白耗性能与电量；
+            // 接入真实模型后更会退化成"每帧解码两次"，性能腰斩。故提前到解码之前判断。
+            if (!isModelLoaded) {
+                Log.v(TAG, "模型未加载，直接返回 UNKNOWN（已跳过整帧解码）")
+                return simulateClassification()
+            }
+
+            // 将 ImageProxy 转换为 Bitmap（统一走 FrameConverter，不再各写一份）
+            val bitmap = FrameConverter.imageProxyToBitmap(imageProxy)
             if (bitmap == null) {
                 Log.e(TAG, "图像转换失败: ${imageProxy.width}x${imageProxy.height}, " +
                         "planes=${imageProxy.planes.size}")
@@ -486,82 +490,6 @@ class SceneClassifier(private val context: Context) {
     }
 
     /**
-     * 将ImageProxy转换为Bitmap
-     */
-    private fun imageProxyToBitmap(imageProxy: ImageProxy): Bitmap? {
-        return try {
-            val planes = imageProxy.planes
-            if (planes.isEmpty()) {
-                Log.e(TAG, "ImageProxy没有planes，无法转换")
-                return null
-            }
-
-            val rotationDegrees = imageProxy.imageInfo.rotationDegrees
-            Log.v(TAG, "ImageProxy 转 Bitmap: ${imageProxy.width}x${imageProxy.height}, " +
-                    "planes=${planes.size}, rotation=$rotationDegrees")
-
-            // 单 plane（JPEG 格式）直接解码
-            // 与 MainActivity.imageProxyToBitmap 保持一致，避免数组越界
-            if (planes.size == 1) {
-                val buffer = planes[0].buffer
-                val bytes = ByteArray(buffer.remaining())
-                buffer.get(bytes)
-                val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
-                return rotateBitmap(bitmap, rotationDegrees)
-            }
-
-            // 多 plane（YUV_420_888）走 NV21 转换
-            if (planes.size >= 3) {
-                val yBuffer = planes[0].buffer
-                val uBuffer = planes[1].buffer
-                val vBuffer = planes[2].buffer
-
-                val ySize = yBuffer.remaining()
-                val uSize = uBuffer.remaining()
-                val vSize = vBuffer.remaining()
-
-                val nv21 = ByteArray(ySize + uSize + vSize)
-                yBuffer.get(nv21, 0, ySize)
-                vBuffer.get(nv21, ySize, vSize)
-                uBuffer.get(nv21, ySize + vSize, uSize)
-
-                val yuvImage = YuvImage(nv21, ImageFormat.NV21, imageProxy.width, imageProxy.height, null)
-                val out = ByteArrayOutputStream()
-                yuvImage.compressToJpeg(Rect(0, 0, imageProxy.width, imageProxy.height), 100, out)
-                val imageBytes = out.toByteArray()
-
-                val bitmap = BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size)
-                if (bitmap == null) {
-                    Log.e(TAG, "NV21→JPEG→Bitmap 解码失败: ${imageBytes.size} 字节")
-                    return null
-                }
-                Log.v(TAG, "YUV 三 plane 转码完成: ${bitmap.width}x${bitmap.height}")
-                return rotateBitmap(bitmap, rotationDegrees)
-            }
-
-            Log.e(TAG, "不支持的planes数量: ${planes.size}（无法转换为位图）")
-            null
-        } catch (e: Exception) {
-            Log.e(TAG, "ImageProxy转换失败", e)
-            null
-        }
-    }
-
-    /**
-     * 按旋转角度矫正Bitmap
-     */
-    private fun rotateBitmap(bitmap: Bitmap, rotationDegrees: Int): Bitmap {
-        if (rotationDegrees == 0) return bitmap
-        val matrix = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
-        val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
-        // 已知差异（见开发日志 T9）：此处入参 bitmap 未回收，每帧会留下一个待 GC 的大位图。
-        // MainActivity.imageProxyToBitmap 中的同名方法已按需回收，本类尚未同步。
-        Log.v(TAG, "旋转矫正 ${rotationDegrees}°: ${bitmap.width}x${bitmap.height} → " +
-                "${rotated.width}x${rotated.height}（源位图未回收，交由 GC）")
-        return rotated
-    }
-
-    /**
      * 对Bitmap进行分类
      */
     private fun classifyImage(bitmap: Bitmap): SceneResult? {
@@ -582,6 +510,15 @@ class SceneClassifier(private val context: Context) {
 
             val pixels = IntArray(INPUT_SIZE * INPUT_SIZE)
             resizedBitmap.getPixels(pixels, 0, INPUT_SIZE, 0, 0, INPUT_SIZE, INPUT_SIZE)
+
+            // ★ 修复 T10（2026-09-19）：像素已全部取出，缩放位图至此不再被使用，立即回收。
+            // 旧实现漏了这一步，每帧都会留下一张 224x224（约 200KB）的位图等待 GC，
+            // 长时间预览会产生大量垃圾对象、加重 GC 压力。
+            // 注意：createScaledBitmap 在尺寸恰好相同时可能直接复用原对象，
+            // 此时绝不能回收，否则会误释放调用方仍在使用的位图。
+            if (resizedBitmap !== bitmap && !resizedBitmap.isRecycled) {
+                resizedBitmap.recycle()
+            }
 
             // 归一化像素值到0-1
             for (pixel in pixels) {
