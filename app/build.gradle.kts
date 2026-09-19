@@ -11,8 +11,12 @@ android {
         applicationId = "com.zhimei.camera"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        // 版本号与《智能取景相机 App 功能规格 v2.1》对齐（M1-01）：
+        // 主版本对应规格大版本、次版本对应规格小版本。
+        // 注意：应用**显示名**保持「智美相机」不变（已确认决策），只有版本号跟进规格。
+        // 系统「应用信息」页读取的就是这里的 versionName，无需在代码里再写一遍。
+        versionCode = 2
+        versionName = "2.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -63,17 +67,39 @@ dependencies {
     implementation("androidx.camera:camera-lifecycle:$cameraxVersion")
     implementation("androidx.camera:camera-view:$cameraxVersion")
 
-    // TensorFlow Lite
+    // TensorFlow Lite —— 全部走**原生 Interpreter API**（统一封装在 ai/ModelRunner.kt）。
+    // tensorflow-lite-support 全程未被使用，已于 M1-01 移除。
     implementation("org.tensorflow:tensorflow-lite:2.14.0")
     implementation("org.tensorflow:tensorflow-lite-gpu:2.14.0")
-    implementation("org.tensorflow:tensorflow-lite-support:0.4.4")
 
-    // Coroutines
+    // ★ 协程运行时 —— **不能删**（M1-01 实测结论）
+    // 本项目代码里**没有直接使用协程**（统一用 Executor + Handler 做异步），
+    // 但它并非冗余：androidx.lifecycle:lifecycle-common:2.7.0 自身就依赖
+    // kotlinx-coroutines-core / -android，属于**必需的传递依赖**，库必然会被打进包里。
+    // 显式声明的真正作用是**版本对齐** —— 传递依赖要求 1.7.1，而本地缓存只有 1.7.3，
+    // 删掉这行会直接导致离线解析失败（实测报 No cached version ... 1.7.1 available）。
+    // 结论：**"代码里没用到"不等于"可以移除"**，依赖还承担着版本冲突解决的职责。
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
 
-    // Lifecycle
-    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.7.0")
-    implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.7.0")
+    // 已于 M1-01 移除的依赖：
+    //   androidx.lifecycle:lifecycle-runtime-ktx / lifecycle-viewmodel-ktx
+    //     —— 代码里未使用 lifecycleScope / ViewModel 等 ktx 扩展，可安全移除。
+    //        但它们原本顺带把 lifecycle 各模块提升到了 2.7.0，这个"版本提升"效果必须保留，
+    //        故改用下面的 constraints 对齐版本（见注释）。
+    //   org.tensorflow:tensorflow-lite-support
+    //     —— 始终走原生 Interpreter API，该库 0 处引用，可安全移除。
+
+    // ★ 版本对齐约束（M1-01）
+    // 下面这些模块**代码里没有直接调用**，但会被 material / activity / fragment 传递依赖进来。
+    // 问题在于：传递依赖要求的是 2.6.1 / 2.3.1 / 2.1.0 等**较旧的版本**，而本机离线缓存里只有 2.7.0。
+    // 原先之所以没问题，正是因为 lifecycle-viewmodel-ktx:2.7.0 把整条链
+    // （savedstate → livedata-core → arch.core）一并提升到了 2.7.0。
+    // constraints 只约束版本、不向编译类路径引入模块，正好用于保留这个提升效果。
+    constraints {
+        implementation("androidx.lifecycle:lifecycle-runtime:2.7.0")
+        implementation("androidx.lifecycle:lifecycle-viewmodel:2.7.0")
+        implementation("androidx.lifecycle:lifecycle-viewmodel-savedstate:2.7.0")
+    }
 
     // Testing
     testImplementation("junit:junit:4.13.2")
