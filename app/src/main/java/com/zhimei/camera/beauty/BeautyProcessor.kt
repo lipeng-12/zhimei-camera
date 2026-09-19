@@ -80,71 +80,127 @@ class BeautyProcessor {
     }
 
     /**
-     * 磨皮效果：通过降低高频细节实现皮肤平滑
-     * 简化实现：对人脸区域进行轻微模糊
+     * 磨皮效果：对区域做均值模糊，再与原图按档位混合。
+     *
+     * ## ★ 内存策略（T11 修复，2026-09-19）
+     * 旧实现一次性把整图读进 `IntArray`，又 `copyOf()` 出一份副本：
+     * 4000×3000 的照片需要 48MB × 2 = **约 96MB**，低内存机型连拍时极易 OOM。
+     *
+     * 现改为**滚动行缓冲**：只保留"上下各 r 行"共 `2r+1` 行的**原始**像素，
+     * 逐行计算、逐行写回。
+     * - 内存占用：从约 96MB 降到 `(2r+1) × 宽度 × 4B`
+     *   （r=4、宽 4000 时约 **144KB**，仅原来的约 1/680）
+     * - 效果：**像素混合公式与旧实现逐字一致，输出不变**
+     * - 边界：模糊半径内的边界像素保持原样（与旧实现相同的处理范围）
+     *
+     * ## 为什么只留原始行就够
+     * 写回是**自上而下**逐行进行的，而所有读取都来自窗口中的原始像素，
+     * 每行一旦写回就不会再被当作输入，因此不会把"已模糊的结果"再拿去模糊。
      */
     private fun applySmoothing(bitmap: Bitmap, level: Int, faceBounds: Rect?) {
-        val region = faceBounds ?: Rect(0, 0, bitmap.width, bitmap.height)
         val radius = when (level) {
             1 -> 2
             2 -> 4
             else -> 0
         }
-
         if (radius <= 0) {
             Log.d(TAG, "磨皮跳过: 档位=$level 对应模糊半径为 0")
             return
         }
 
-        // 简化的均值模糊：对区域内每个像素取周围像素的平均值
-        val pixels = IntArray(bitmap.width * bitmap.height)
-        bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+        val width = bitmap.width
+        val height = bitmap.height
+        val rowCount = 2 * radius + 1
+        val region = faceBounds ?: Rect(0, 0, width, height)
 
-        val tempPixels = pixels.copyOf()
+        // 处理范围与旧实现保持一致：四周留出 radius，避免取样越界
+        val startX = maxOf(region.left + radius, radius)
+        val endX = minOf(region.right - radius, width - radius)
+        val startY = maxOf(region.top + radius, radius)
+        val endY = minOf(region.bottom - radius, height - radius)
 
-        // 内存提示：此处为整图 IntArray × 2（原图 + 副本）。
-        // 4000x3000 的照片约需 48MB × 2 = 96MB，低内存机型存在 OOM 风险。
-        // ImageAdjuster 的锐化已改为滚动 3 行缓冲，本方法尚未同步改造（见开发日志）。
-        val bufferKb = bitmap.width.toLong() * bitmap.height * 4 * 2 / 1024
-        Log.d(TAG, "磨皮开始: 档位=$level, 半径=$radius, 处理区域=$region, " +
-                "整图缓冲约 ${bufferKb}KB (${bitmap.width}x${bitmap.height})")
-        if (bufferKb > 32 * 1024) {
-            Log.w(TAG, "磨皮内存占用偏高（约 ${bufferKb / 1024}MB），大图连拍时存在 OOM 风险")
+        if (startX >= endX || startY >= endY) {
+            Log.w(TAG, "磨皮跳过: 可处理区域过小（region=$region, 位图=${width}x$height, 半径=$radius）")
+            return
         }
 
-        for (y in (region.top + radius).coerceAtLeast(radius) until (region.bottom - radius).coerceAtMost(bitmap.height - radius)) {
-            for (x in (region.left + radius).coerceAtLeast(radius) until (region.right - radius).coerceAtMost(bitmap.width - radius)) {
-                var r = 0; var g = 0; var b = 0; var count = 0
+        val startedAt = SystemClock.elapsedRealtime()
+        val newBufferKb = rowCount.toLong() * width * 4 / 1024
+        val oldBufferKb = width.toLong() * height * 4 * 2 / 1024
+        Log.d(TAG, "磨皮开始: 档位=$level, 半径=$radius, " +
+                "处理区=[$startX,$startY,$endX,$endY], 位图=${width}x$height")
+        Log.i(TAG, "磨皮内存优化生效: 滚动窗口 ${rowCount} 行约 ${newBufferKb}KB" +
+                "（旧实现需 ${oldBufferKb}KB，省约 ${oldBufferKb - newBufferKb}KB）")
 
-                for (dy in -radius..radius) {
-                    for (dx in -radius..radius) {
-                        val idx = (y + dy) * bitmap.width + (x + dx)
-                        val pixel = tempPixels[idx]
+        // 滚动窗口：图像行 i 的原始像素存放在槽位 (i % rowCount)
+        val window = IntArray(rowCount * width)
+        val outRow = IntArray(width)
+
+        // 载入初始窗口：覆盖处理首行所需的 [startY-radius, startY+radius]。
+        // ★ 槽位必须与主循环的取址规则**完全一致**：图像行 R 存于槽位 (R % rowCount)。
+        //   若按 0,1,2… 顺序填槽，只有 (startY-radius) 恰好整除 rowCount 时才碰巧正确，
+        //   其余情况会读到错位的行，画面出现串行/错乱。
+        for (imageRow in (startY - radius)..(startY + radius)) {
+            val slot = imageRow % rowCount
+            bitmap.getPixels(window, slot * width, width, 0, imageRow, width, 1)
+        }
+        Log.v(TAG, "滚动窗口已载入: 行范围=[${startY - radius}, ${startY + radius}], 槽位数=$rowCount")
+
+        val tapCount = rowCount * rowCount
+        val blend = level * 0.3f
+
+        for (y in startY until endY) {
+            val origSlot = (y % rowCount) * width
+
+            // 输出行先整体复制原始行，这样边界列自然保持原样
+            System.arraycopy(window, origSlot, outRow, 0, width)
+
+            for (x in startX until endX) {
+                var r = 0
+                var g = 0
+                var b = 0
+
+                // 纵向遍历窗口内的 2r+1 行，槽位从 (y-radius) 起逐行递增并回绕
+                var slot = (y - radius) % rowCount
+                for (i in 0 until rowCount) {
+                    var idx = slot * width + x - radius
+                    for (j in 0 until rowCount) {
+                        val pixel = window[idx]
                         r += Color.red(pixel)
                         g += Color.green(pixel)
                         b += Color.blue(pixel)
-                        count++
+                        idx++
                     }
+                    slot++
+                    if (slot == rowCount) slot = 0
                 }
 
-                val idx = y * bitmap.width + x
-                val origPixel = tempPixels[idx]
-                val blurR = r / count
-                val blurG = g / count
-                val blurB = b / count
+                val origPixel = window[origSlot + x]
+                val blurR = r / tapCount
+                val blurG = g / tapCount
+                val blurB = b / tapCount
 
-                // 混合原图和模糊图（level越高，模糊占比越大）
-                val blend = level * 0.3f
+                // 混合原图与模糊图（档位越高模糊占比越大）—— 与旧实现公式一致
                 val finalR = (Color.red(origPixel) * (1 - blend) + blurR * blend).toInt().coerceIn(0, 255)
                 val finalG = (Color.green(origPixel) * (1 - blend) + blurG * blend).toInt().coerceIn(0, 255)
                 val finalB = (Color.blue(origPixel) * (1 - blend) + blurB * blend).toInt().coerceIn(0, 255)
 
-                pixels[idx] = Color.argb(Color.alpha(origPixel), finalR, finalG, finalB)
+                outRow[x] = Color.argb(Color.alpha(origPixel), finalR, finalG, finalB)
+            }
+
+            // 写回本行（内部列已模糊，边界列仍是原值）
+            bitmap.setPixels(outRow, 0, width, 0, y, width, 1)
+
+            // 滑动窗口：补入下一行原始像素。
+            // 下一行尚未被写回（写回自上而下进行），因此取到的仍是原始数据。
+            val nextRow = y + radius + 1
+            if (nextRow < height) {
+                bitmap.getPixels(window, (nextRow % rowCount) * width, width, 0, nextRow, width, 1)
             }
         }
 
-        bitmap.setPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
-        Log.v(TAG, "磨皮完成: ${bitmap.width}x${bitmap.height}, 档位=$level")
+        Log.d(TAG, "磨皮完成: ${width}x$height, 档位=$level, " +
+                "耗时=${SystemClock.elapsedRealtime() - startedAt}ms")
     }
 
     /**
