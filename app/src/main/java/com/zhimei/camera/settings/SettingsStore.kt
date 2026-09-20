@@ -53,7 +53,15 @@ data class Settings(
     val compositionType: String = "GRID",
 
     /** 倒计时秒数，0 表示关闭 */
-    val timerSeconds: Int = 0
+    val timerSeconds: Int = 0,
+
+    /**
+     * 滤镜强度百分比（0~100，M5-03 调色盘滑杆）。
+     *
+     * 存整数百分比而非 0~1 浮点：UI 滑杆本来就是整数刻度，且避免浮点精度比较
+     * 导致"值没变却判定为变化"而反复落盘。
+     */
+    val filterIntensity: Int = 100
 )
 
 /**
@@ -92,6 +100,7 @@ class SettingsStore private constructor(private val appContext: Context) {
         private val KEY_FILTER_NAME = stringPreferencesKey("filter_name")
         private val KEY_COMPOSITION_TYPE = stringPreferencesKey("composition_type")
         private val KEY_TIMER_SECONDS = intPreferencesKey("timer_seconds")
+        private val KEY_FILTER_INTENSITY = intPreferencesKey("filter_intensity")
 
         /** 首次启动（或某个键缺失）时使用的默认值，与 [Settings] 默认构造保持同一份来源。 */
         private val DEFAULT = Settings()
@@ -142,7 +151,7 @@ class SettingsStore private constructor(private val appContext: Context) {
                 "设置加载完成（耗时=${SystemClock.elapsedRealtime() - startedAt}ms）：" +
                         "美颜=${if (loaded.beautyEnabled) "开" else "关"}, " +
                         "滤镜=${loaded.filterName}, 辅助线=${loaded.compositionType}, " +
-                        "倒计时=${loaded.timerSeconds}s"
+                        "倒计时=${loaded.timerSeconds}s, 滤镜强度=${loaded.filterIntensity}%"
             )
             loaded
         } catch (e: Exception) {
@@ -194,6 +203,9 @@ class SettingsStore private constructor(private val appContext: Context) {
 
     fun setTimerSeconds(seconds: Int) = update { it.copy(timerSeconds = seconds.coerceAtLeast(0)) }
 
+    /** 设置滤镜强度百分比（入参自动收敛到 0~100）。 */
+    fun setFilterIntensity(percent: Int) = update { it.copy(filterIntensity = percent.coerceIn(0, 100)) }
+
     // ===== 序列化 =====
 
     /** 比较前后差异，用于日志（只列出真正变化的字段）。 */
@@ -211,6 +223,9 @@ class SettingsStore private constructor(private val appContext: Context) {
         if (before.timerSeconds != after.timerSeconds) {
             changes += "倒计时 ${before.timerSeconds}s → ${after.timerSeconds}s"
         }
+        if (before.filterIntensity != after.filterIntensity) {
+            changes += "滤镜强度 ${before.filterIntensity}% → ${after.filterIntensity}%"
+        }
         return if (changes.isEmpty()) "(无字段变化)" else changes.joinToString("，")
     }
 
@@ -218,7 +233,8 @@ class SettingsStore private constructor(private val appContext: Context) {
         beautyEnabled = this[KEY_BEAUTY_ENABLED] ?: DEFAULT.beautyEnabled,
         filterName = this[KEY_FILTER_NAME] ?: DEFAULT.filterName,
         compositionType = this[KEY_COMPOSITION_TYPE] ?: DEFAULT.compositionType,
-        timerSeconds = this[KEY_TIMER_SECONDS] ?: DEFAULT.timerSeconds
+        timerSeconds = this[KEY_TIMER_SECONDS] ?: DEFAULT.timerSeconds,
+        filterIntensity = this[KEY_FILTER_INTENSITY] ?: DEFAULT.filterIntensity
     )
 
     private fun MutablePreferences.writeFrom(settings: Settings) {
@@ -226,5 +242,6 @@ class SettingsStore private constructor(private val appContext: Context) {
         this[KEY_FILTER_NAME] = settings.filterName
         this[KEY_COMPOSITION_TYPE] = settings.compositionType
         this[KEY_TIMER_SECONDS] = settings.timerSeconds
+        this[KEY_FILTER_INTENSITY] = settings.filterIntensity
     }
 }

@@ -33,6 +33,9 @@ object GlFilterPipeline {
     /** 当前滤镜（跨重建保留） */
     private var currentType = FilterType.NONE
 
+    /** 当前滤镜强度 0~1（跨重建保留，M5-03） */
+    private var currentIntensity = 1f
+
     /**
      * 创建挂到预览的 CameraEffect。
      *
@@ -43,11 +46,14 @@ object GlFilterPipeline {
         release()
         val p = GlFilterProcessor(executor)
         p.setFilter(currentType)
+        // M5-03：滤镜强度也要跟着重建的渲染器恢复，否则"切前后置后强度回到 100%"
+        p.setIntensity(currentIntensity)
         // M5-02：渲染器每次绑定都会重建，故把当前风格的 LUT 重新挂上
         //（LUT 像素数组由 LutPresets 缓存持有，此处只是重新上传为纹理）
         applyLutTo(p, currentType)
         processor = p
-        Log.i(TAG, "创建 GPU 滤镜 effect（当前滤镜=${currentType.displayName}）")
+        Log.i(TAG, "创建 GPU 滤镜 effect（当前滤镜=${currentType.displayName}, " +
+                "强度=${(currentIntensity * 100).toInt()}%）")
         return GlFilterEffect(executor, p, Consumer { onError(it) })
     }
 
@@ -65,6 +71,17 @@ object GlFilterPipeline {
         }
     }
 
+    /**
+     * 设置滤镜强度（0~1，可在任意线程调用，M5-03 调色盘滑杆）。
+     *
+     * 强度同时作用于色彩矩阵与 LUT，`0` = 完全原图。只改 uniform，
+     * 拖动滑杆时预览实时跟手。
+     */
+    fun setIntensity(value: Float) {
+        currentIntensity = value.coerceIn(0f, 1f)
+        processor?.setIntensity(currentIntensity)
+    }
+
     /** 把某风格对应的 LUT 应用到渲染器（无风格时清除，回到仅色彩矩阵）。 */
     private fun applyLutTo(p: GlFilterProcessor, type: FilterType) {
         val lut = LutPresets.get(type)
@@ -75,29 +92,10 @@ object GlFilterPipeline {
         }
     }
 
-    /**
-     * 设置 LUT（M5-01 第 2 步）。
-     *
-     * 渲染未启动时忽略并打日志（LUT 数据较大，不予长期持有）——请在预览启动后再设置。
-     */
-    fun setLut(pixels: IntArray, lutSize: Int) {
-        val p = processor
-        if (p == null) {
-            Log.w(TAG, "渲染未启动，LUT 设置被忽略（请在预览启动后再设置）")
-            return
-        }
-        p.setLut(pixels, lutSize)
-    }
-
-    /** 停用 LUT（回到仅色彩矩阵）。 */
-    fun clearLut() {
-        processor?.clearLut()
-    }
-
-    /** 设置 LUT 强度（0~1）。 */
-    fun setLutIntensity(value: Float) {
-        processor?.setLutIntensity(value)
-    }
+    // 注：LUT 的对外设置接口（setLut / clearLut / setLutIntensity）已于 M5-03 移除 ——
+    // LUT 现在完全由 setFilter 按当前风格自动跟随（见 applyLutTo），
+    // 强度则由 setIntensity 统一控制（同时作用于矩阵与 LUT）。
+    // 保留这些入口只会造成"M5-03 的强度"与"另一套 LUT 强度"两套状态互相覆盖。
 
     /**
      * 停止渲染并释放。幂等。

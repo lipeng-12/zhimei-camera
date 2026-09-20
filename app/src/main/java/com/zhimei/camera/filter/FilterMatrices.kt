@@ -146,4 +146,66 @@ object FilterMatrices {
         val m = matrixFor(type)
         return floatArrayOf(m[4] / 255f, m[9] / 255f, m[14] / 255f)
     }
+
+    // ===== 强度（M5-03 调色盘滑杆）=====
+
+    /**
+     * 按强度缩放后的 4×5 色彩矩阵（纯函数，**CPU 拍照路径用**）。
+     *
+     * 做法是朝 [IDENTITY] 插值：`t=0` 严格还原原图、`t=1` 为完整效果、中间平滑过渡。
+     * 不能"矩阵乘以 t" —— 那得到的是**另一种色调**，不是"原色调变淡"。
+     *
+     * @param intensity 0~1（越界自动截断）
+     */
+    fun matrixFor(type: FilterType, intensity: Float): FloatArray {
+        val base = matrixFor(type)
+        val t = intensity.coerceIn(0f, 1f)
+        val inv = 1f - t
+        val out = FloatArray(base.size)
+        for (i in base.indices) {
+            out[i] = IDENTITY[i] * inv + base[i] * t
+        }
+        return out
+    }
+
+    /** GL 3×3 部分的恒等矩阵（RGB 不变），用于强度插值的"零强度端"。 */
+    private val GL_IDENTITY_3X3 = floatArrayOf(
+        1f, 0f, 0f,
+        0f, 1f, 0f,
+        0f, 0f, 1f
+    )
+
+    /**
+     * 把 GL 3×3 颜色矩阵按强度向恒等插值（纯函数，供单元测试直接调用）。
+     *
+     * ## 为什么要插值而不是"直接乘 t"
+     * 矩阵代表一次线性变换，"乘以 t" 得到的是**另一种色调**（变淡不是变弱）；
+     * 只有朝**恒等矩阵插值**，才在数学上等价于"把这次变换按比例减弱" ——
+     * `t=0` 时严格还原原图，`t=1` 时是完整效果，中间是平滑过渡。
+     *
+     * @param matrix [glColorMatrixFor] 的结果（行主序 9 个元素）
+     * @param intensity 0~1（越界自动截断）
+     */
+    fun scaleGlMatrix(matrix: FloatArray, intensity: Float): FloatArray {
+        require(matrix.size == 9) { "GL 颜色矩阵应为 9 个元素，实际 ${matrix.size}" }
+        val t = intensity.coerceIn(0f, 1f)
+        val inv = 1f - t
+        val out = FloatArray(9)
+        for (i in 0 until 9) {
+            out[i] = GL_IDENTITY_3X3[i] * inv + matrix[i] * t
+        }
+        return out
+    }
+
+    /**
+     * 按强度缩放 GL 颜色偏移（纯函数）。偏移的"零强度端"是 0，故直接乘 t。
+     *
+     * @param offset [glColorOffsetFor] 的结果（3 个元素）
+     * @param intensity 0~1（越界自动截断）
+     */
+    fun scaleGlOffset(offset: FloatArray, intensity: Float): FloatArray {
+        require(offset.size == 3) { "GL 颜色偏移应为 3 个元素，实际 ${offset.size}" }
+        val t = intensity.coerceIn(0f, 1f)
+        return floatArrayOf(offset[0] * t, offset[1] * t, offset[2] * t)
+    }
 }

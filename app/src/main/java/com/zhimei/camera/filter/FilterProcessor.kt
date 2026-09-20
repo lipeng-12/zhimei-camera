@@ -38,16 +38,19 @@ class FilterProcessor {
 
     /**
      * 应用滤镜到 Bitmap（CPU，拍照链路用）。
+     *
+     * @param intensity 滤镜强度 0~1（M5-03 调色盘滑杆）。**必须与预览用同一个值**，
+     *   否则会出现"取景时看着淡、拍出来很浓"。0 表示不处理（等同原图）。
      */
-    fun applyFilter(bitmap: Bitmap, filterType: FilterType): Bitmap {
-        if (filterType == FilterType.NONE) {
-            Log.v(TAG, "滤镜跳过: 原图（不做处理）")
+    fun applyFilter(bitmap: Bitmap, filterType: FilterType, intensity: Float = 1f): Bitmap {
+        if (filterType == FilterType.NONE || intensity <= 0f) {
+            Log.v(TAG, "滤镜跳过: ${if (filterType == FilterType.NONE) "原图" else "强度为 0"}（不做处理）")
             return bitmap
         }
 
         val startedAt = SystemClock.elapsedRealtime()
-        Log.d(TAG, "应用滤镜 ${filterType.displayName}: 输入 ${bitmap.width}x${bitmap.height}, " +
-                "源位图已回收=${bitmap.isRecycled}")
+        Log.d(TAG, "应用滤镜 ${filterType.displayName}（强度=${(intensity * 100).toInt()}%）: " +
+                "输入 ${bitmap.width}x${bitmap.height}, 源位图已回收=${bitmap.isRecycled}")
         val result = bitmap.copy(Bitmap.Config.ARGB_8888, true)
         if (result == null) {
             Log.e(TAG, "滤镜拷贝位图失败，返回原图: ${filterType.displayName}")
@@ -56,7 +59,7 @@ class FilterProcessor {
         val canvas = Canvas(result)
         val paint = Paint().apply {
             isAntiAlias = true
-            colorFilter = ColorMatrixColorFilter(getColorMatrix(filterType))
+            colorFilter = ColorMatrixColorFilter(getColorMatrix(filterType, intensity))
         }
         canvas.drawBitmap(result, 0f, 0f, paint)
         Log.d(TAG, "滤镜 ${filterType.displayName} 完成: 输出 ${result.width}x${result.height} " +
@@ -67,8 +70,8 @@ class FilterProcessor {
     /**
      * 获取滤镜对应的 ColorMatrix（矩阵数据来自 [FilterMatrices]，CPU/GPU 一致）。
      */
-    private fun getColorMatrix(filterType: FilterType): ColorMatrix =
-        ColorMatrix(FilterMatrices.matrixFor(filterType))
+    private fun getColorMatrix(filterType: FilterType, intensity: Float): ColorMatrix =
+        ColorMatrix(FilterMatrices.matrixFor(filterType, intensity))
 
     /**
      * 获取所有滤镜列表

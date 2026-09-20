@@ -19,6 +19,7 @@ import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.core.content.ContextCompat
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.slider.Slider
 import com.zhimei.camera.ai.ModelAssets
 import com.zhimei.camera.ai.ModelRunner
 import com.zhimei.camera.ai.SceneClassifier
@@ -205,6 +206,14 @@ class MainActivity : AppCompatActivity() {
     // 滤镜
     private val filterProcessor = FilterProcessor()
     private var currentFilter = FilterProcessor.FilterType.NONE
+
+    /**
+     * 滤镜强度 0~1（M5-03 调色盘滑杆）。
+     *
+     * ★ 主线程独占：滑杆回调写、`buildCaptureSnapshot()` 读。
+     * 拍照线程拿到的是快照里的副本，不会读到"改了一半"的值。
+     */
+    private var currentFilterIntensity = 1f
 
     // 最后一张照片URI
     private var lastPhotoUri: android.net.Uri? = null
@@ -465,6 +474,9 @@ class MainActivity : AppCompatActivity() {
         // 初始化滤镜选择面板
         setupFilterChips()
 
+        // 调色盘强度滑杆（M5-03）
+        setupFilterIntensity()
+
         Log.d(TAG, "UI 初始化完成: 滤镜 ${filterProcessor.getAllFilters().size} 项, " +
                 "构图 ${compositionTypes.size} 种, 美颜面板隐藏=${binding.beautyDialog.visibility != View.VISIBLE}")
     }
@@ -502,6 +514,7 @@ class MainActivity : AppCompatActivity() {
                     Toast.makeText(this@MainActivity, filterType.displayName, Toast.LENGTH_SHORT).show()
                     // 更新选中状态
                     updateFilterSelection()
+                    updateFilterIntensityRow()   // M5-03：原图隐藏强度行
                 }
             }
             updateChipSelectedState(chip, filterType)
@@ -527,8 +540,59 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun toggleFilterPanel() {
-        binding.filterPanel.visibility =
-            if (binding.filterPanel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        val visible = binding.filterPanel.visibility != View.VISIBLE
+        binding.filterPanel.visibility = if (visible) View.VISIBLE else View.GONE
+        // M5-03：打开面板时按当前滤镜同步强度行显隐（原图不显示）
+        if (visible) updateFilterIntensityRow()
+    }
+
+    // ===== 调色盘：滤镜强度（M5-03）=====
+
+    /**
+     * 强度滑杆（0~100）。拖动时**实时**下发到 GPU 管线（只改 uniform，无资源重建，故跟手）。
+     *
+     * 只在**松手时**落盘：拖动过程每秒可能产生几十次回调，每次都写 DataStore
+     * 既无必要，也会把日志刷屏。
+     */
+    private fun setupFilterIntensity() {
+        val slider = binding.sliderFilterIntensity
+        val initialPercent = settingsStore.current.filterIntensity
+        slider.value = initialPercent.toFloat()
+        applyFilterIntensity(initialPercent)
+
+        slider.addOnChangeListener { _, value, fromUser ->
+            if (!fromUser) return@addOnChangeListener
+            applyFilterIntensity(value.toInt())   // 实时预览
+        }
+        slider.addOnSliderTouchListener(object : Slider.OnSliderTouchListener {
+            override fun onStartTrackingTouch(slider: Slider) = Unit
+            override fun onStopTrackingTouch(slider: Slider) {
+                val percent = slider.value.toInt()
+                settingsStore.setFilterIntensity(percent)   // 松手才落盘
+                Log.i(TAG, "滤镜强度设为 ${percent}%（滤镜=${currentFilter.displayName}）")
+            }
+        })
+        updateFilterIntensityRow()
+    }
+
+    /**
+     * 应用滤镜强度：更新主线程字段（供拍照快照读）+ 下发 GPU 管线（实时预览）+ 刷新数值文案。
+     *
+     * 抽成一处，避免"改了下发忘了改字段"导致**预览与成片强度不一致**。
+     */
+    private fun applyFilterIntensity(percent: Int) {
+        val clamped = percent.coerceIn(0, 100)
+        currentFilterIntensity = clamped / 100f
+        GlFilterPipeline.setIntensity(currentFilterIntensity)
+        binding.tvFilterIntensity.text = String.format(Locale.US, "%d%%", clamped)
+    }
+
+    /**
+     * 选中「原图」时隐藏强度行 —— 原图没有可调强度，显示出来只会让用户困惑。
+     */
+    private fun updateFilterIntensityRow() {
+        binding.filterIntensityRow.visibility =
+            if (currentFilter == FilterProcessor.FilterType.NONE) View.GONE else View.VISIBLE
     }
 
     // ===== 白平衡选择 =====
@@ -913,6 +977,7 @@ class MainActivity : AppCompatActivity() {
             beautySettings = beautySettings,
             lastFaceBounds = lastFaceBounds,
             filter = currentFilter,
+            filterIntensity = currentFilterIntensity,   // M5-03：与预览同一个强度，保证所见即所得
             saturation = parameterManager.getCurrentSaturation(),
             contrast = parameterManager.getCurrentContrast(),
             whiteBalance = parameterManager.getCurrentWhiteBalance(),

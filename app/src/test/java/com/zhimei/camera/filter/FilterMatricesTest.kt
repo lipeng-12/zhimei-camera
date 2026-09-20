@@ -114,4 +114,95 @@ class FilterMatricesTest {
         val m = FilterMatrices.matrixFor(FilterType.NUANYANG)
         assertTrue("暖阳应偏暖（R 增益 ${m[0]} > B 增益 ${m[10]}）", m[0] > m[10])
     }
+
+    // ===== 强度（M5-03 调色盘滑杆）=====
+
+    @Test
+    fun `强度0_4x5矩阵等于单位阵`() {
+        // 强度 0 必须严格还原原图（否则 UI 上拖到 0 还残留色调）
+        val scaled = FilterMatrices.matrixFor(FilterType.NUANYANG, 0f)
+        val identity = FilterMatrices.matrixFor(FilterType.NONE)
+        assertEquals(20, scaled.size)
+        for (i in scaled.indices) {
+            assertEquals("下标 $i", identity[i], scaled[i], 1e-6f)
+        }
+    }
+
+    @Test
+    fun `强度1_4x5矩阵与原矩阵一致`() {
+        val scaled = FilterMatrices.matrixFor(FilterType.FANHUA, 1f)
+        val base = FilterMatrices.matrixFor(FilterType.FANHUA)
+        for (i in scaled.indices) {
+            assertEquals("下标 $i", base[i], scaled[i], 1e-6f)
+        }
+    }
+
+    @Test
+    fun `强度0点5_为原矩阵与单位阵的中点`() {
+        val base = FilterMatrices.matrixFor(FilterType.FANHUA)
+        val identity = FilterMatrices.matrixFor(FilterType.NONE)
+        val half = FilterMatrices.matrixFor(FilterType.FANHUA, 0.5f)
+        for (i in half.indices) {
+            val expected = identity[i] * 0.5f + base[i] * 0.5f
+            assertEquals("下标 $i", expected, half[i], 1e-5f)
+        }
+    }
+
+    @Test
+    fun `强度0点5_偏移项减半`() {
+        // FANHUA 第 0 行第 5 列是 +15 的偏移 → 半强度应为 7.5
+        val base = FilterMatrices.matrixFor(FilterType.FANHUA)
+        val half = FilterMatrices.matrixFor(FilterType.FANHUA, 0.5f)
+        assertEquals(base[4] / 2f, half[4], 1e-4f)
+    }
+
+    @Test
+    fun `强度越界_自动截断`() {
+        val base = FilterMatrices.matrixFor(FilterType.FANHUA)
+        val identity = FilterMatrices.matrixFor(FilterType.NONE)
+        // >1 按 1 处理
+        val over = FilterMatrices.matrixFor(FilterType.FANHUA, 3f)
+        for (i in over.indices) assertEquals("上界 $i", base[i], over[i], 1e-6f)
+        // <0 按 0 处理
+        val under = FilterMatrices.matrixFor(FilterType.FANHUA, -1f)
+        for (i in under.indices) assertEquals("下界 $i", identity[i], under[i], 1e-6f)
+    }
+
+    @Test
+    fun `gl强度0_为单位3x3`() {
+        val scaled = FilterMatrices.scaleGlMatrix(FilterMatrices.glColorMatrixFor(FilterType.GANGFENG), 0f)
+        assertEquals(9, scaled.size)
+        assertEquals(1f, scaled[0], 1e-6f)
+        assertEquals(1f, scaled[4], 1e-6f)
+        assertEquals(1f, scaled[8], 1e-6f)
+        assertEquals(0f, scaled[1], 1e-6f)
+        assertEquals(0f, scaled[3], 1e-6f)
+    }
+
+    @Test
+    fun `gl强度1_与原GL矩阵一致`() {
+        val base = FilterMatrices.glColorMatrixFor(FilterType.SENXI)
+        val scaled = FilterMatrices.scaleGlMatrix(base, 1f)
+        for (i in base.indices) assertEquals("下标 $i", base[i], scaled[i], 1e-6f)
+    }
+
+    @Test
+    fun `gl强度0点5_插值正确`() {
+        val base = FilterMatrices.glColorMatrixFor(FilterType.NUANYANG)
+        val half = FilterMatrices.scaleGlMatrix(base, 0.5f)
+        // 恒等 3×3 的对角为 1
+        val glIdentity = floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
+        for (i in base.indices) {
+            assertEquals("下标 $i", glIdentity[i] * 0.5f + base[i] * 0.5f, half[i], 1e-5f)
+        }
+    }
+
+    @Test
+    fun `gl偏移_按强度线性缩放`() {
+        val base = FilterMatrices.glColorOffsetFor(FilterType.FANHUA)
+        val zero = FilterMatrices.scaleGlOffset(base, 0f)
+        assertTrue(zero.all { it == 0f })
+        val half = FilterMatrices.scaleGlOffset(base, 0.5f)
+        for (i in base.indices) assertEquals(base[i] / 2f, half[i], 1e-6f)
+    }
 }

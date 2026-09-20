@@ -228,13 +228,16 @@ class CaptureHandler(
                                 Log.d(TAG, "② 参数调节跳过: 四项均为默认值")
                             }
 
-                            // ③ 应用滤镜
+                            // ③ 应用滤镜（强度与预览一致，保证"所见即所得"）
                             if (snapshot.filter != FilterProcessor.FilterType.NONE) {
                                 val filterStartedAt = SystemClock.elapsedRealtime()
-                                bitmap = bitmap.transform { filterProcessor.applyFilter(it, snapshot.filter) }
+                                bitmap = bitmap.transform {
+                                    filterProcessor.applyFilter(it, snapshot.filter, snapshot.filterIntensity)
+                                }
                                 Log.d(
                                     TAG,
-                                    "③ 滤镜完成: ${snapshot.filter.displayName}, " +
+                                    "③ 滤镜完成: ${snapshot.filter.displayName}" +
+                                            "（强度=${(snapshot.filterIntensity * 100).toInt()}%）, " +
                                             "耗时=${SystemClock.elapsedRealtime() - filterStartedAt}ms"
                                 )
                             } else {
@@ -384,6 +387,8 @@ data class CaptureSnapshot(
     val beautySettings: BeautyProcessor.BeautySettings,
     val lastFaceBounds: Rect?,
     val filter: FilterProcessor.FilterType,
+    /** 滤镜强度 0~1（M5-03）：与预览用同一个值，保证"所见即所得" */
+    val filterIntensity: Float,
     val saturation: Int,
     val contrast: Int,
     val whiteBalance: ParameterManager.WhiteBalance,

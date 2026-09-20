@@ -41,6 +41,7 @@
     <string name="filter_qingxin">清新</string>
     <string name="filter_nuanyang">暖阳</string>
     <string name="filter_senxi">森系</string>
+    <string name="filter_intensity">强度</string>
 
     <!-- 美颜相关 -->
     <string name="beauty_on">开启美颜</string>

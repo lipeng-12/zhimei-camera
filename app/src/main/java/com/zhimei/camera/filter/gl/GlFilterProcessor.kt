@@ -141,12 +141,29 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
     private var pendingOutput: SurfaceOutput? = null
     private var started = false
 
-    /** 当前滤镜色彩矩阵（渲染线程每帧读取，故 @Volatile） */
+    // ===== 色彩矩阵状态（M5-01；强度由 M5-03 引入）=====
+    /** 滤镜的**原始**矩阵（未经强度缩放），[setFilter] 时更新 */
     @Volatile
-    private var colorMatrix = FilterMatrices.glColorMatrixFor(FilterType.NONE)
+    private var baseMatrix = FilterMatrices.glColorMatrixFor(FilterType.NONE)
 
     @Volatile
-    private var colorOffset = FilterMatrices.glColorOffsetFor(FilterType.NONE)
+    private var baseOffset = FilterMatrices.glColorOffsetFor(FilterType.NONE)
+
+    /**
+     * 滤镜强度（0~1，M5-03 调色盘滑杆）。
+     *
+     * ★ **同时**作用于色彩矩阵与 LUT —— 拖到 0 必须是完全原图；
+     * 若只降 LUT，"原图"上仍残留一层矩阵色调，与用户预期不符。
+     */
+    @Volatile
+    private var filterIntensity = 1f
+
+    /** 按当前强度缩放后的**生效**矩阵（渲染线程每帧读取，故 @Volatile） */
+    @Volatile
+    private var colorMatrix = baseMatrix
+
+    @Volatile
+    private var colorOffset = baseOffset
 
     // ===== LUT 状态（M5-01 第 2 步）=====
     /** 待上传的 LUT 像素（null 表示暂无）。@Volatile：任意线程写、渲染线程读 */
@@ -161,9 +178,9 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
     @Volatile
     private var lutDirty = false
 
-    /** LUT 强度（0 = 不启用，1 = 完全应用） */
+    /** LUT 是否启用（[setLut] 置真、[clearLut] 置假）；应用强度统一取 [filterIntensity] */
     @Volatile
-    private var lutIntensity = 0f
+    private var lutEnabled = false
 
     // ===== GL 资源（仅渲染线程访问）=====
     private var thread: HandlerThread? = null
@@ -199,9 +216,27 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
      * 切换滤镜（可在任意线程调用）。只更新 uniform 值，下次 draw 即生效。
      */
     fun setFilter(type: FilterType) {
-        colorMatrix = FilterMatrices.glColorMatrixFor(type)
-        colorOffset = FilterMatrices.glColorOffsetFor(type)
-        Log.d(TAG, "GPU 滤镜切换: ${type.displayName}")
+        baseMatrix = FilterMatrices.glColorMatrixFor(type)
+        baseOffset = FilterMatrices.glColorOffsetFor(type)
+        refreshMatrices()
+        Log.d(TAG, "GPU 滤镜切换: ${type.displayName}（强度=${(filterIntensity * 100).toInt()}%）")
+    }
+
+    /**
+     * 设置滤镜强度（0~1，可在任意线程调用，M5-03）。
+     *
+     * 强度**同时**作用于色彩矩阵与 LUT：`0` = 完全原图，`1` = 完整效果。
+     * 改变强度只更新 uniform（不重建任何 GL 资源），故拖动滑杆时预览实时跟手。
+     */
+    fun setIntensity(value: Float) {
+        filterIntensity = value.coerceIn(0f, 1f)
+        refreshMatrices()
+    }
+
+    /** 按当前强度重算生效矩阵（任意线程可调；@Volatile 保证渲染线程可见）。 */
+    private fun refreshMatrices() {
+        colorMatrix = FilterMatrices.scaleGlMatrix(baseMatrix, filterIntensity)
+        colorOffset = FilterMatrices.scaleGlOffset(baseOffset, filterIntensity)
     }
 
     override fun onInputSurface(request: SurfaceRequest) {
@@ -362,11 +397,12 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
         }
         GLES20.glUniform1f(lutSizeLoc, pendingLutSize.toFloat())
         GLES20.glUniform1f(lutTileCountLoc, LutSampler.TILE_COUNT.toFloat())
-        if (lutTextureId != 0) {
+        // 强度统一取 filterIntensity（M5-03）：仅"已启用且纹理已上传"时应用，否则系数 0（着色器跳过）
+        if (lutEnabled && lutTextureId != 0) {
             GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, lutTextureId)
             GLES20.glUniform1i(lutSamplerLoc, 1)
-            GLES20.glUniform1f(lutIntensityLoc, lutIntensity)
+            GLES20.glUniform1f(lutIntensityLoc, filterIntensity)
         } else {
             GLES20.glUniform1f(lutIntensityLoc, 0f)
         }
@@ -420,22 +456,17 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
         pendingLut = pixels
         pendingLutSize = lutSize
         lutDirty = true
-        lutIntensity = 1f
+        lutEnabled = true
         Log.d(TAG, "GPU LUT 已设置: 级数=$lutSize, 像素数=${pixels.size}")
     }
 
     /**
-     * 停用 LUT（保留已上传纹理，仅把强度置 0，着色器即跳过）。
+     * 停用 LUT（保留已上传纹理，仅置启用标记为假，着色器即跳过）。
      * 比删纹理更简单，且便于再次启用。
      */
     fun clearLut() {
-        lutIntensity = 0f
+        lutEnabled = false
         Log.d(TAG, "GPU LUT 已停用")
-    }
-
-    /** 设置 LUT 强度（0~1）。 */
-    fun setLutIntensity(value: Float) {
-        lutIntensity = value.coerceIn(0f, 1f)
     }
 
     /** 上传 LUT 纹理（★ 仅渲染线程调用）。 */
