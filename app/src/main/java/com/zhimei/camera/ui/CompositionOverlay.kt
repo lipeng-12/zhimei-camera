@@ -1,5 +1,6 @@
 package com.zhimei.camera.ui
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.DashPathEffect
@@ -9,7 +10,9 @@ import android.graphics.RectF
 import android.util.AttributeSet
 import android.util.Log
 import android.view.View
+import android.view.animation.LinearInterpolator
 import com.zhimei.camera.R
+import com.zhimei.camera.ai.composition.GeometryRules.SubjectBox
 
 class CompositionOverlay @JvmOverloads constructor(
     context: Context,
@@ -19,6 +22,11 @@ class CompositionOverlay @JvmOverloads constructor(
 
     companion object {
         private const val TAG = "CompositionOverlay"
+
+        // AR 引导框颜色（M2-05）：琥珀黄（未对齐）/ 绿（对齐）/ 半透明绿（对齐填充）
+        private val COLOR_FRAME_IDLE = 0xFFFFC107.toInt()
+        private val COLOR_FRAME_ALIGNED = 0xFF4CAF50.toInt()
+        private val COLOR_FRAME_ALIGNED_FILL = 0x2E4CAF50.toInt()
     }
 
     /**
@@ -52,6 +60,12 @@ class CompositionOverlay @JvmOverloads constructor(
     private var arrowEndX = 0f
     private var arrowEndY = 0f
     private var showArrow = false
+
+    // AR 引导框（M2-05）：FrameRecommender 输出的推荐框（归一化 0~1）。
+    // 未对齐黄色虚线、对齐绿色实线 + 呼吸动画。
+    private var guideFrame: SubjectBox? = null
+    private var guideFrameAligned = false
+    private var breatheAnimator: ValueAnimator? = null
 
     // 画笔
     private val linePaint = Paint().apply {
@@ -105,6 +119,36 @@ class CompositionOverlay @JvmOverloads constructor(
         isAntiAlias = true
     }
 
+    // 推荐框画笔（M2-05）：未对齐 = 琥珀黄虚线（"待对齐"的引导感）
+    private val guideFrameIdlePaint = Paint().apply {
+        color = COLOR_FRAME_IDLE
+        strokeWidth = 4f
+        style = Paint.Style.STROKE
+        isAntiAlias = true
+        pathEffect = DashPathEffect(floatArrayOf(22f, 14f), 0f)
+    }
+
+    // 推荐框画笔（M2-05）：对齐 = 绿色实线（"已锁定"）
+    private val guideFrameAlignedPaint = Paint().apply {
+        color = COLOR_FRAME_ALIGNED
+        strokeWidth = 5f
+        style = Paint.Style.STROKE
+        isAntiAlias = true
+    }
+
+    // 推荐框内填充（对齐时的半透明绿，增强"锁定"观感）
+    private val guideFrameFillPaint = Paint().apply {
+        color = COLOR_FRAME_ALIGNED_FILL
+        style = Paint.Style.FILL
+        isAntiAlias = true
+    }
+
+    // 推荐框中心目标点（颜色随对齐状态切换）
+    private val guideCenterPaint = Paint().apply {
+        style = Paint.Style.FILL
+        isAntiAlias = true
+    }
+
     private val arrowPath = Path()
 
     /**
@@ -141,6 +185,11 @@ class CompositionOverlay @JvmOverloads constructor(
 
         if (showArrow) {
             drawGuideArrow(canvas, arrowStartX, arrowStartY, arrowEndX, arrowEndY)
+        }
+
+        // AR 引导框（M2-05）：在构图线之上绘制推荐框，未对齐黄、对齐绿
+        guideFrame?.let { box ->
+            drawGuideFrame(canvas, box, w, h)
         }
 
         guideText?.let { text ->
@@ -336,6 +385,31 @@ class CompositionOverlay @JvmOverloads constructor(
         canvas.drawPath(headPath, arrowHeadPaint)
     }
 
+    /**
+     * 绘制 AR 推荐框（M2-05）。
+     *
+     * [box] 是归一化坐标（0~1），乘画面宽高映射到像素。
+     * 未对齐：琥珀黄虚线框 + 中心点；对齐：绿色实线框 + 半透明绿填充 + 中心点。
+     */
+    private fun drawGuideFrame(canvas: Canvas, box: SubjectBox, w: Float, h: Float) {
+        val rect = RectF(box.left * w, box.top * h, box.right * w, box.bottom * h)
+        val cx = (box.left + box.right) / 2f * w
+        val cy = (box.top + box.bottom) / 2f * h
+
+        if (guideFrameAligned) {
+            // 已锁定：绿色实线 + 半透明填充
+            canvas.drawRect(rect, guideFrameFillPaint)
+            canvas.drawRect(rect, guideFrameAlignedPaint)
+            guideCenterPaint.color = COLOR_FRAME_ALIGNED
+            canvas.drawCircle(cx, cy, 10f, guideCenterPaint)
+        } else {
+            // 待对齐：黄色虚线 + 中心点
+            canvas.drawRect(rect, guideFrameIdlePaint)
+            guideCenterPaint.color = COLOR_FRAME_IDLE
+            canvas.drawCircle(cx, cy, 8f, guideCenterPaint)
+        }
+    }
+
     // ===== 公开方法 =====
 
     fun toggleVisibility() {
@@ -373,6 +447,56 @@ class CompositionOverlay @JvmOverloads constructor(
         Log.d(TAG, "隐藏引导箭头")
         showArrow = false
         invalidate()
+    }
+
+    /**
+     * 设置 AR 推荐框（M2-05）。
+     *
+     * @param box     推荐框（归一化 0~1，来自 FrameRecommender）；null 表示隐藏推荐框
+     * @param aligned 是否已对齐（对齐后框变绿并启动呼吸动画）
+     */
+    fun setGuideFrame(box: SubjectBox?, aligned: Boolean) {
+        if (guideFrame == box && guideFrameAligned == aligned) return
+        guideFrame = box
+        val alignmentChanged = guideFrameAligned != aligned
+        guideFrameAligned = aligned
+        Log.d(TAG, "推荐框更新: box=$box, 对齐=$aligned")
+        if (alignmentChanged) {
+            updateBreatheAnimation(aligned)
+        }
+        invalidate()
+    }
+
+    /** 对齐状态变化时启动/停止呼吸动画（绿色 alpha 轻微往复，表达"已锁定"的生命感）。 */
+    private fun updateBreatheAnimation(aligned: Boolean) {
+        breatheAnimator?.cancel()
+        breatheAnimator = null
+        if (!aligned) {
+            // 恢复满不透明度，避免残留动画时的半透明
+            guideFrameAlignedPaint.alpha = 255
+            guideFrameFillPaint.alpha = 255
+            return
+        }
+        breatheAnimator = ValueAnimator.ofFloat(0.7f, 1.0f).apply {
+            duration = 900L
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.REVERSE
+            interpolator = LinearInterpolator()
+            addUpdateListener { anim ->
+                val a = (anim.animatedValue as Float * 255f).toInt()
+                guideFrameAlignedPaint.alpha = a
+                guideFrameFillPaint.alpha = (a * 0.6f).toInt()
+                invalidate()
+            }
+            start()
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        super.onDetachedFromWindow()
+        // View 从窗口移除时停掉动画，避免泄漏
+        breatheAnimator?.cancel()
+        breatheAnimator = null
     }
 
     fun setVisible(visible: Boolean) {
