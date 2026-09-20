@@ -37,8 +37,10 @@ import com.zhimei.camera.ai.guidance.ShiftAdvisor
 import com.zhimei.camera.ai.rules.SceneRuleEngine
 import com.zhimei.camera.ai.subject.SubjectDetector
 import com.zhimei.camera.ai.tracking.SubjectTracker
+import com.zhimei.camera.ai.zoom.FocalRecommender
 import com.zhimei.camera.beauty.BeautyProcessor
 import com.zhimei.camera.camera.CameraController
+import com.zhimei.camera.camera.CameraZoomController
 import com.zhimei.camera.camera.DeviceCapability
 import com.zhimei.camera.camera.FrameConverter
 import com.zhimei.camera.capture.CaptureHandler
@@ -151,6 +153,15 @@ class MainActivity : AppCompatActivity() {
 
     /** 平滑后的推荐框（★ 主线程独占，归一化 0~1） */
     private var guideFrame: SubjectBox? = null
+
+    // ===== M4-04：智能焦段推荐（主体占比 → 焦段档位）=====
+    // 线程分工：占比计算与档位决策（纯函数）+ 变焦下发都收口到主线程。
+
+    /** 当前焦段档位（★ 主线程独占），初始为主摄 */
+    private var focalTier = FocalRecommender.INITIAL
+
+    /** 上次焦段切换的单调时间戳（冷却判断用，★ 主线程独占） */
+    private var focalSwitchAtMs = 0L
 
     // ===== M3 集成：指导文案呈现（文案合成 + 防抖 + 淡入淡出）=====
     // 线程分工：文案合成（纯函数）与 UI 呈现都收口到主线程。
@@ -347,6 +358,12 @@ class MainActivity : AppCompatActivity() {
             cameraController.switchLens { success ->
                 if (!success) {
                     Toast.makeText(this, "相机启动失败", Toast.LENGTH_SHORT).show()
+                } else {
+                    // M4-04：切镜头后相机重新绑定、变焦重置为 1.0x，
+                    // 同步复位焦段决策状态，避免「档位记录与实际变焦不符」
+                    focalTier = FocalRecommender.INITIAL
+                    focalSwitchAtMs = SystemClock.elapsedRealtime()
+                    Log.d(TAG, "切换镜头后复位焦段档位为 ${focalTier.displayName}")
                 }
             }
         }
@@ -779,6 +796,32 @@ class MainActivity : AppCompatActivity() {
 
         // ④ 绘制：锁定变绿
         binding.compositionOverlay.setGuideFrame(smoothed, AlignmentStateMachine.isLocked(alignState))
+
+        // ⑤ 智能焦段推荐（M4-04）：主体占比 → 焦段档位（滞回 + 冷却防抖）
+        updateFocalTier(tracked)
+    }
+
+    /**
+     * 智能焦段推荐（★ **只在主线程调用**，M4-04）。
+     *
+     * ① 主体框面积占比 → 粗估距离；② [FocalRecommender.next] 决策档位（带滞回 + 冷却）；
+     * ③ 档位变化时 [CameraZoomController.apply] 下发变焦（支持逻辑多摄的机型会自动切长焦物理镜头）。
+     *
+     * 主体丢失时**不改变焦段**（保持当前），避免画面无谓跳动。
+     */
+    private fun updateFocalTier(box: SubjectBox?) {
+        if (box == null) return
+
+        val ratio = FocalRecommender.subjectRatio(box)
+        val now = SystemClock.elapsedRealtime()
+        val next = FocalRecommender.next(focalTier, ratio, now - focalSwitchAtMs)
+        if (next == focalTier) return
+
+        Log.i(TAG, "焦段切换: ${focalTier.displayName} → ${next.displayName} " +
+                "(主体占比 ${String.format(Locale.US, "%.2f", ratio)})")
+        focalTier = next
+        focalSwitchAtMs = now
+        CameraZoomController.apply(cameraController.camera, next)
     }
 
     /**
