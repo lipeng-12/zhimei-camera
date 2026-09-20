@@ -110,9 +110,16 @@ class MainActivity : AppCompatActivity() {
     private var modelInfos: List<ModelAssets.ModelInfo> = emptyList()
 
     // AI模块
+    // ★ sceneClassifier 加 @Volatile（M1-07 第 3 步）：主线程 onCreate 赋值一次，分析线程反复读取（推理）。
+    // 虽然赋值早于 startCamera（分析线程才挂载），实际已有 happens-before 保证，
+    // 但显式标注让"跨线程可见性"的意图一目了然，防止日后调整顺序引入隐患。
+    @Volatile
     private var sceneClassifier: SceneClassifier? = null
     private val compositionRecommender = SceneCompositionRecommender()
+    /** 上次已用于更新构图提示的场景（★ 主线程独占，M1-07 第 3 步收口） */
     private var lastSceneType: SceneType = SceneType.UNKNOWN
+    /** 上次已下发相机参数的场景（★ 主线程独占，M1-07 第 3 步收口） */
+    private var lastAppliedScene: SceneType? = null
 
     // 参数管理
     private val parameterManager = ParameterManager()
@@ -516,9 +523,6 @@ class MainActivity : AppCompatActivity() {
         /** 已实际执行分析的帧数（被节流丢弃的不计入），用于日志定位 */
         private var analyzedFrames = 0
 
-        /** 上次已下发参数的场景，用于避免重复下发 */
-        private var lastAppliedScene: SceneType? = null
-
         override fun analyze(imageProxy: ImageProxy) {
             try {
                 // ① 节流：未到采样间隔直接丢弃本帧
@@ -532,7 +536,7 @@ class MainActivity : AppCompatActivity() {
                 lastAnalysisAt = now
                 analyzedFrames++
 
-                // ② 分析
+                // ② 分析（分析线程里唯一的重活：推理必须留在这里，不能上主线程）
                 val startedAt = now
                 val result = sceneClassifier?.analyzeImage(imageProxy)
                 val costMs = SystemClock.elapsedRealtime() - startedAt
@@ -549,18 +553,10 @@ class MainActivity : AppCompatActivity() {
                         "耗时=${costMs}ms → " +
                         "${result.sceneType.displayName}(${result.getConfidencePercent()}%)")
 
-                updateSceneUI(result)
-                updateCompositionForScene(result.sceneType)
-
-                // ③ 只在场景真正变化时才下发参数
-                //    此前每帧都调 applySceneParams()，配合"随机场景"的模拟模式，
-                //    会导致曝光补偿每帧被改写成不同预设值，画面明显抖动
-                if (result.sceneType != lastAppliedScene) {
-                    Log.i(TAG, "场景变化: ${lastAppliedScene?.displayName ?: "(初始)"} → " +
-                            "${result.sceneType.displayName}，置信度=${result.getConfidencePercent()}%")
-                    lastAppliedScene = result.sceneType
-                    parameterManager.applySceneParams(cameraController.camera, result.sceneType)
-                }
+                // ③ ★ M1-07 第 3 步收口：分析线程只做推理，把"更新 UI / 构图提示 / 下发参数"
+                //    这些需要读 camera、parameterManager 等字段的动作，全部交回主线程。
+                //    这样这些字段只在主线程读写，消除"分析线程读、主线程写"的数据竞争。
+                runOnUiThread { onSceneAnalyzed(result) }
 
                 // 人脸检测暂时禁用（ML Kit在某些设备上会崩溃）
                 // TODO: 后续使用TensorFlow Lite替代ML Kit进行人脸检测
@@ -572,23 +568,36 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun updateSceneUI(result: SceneResult) {
+    /**
+     * 处理场景分析结果（★ **只在主线程调用**，M1-07 第 3 步收口）。
+     *
+     * 分析线程只负责"推理"，推理出 [SceneResult] 后，把「更新 UI / 构图提示 / 下发参数」
+     * 这些需要读 `camera`、`parameterManager` 等字段的动作，全部收口到主线程。
+     * 于是 `camera` / `parameterManager` / `lastSceneType` / `lastAppliedScene`
+     * 都只在主线程读写，不再有"分析线程读、主线程写"的数据竞争（体检问题 6）。
+     */
+    private fun onSceneAnalyzed(result: SceneResult) {
+        // ① 更新场景标签（节流后的每一帧都刷）
         Log.v(TAG, "刷新场景标签: ${result.getDisplayText()}")
-        runOnUiThread { binding.chipScene.text = result.getDisplayText() }
-    }
+        binding.chipScene.text = result.getDisplayText()
 
-    private fun updateCompositionForScene(sceneType: SceneType) {
-        // 场景切换时只更新提示文字，不改变构图类型
-        if (sceneType != lastSceneType) {
-            lastSceneType = sceneType
-            val recommendation = compositionRecommender.recommend(sceneType)
-            Log.d(TAG, "构图提示更新: 场景=${sceneType.displayName} 风格=${recommendation.styleName} " +
+        // ② 场景切换时才更新构图提示文字（不改变构图线）
+        if (result.sceneType != lastSceneType) {
+            lastSceneType = result.sceneType
+            val recommendation = compositionRecommender.recommend(result.sceneType)
+            Log.d(TAG, "构图提示更新: 场景=${result.sceneType.displayName} 风格=${recommendation.styleName} " +
                     "引导=\"${recommendation.guideText}\"")
+            binding.compositionOverlay.setGuideInfo(recommendation.guideText, recommendation.tip)
+        }
 
-            runOnUiThread {
-                // 只显示提示文字，不改变构图线
-                binding.compositionOverlay.setGuideInfo(recommendation.guideText, recommendation.tip)
-            }
+        // ③ 只在场景真正变化时才下发参数
+        //    此前每帧都调 applySceneParams()，配合"随机场景"的模拟模式，
+        //    会导致曝光补偿每帧被改写成不同预设值，画面明显抖动
+        if (result.sceneType != lastAppliedScene) {
+            Log.i(TAG, "场景变化: ${lastAppliedScene?.displayName ?: "(初始)"} → " +
+                    "${result.sceneType.displayName}，置信度=${result.getConfidencePercent()}%")
+            lastAppliedScene = result.sceneType
+            parameterManager.applySceneParams(cameraController.camera, result.sceneType)
         }
     }
 
