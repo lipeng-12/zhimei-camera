@@ -11,6 +11,62 @@ class ParameterManager {
 
     companion object {
         private const val TAG = "ParameterManager"
+
+        /**
+         * 分题材参数预设表（M4-02）。
+         *
+         * 用**数据表**承载各场景的成像逻辑，而非 if-else 堆——新增题材只需在此加一行。
+         *
+         * 四套核心题材的成像逻辑：
+         * - **人像**（PORTRAIT）：柔和高光（对比度 -5）、保肤色（饱和度略 +5）
+         * - **美食**（FOOD）：拉暗部（曝光 +1）、抑过曝（对比度 0，不高光溢出）、
+         *   暖调（阴影白平衡 SHADE，ImageAdjuster 会补红减蓝让画面偏暖）
+         * - **建筑**（ARCHITECTURE）：强化纹理（锐度 +15）、规整线条（对比度 +10）
+         * - **动态**：提帧率、稳追踪 —— 属**相机运行配置**（帧率/追踪策略），
+         *   非本表 [SceneParams] 成像参数范畴；且当前 [SceneType] 无「动态」类型、
+         *   规则引擎也判不出运动场景，暂不落地（已知边界，记录在案，见开发日志）。
+         */
+        private val scenePresets: Map<SceneType, SceneParams> = mapOf(
+            SceneType.PORTRAIT to SceneParams(
+                exposureCompensation = 1, saturation = 5, contrast = -5,
+                sharpness = -5, whiteBalance = WhiteBalance.AUTO,
+                focusMode = FocusMode.CONTINUOUS
+            ),
+            SceneType.FOOD to SceneParams(
+                exposureCompensation = 1, saturation = 15, contrast = 0,
+                sharpness = 5, whiteBalance = WhiteBalance.SHADE,
+                focusMode = FocusMode.MACRO
+            ),
+            SceneType.ARCHITECTURE to SceneParams(
+                exposureCompensation = 0, saturation = 0, contrast = 10,
+                sharpness = 15, whiteBalance = WhiteBalance.AUTO,
+                focusMode = FocusMode.INFINITY
+            ),
+            SceneType.LANDSCAPE to SceneParams(
+                exposureCompensation = 0, saturation = 10, contrast = 5,
+                sharpness = 10, whiteBalance = WhiteBalance.DAYLIGHT,
+                focusMode = FocusMode.INFINITY
+            ),
+            SceneType.STILL_LIFE to SceneParams(
+                exposureCompensation = 0, saturation = 8, contrast = 5,
+                sharpness = 10, whiteBalance = WhiteBalance.AUTO,
+                focusMode = FocusMode.MACRO
+            ),
+            SceneType.NIGHT to SceneParams(
+                exposureCompensation = 2, saturation = -5, contrast = 5,
+                sharpness = 5, whiteBalance = WhiteBalance.INCANDESCENT,
+                focusMode = FocusMode.CONTINUOUS
+            ),
+            SceneType.UNKNOWN to SceneParams()
+        )
+
+        /**
+         * 查参数预设表（纯函数，不打日志，供 JVM 单元测试直接调用）。
+         *
+         * 数据表里找不到对应场景时返回默认参数（防御，正常不会发生——表已覆盖全部枚举）。
+         */
+        fun presetFor(sceneType: SceneType): SceneParams =
+            scenePresets[sceneType] ?: SceneParams()
     }
 
     /** 白平衡预设 */
@@ -52,42 +108,16 @@ class ParameterManager {
     private var manualWhiteBalance: WhiteBalance? = null
 
     /**
-     * 5种场景的参数预设
+     * 5种场景的参数预设（M4-02 起改为查数据表）。
+     *
+     * 查表并打一条 `d` 级日志，便于真机上核对「当前场景命中了哪套参数」。
      */
     fun getParamsForScene(sceneType: SceneType): SceneParams {
-        return when (sceneType) {
-            SceneType.LANDSCAPE -> SceneParams(
-                exposureCompensation = 0, saturation = 10, contrast = 5,
-                sharpness = 10, whiteBalance = WhiteBalance.DAYLIGHT,
-                focusMode = FocusMode.INFINITY
-            )
-            SceneType.ARCHITECTURE -> SceneParams(
-                exposureCompensation = 0, saturation = 0, contrast = 10,
-                sharpness = 15, whiteBalance = WhiteBalance.AUTO,
-                focusMode = FocusMode.INFINITY
-            )
-            SceneType.PORTRAIT -> SceneParams(
-                exposureCompensation = 1, saturation = 5, contrast = -5,
-                sharpness = -5, whiteBalance = WhiteBalance.AUTO,
-                focusMode = FocusMode.CONTINUOUS
-            )
-            SceneType.STILL_LIFE -> SceneParams(
-                exposureCompensation = 0, saturation = 8, contrast = 5,
-                sharpness = 10, whiteBalance = WhiteBalance.AUTO,
-                focusMode = FocusMode.MACRO
-            )
-            SceneType.FOOD -> SceneParams(
-                exposureCompensation = 1, saturation = 15, contrast = 5,
-                sharpness = 5, whiteBalance = WhiteBalance.DAYLIGHT,
-                focusMode = FocusMode.MACRO
-            )
-            SceneType.NIGHT -> SceneParams(
-                exposureCompensation = 2, saturation = -5, contrast = 5,
-                sharpness = 5, whiteBalance = WhiteBalance.INCANDESCENT,
-                focusMode = FocusMode.CONTINUOUS
-            )
-            SceneType.UNKNOWN -> SceneParams()
-        }
+        val params = presetFor(sceneType)
+        Log.d(TAG, "查参数预设表: ${sceneType.displayName} → 曝光=${params.exposureCompensation}, " +
+                "饱和度=${params.saturation}, 对比度=${params.contrast}, 锐度=${params.sharpness}, " +
+                "白平衡=${params.whiteBalance.displayName}, 对焦=${params.focusMode.displayName}")
+        return params
     }
 
     /**
