@@ -17,6 +17,8 @@ import androidx.core.content.ContextCompat
 import com.zhimei.camera.beauty.BeautyProcessor
 import com.zhimei.camera.camera.FrameConverter
 import com.zhimei.camera.filter.FilterProcessor
+import com.zhimei.camera.filter.LutApplier
+import com.zhimei.camera.filter.LutSampler
 import com.zhimei.camera.params.ImageAdjuster
 import com.zhimei.camera.params.ParameterManager
 import com.zhimei.camera.timer.TimerManager
@@ -228,17 +230,31 @@ class CaptureHandler(
                                 Log.d(TAG, "② 参数调节跳过: 四项均为默认值")
                             }
 
-                            // ③ 应用滤镜（强度与预览一致，保证"所见即所得"）
+                            // ③ 应用滤镜：色彩矩阵（强度与预览一致）+ LUT 烘焙，保证"所见即所得"
                             if (snapshot.filter != FilterProcessor.FilterType.NONE) {
                                 val filterStartedAt = SystemClock.elapsedRealtime()
                                 bitmap = bitmap.transform {
                                     filterProcessor.applyFilter(it, snapshot.filter, snapshot.filterIntensity)
                                 }
-                                Log.d(
+                                val matrixCost = SystemClock.elapsedRealtime() - filterStartedAt
+
+                                // ③b LUT 烘焙（M5-04）：预览的 LUT 跑在 GPU 上，成片不经过 GL 管线，
+                                //     必须在 CPU 上重做一遍 —— 否则"取景有电影感、拍出来只剩基础色调"
+                                val lut = snapshot.filterLut
+                                val lutCost = if (lut != null) {
+                                    LutApplier.applyToBitmap(
+                                        bitmap, lut, LutSampler.LUT_SIZE, snapshot.filterIntensity
+                                    )
+                                } else {
+                                    0L
+                                }
+
+                                Log.i(
                                     TAG,
-                                    "③ 滤镜完成: ${snapshot.filter.displayName}" +
-                                            "（强度=${(snapshot.filterIntensity * 100).toInt()}%）, " +
-                                            "耗时=${SystemClock.elapsedRealtime() - filterStartedAt}ms"
+                                    "③ 滤镜烧入完成: ${snapshot.filter.displayName}" +
+                                            "（强度=${(snapshot.filterIntensity * 100).toInt()}%，" +
+                                            "${if (lut != null) "含 LUT" else "仅矩阵"}）, " +
+                                            "矩阵=${matrixCost}ms, LUT=${lutCost}ms"
                                 )
                             } else {
                                 Log.d(TAG, "③ 滤镜跳过: 当前为原图")
@@ -389,6 +405,13 @@ data class CaptureSnapshot(
     val filter: FilterProcessor.FilterType,
     /** 滤镜强度 0~1（M5-03）：与预览用同一个值，保证"所见即所得" */
     val filterIntensity: Float,
+    /**
+     * 该滤镜的 LUT 展开图（M5-04，可为 null 表示无 LUT）。
+     *
+     * 主线程从 [com.zhimei.camera.filter.LutPresets] 缓存取（已预热，取用时不会现算），
+     * 拍照线程只读 —— 与"快照避竞态"的思路一致。
+     */
+    val filterLut: IntArray?,
     val saturation: Int,
     val contrast: Int,
     val whiteBalance: ParameterManager.WhiteBalance,

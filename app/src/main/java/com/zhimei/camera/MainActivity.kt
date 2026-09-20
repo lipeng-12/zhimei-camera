@@ -978,6 +978,9 @@ class MainActivity : AppCompatActivity() {
             lastFaceBounds = lastFaceBounds,
             filter = currentFilter,
             filterIntensity = currentFilterIntensity,   // M5-03：与预览同一个强度，保证所见即所得
+            // M5-04：把该风格的 LUT 带进快照，拍照线程据此把风格烘焙进成片。
+            // 取用走 LutPresets 缓存（启动时已预热），不会在按快门这一刻现算。
+            filterLut = LutPresets.get(currentFilter),
             saturation = parameterManager.getCurrentSaturation(),
             contrast = parameterManager.getCurrentContrast(),
             whiteBalance = parameterManager.getCurrentWhiteBalance(),
