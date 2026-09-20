@@ -25,9 +25,15 @@ import com.zhimei.camera.ai.SceneClassifier
 import com.zhimei.camera.ai.SceneCompositionRecommender
 import com.zhimei.camera.ai.SceneResult
 import com.zhimei.camera.ai.SceneType
+import com.zhimei.camera.ai.composition.AlignmentStateMachine
+import com.zhimei.camera.ai.composition.FrameRecommender
+import com.zhimei.camera.ai.composition.GeometryRules.SubjectBox
+import com.zhimei.camera.ai.subject.SubjectDetector
+import com.zhimei.camera.ai.tracking.SubjectTracker
 import com.zhimei.camera.beauty.BeautyProcessor
 import com.zhimei.camera.camera.CameraController
 import com.zhimei.camera.camera.DeviceCapability
+import com.zhimei.camera.camera.FrameConverter
 import com.zhimei.camera.capture.CaptureHandler
 import com.zhimei.camera.capture.CaptureSnapshot
 import com.zhimei.camera.databinding.ActivityMainBinding
@@ -121,6 +127,21 @@ class MainActivity : AppCompatActivity() {
     /** 上次已下发相机参数的场景（★ 主线程独占，M1-07 第 3 步收口） */
     private var lastAppliedScene: SceneType? = null
 
+    // ===== M2 集成：取景引导管线（主体检测 → 追踪 → 推荐框 → 对齐 → 绘制）=====
+    // 线程分工：主体检测（推理）在分析线程；追踪/推荐/对齐/绘制（纯计算+UI）收口到主线程。
+
+    /** 主体检测器。模型加载失败为 null，此时取景引导自动降级（不显示推荐框）。 */
+    private var subjectDetector: SubjectDetector? = null
+
+    /** 主体追踪状态（★ 主线程独占） */
+    private var trackState = SubjectTracker.State.INITIAL
+
+    /** 对齐状态（★ 主线程独占） */
+    private var alignState = AlignmentStateMachine.State.NOT_ALIGNED
+
+    /** 平滑后的推荐框（★ 主线程独占，归一化 0~1） */
+    private var guideFrame: SubjectBox? = null
+
     // 参数管理
     private val parameterManager = ParameterManager()
 
@@ -213,6 +234,10 @@ class MainActivity : AppCompatActivity() {
         sceneClassifier = SceneClassifier(this)
         val classifierReady = sceneClassifier?.initialize() ?: false
         Log.i(TAG, "场景分类器初始化结果: ${if (classifierReady) "就绪" else "失败"}")
+
+        // 主体检测器（M2 集成）：加载 selfie_segmenter，失败时取景引导自动降级（不显示推荐框）
+        subjectDetector = SubjectDetector(this)
+        Log.i(TAG, "主体检测器初始化结果: ${if (subjectDetector?.isAvailable == true) "就绪" else "失败"}")
 
         // 硬件能力自动探测（M1-08）：长焦 / RAW / 手动曝光等能力因机型而异，
         // 运行时探测后即可让相关功能"有就启用、没有就隐藏"，不依赖用户上报机型。
@@ -536,27 +561,29 @@ class MainActivity : AppCompatActivity() {
                 lastAnalysisAt = now
                 analyzedFrames++
 
-                // ② 分析（分析线程里唯一的重活：推理必须留在这里，不能上主线程）
+                // ② 场景分类推理（分析线程里唯一的重活：推理必须留在这里，不能上主线程）
                 val startedAt = now
-                val result = sceneClassifier?.analyzeImage(imageProxy)
+                val sceneResult = sceneClassifier?.analyzeImage(imageProxy)
                 val costMs = SystemClock.elapsedRealtime() - startedAt
 
                 // 上报性能仪表（M1-05）：成功与失败都记录，便于发现异常帧
                 perfMonitor?.recordAnalysis(costMs, sceneClassifier?.lastInferenceMs ?: -1L)
 
-                if (result == null) {
-                    Log.w(TAG, "第 $analyzedFrames 帧分析返回空结果（图像转换失败或推理异常），耗时=${costMs}ms")
-                    return
+                if (sceneResult == null) {
+                    Log.w(TAG, "第 $analyzedFrames 帧场景分析返回空结果（图像转换失败或推理异常），耗时=${costMs}ms")
+                } else {
+                    Log.v(TAG, "分析第 $analyzedFrames 帧: ${imageProxy.width}x${imageProxy.height} " +
+                            "format=${imageProxy.format} rotation=${imageProxy.imageInfo.rotationDegrees} " +
+                            "耗时=${costMs}ms → " +
+                            "${sceneResult.sceneType.displayName}(${sceneResult.getConfidencePercent()}%)")
                 }
-                Log.v(TAG, "分析第 $analyzedFrames 帧: ${imageProxy.width}x${imageProxy.height} " +
-                        "format=${imageProxy.format} rotation=${imageProxy.imageInfo.rotationDegrees} " +
-                        "耗时=${costMs}ms → " +
-                        "${result.sceneType.displayName}(${result.getConfidencePercent()}%)")
 
-                // ③ ★ M1-07 第 3 步收口：分析线程只做推理，把"更新 UI / 构图提示 / 下发参数"
-                //    这些需要读 camera、parameterManager 等字段的动作，全部交回主线程。
-                //    这样这些字段只在主线程读写，消除"分析线程读、主线程写"的数据竞争。
-                runOnUiThread { onSceneAnalyzed(result) }
+                // ③ 主体检测推理（M2 集成）：场景分类失败也不影响主体检测，两条链路独立
+                val subjectBox = detectSubject(imageProxy)
+
+                // ④ ★ 收口到主线程：场景处理（标签/构图提示/下发参数）+ 取景引导管线（追踪/推荐/对齐/绘制）。
+                //    分析线程只做推理，读字段、写 UI 的动作全归主线程，消除数据竞争（体检问题 6）。
+                runOnUiThread { onFrameAnalyzed(sceneResult, subjectBox) }
 
                 // 人脸检测暂时禁用（ML Kit在某些设备上会崩溃）
                 // TODO: 后续使用TensorFlow Lite替代ML Kit进行人脸检测
@@ -599,6 +626,84 @@ class MainActivity : AppCompatActivity() {
             lastAppliedScene = result.sceneType
             parameterManager.applySceneParams(cameraController.camera, result.sceneType)
         }
+    }
+
+    // ===== M2 集成：取景引导管线 =====
+
+    /**
+     * 帧分析结果的统一收口（★ **只在主线程调用**，M2 集成）。
+     *
+     * 分析线程推理出「场景结果」与「主体框」后，这里统一编排两条链路：
+     * ① 场景处理（标签/构图提示/下发参数，沿用 [onSceneAnalyzed]）
+     * ② 取景引导管线（追踪 → 推荐框 → 对齐 → 绘制，见 [updateGuideFrame]）
+     */
+    private fun onFrameAnalyzed(sceneResult: SceneResult?, subjectBox: SubjectBox?) {
+        if (sceneResult != null) {
+            onSceneAnalyzed(sceneResult)
+        }
+        updateGuideFrame(subjectBox)
+    }
+
+    /**
+     * 主体检测（★ **在分析线程调用**，M2 集成）。
+     *
+     * 帧转 bitmap → [SubjectDetector.detect] → 回收 bitmap。
+     * 返回归一化主体框；转换失败、模型不可用或掩码无主体时返回 null（追踪器会据此判跟丢）。
+     */
+    private fun detectSubject(imageProxy: ImageProxy): SubjectBox? {
+        val detector = subjectDetector ?: return null
+        val startedAt = SystemClock.elapsedRealtime()
+        val bitmap = FrameConverter.imageProxyToBitmap(imageProxy)
+        if (bitmap == null) {
+            Log.w(TAG, "主体检测跳过：帧转 bitmap 失败")
+            return null
+        }
+        return try {
+            detector.detect(bitmap)
+        } finally {
+            if (!bitmap.isRecycled) bitmap.recycle()
+            Log.v(TAG, "主体检测耗时=${SystemClock.elapsedRealtime() - startedAt}ms")
+        }
+    }
+
+    /**
+     * 取景引导管线（★ **只在主线程调用**，M2 集成）。
+     *
+     * 四步全部是纯函数/UI 层，不碰推理：
+     * ① [SubjectTracker.update] 追踪（跟丢保持最后位置）
+     * ② [FrameRecommender] 候选锚点选最佳 → 推荐框 + 时间平滑
+     * ③ [AlignmentStateMachine.next] 对齐状态（滞回防抖）
+     * ④ [CompositionOverlay.setGuideFrame] 绘制（未对齐黄、对齐绿）
+     */
+    private fun updateGuideFrame(subjectBox: SubjectBox?) {
+        // ① 追踪
+        trackState = SubjectTracker.update(trackState, subjectBox)
+        val tracked = trackState.box
+
+        if (tracked == null) {
+            // 彻底丢失：隐藏推荐框并复位对齐状态
+            if (guideFrame != null || alignState != AlignmentStateMachine.State.NOT_ALIGNED) {
+                Log.d(TAG, "主体彻底丢失，隐藏推荐框")
+                guideFrame = null
+                alignState = AlignmentStateMachine.State.NOT_ALIGNED
+                binding.compositionOverlay.setGuideFrame(null, false)
+            }
+            return
+        }
+
+        // ② 推荐框：候选锚点选最佳 + 时间平滑（滞回防抖在 smoothFrame 内部）
+        val anchors = FrameRecommender.candidateAnchors()
+        val bestAnchor = FrameRecommender.bestAnchor(tracked, anchors)
+        val recommended = FrameRecommender.recommendFrame(tracked, bestAnchor.point)
+        val smoothed = FrameRecommender.smoothFrame(guideFrame, recommended)
+        guideFrame = smoothed
+
+        // ③ 对齐判定（滞回防抖在状态机内部）
+        val distance = AlignmentStateMachine.alignmentDistance(tracked, smoothed)
+        alignState = AlignmentStateMachine.next(alignState, distance)
+
+        // ④ 绘制：锁定变绿
+        binding.compositionOverlay.setGuideFrame(smoothed, AlignmentStateMachine.isLocked(alignState))
     }
 
     // ===== 拍照快照（M1-07 第 2 步）=====
@@ -829,6 +934,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         sceneClassifier?.close()
+        // 主体检测器（M2 集成）：与分析线程同样在「线程终止后」释放，避免竞态
+        subjectDetector?.close()
         // 拍照管线（M1-07 第 2 步拆出）：停止拍照线程。它与分析线程相互独立，
         // 各自 awaitTermination，互不阻塞。
         if (::captureHandler.isInitialized) {
