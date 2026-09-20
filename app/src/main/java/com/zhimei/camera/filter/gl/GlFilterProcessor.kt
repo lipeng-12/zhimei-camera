@@ -12,9 +12,11 @@ import androidx.camera.core.SurfaceProcessor
 import androidx.camera.core.SurfaceRequest
 import com.zhimei.camera.filter.FilterMatrices
 import com.zhimei.camera.filter.FilterProcessor.FilterType
+import com.zhimei.camera.filter.LutSampler
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.nio.IntBuffer
 import java.util.concurrent.Executor
 
 /**
@@ -89,10 +91,40 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
             uniform samplerExternalOES uTexture;
             uniform mat3 uColorMatrix;
             uniform vec3 uColorOffset;
+            uniform sampler2D uLut;
+            uniform float uLutSize;
+            uniform float uLutIntensity;
+            uniform float uLutTileCount;
+
+            // 3D LUT 的 2D 展开图采样坐标：b 定位瓦片，(r,g) 定位瓦片内像素
+            vec2 lutUv(float r, float g, float b) {
+                float tileX = mod(b, uLutTileCount);
+                float tileY = floor(b / uLutTileCount);
+                float tileSize = 1.0 / uLutTileCount;
+                float u = (tileX + (r * (uLutSize - 1.0) + 0.5) / uLutSize) * tileSize;
+                float v = (tileY + (g * (uLutSize - 1.0) + 0.5) / uLutSize) * tileSize;
+                return vec2(u, v);
+            }
+
+            // 三线性采样：相邻两个蓝层各取一次，再按蓝方向插值
+            vec3 applyLut(vec3 color) {
+                float blue = color.b * (uLutSize - 1.0);
+                float b0 = floor(blue);
+                float b1 = min(b0 + 1.0, uLutSize - 1.0);
+                float bf = blue - b0;
+                vec3 low = texture2D(uLut, lutUv(color.r, color.g, b0)).rgb;
+                vec3 high = texture2D(uLut, lutUv(color.r, color.g, b1)).rgb;
+                return mix(low, high, bf);
+            }
+
             void main() {
                 vec4 c = texture2D(uTexture, vTexCoord);
-                vec3 rgb = uColorMatrix * c.rgb + uColorOffset;
-                gl_FragColor = vec4(clamp(rgb, 0.0, 1.0), c.a);
+                vec3 rgb = clamp(uColorMatrix * c.rgb + uColorOffset, 0.0, 1.0);
+                // LUT 与色彩矩阵可叠加：强度 0 时完全不启用（不增加开销分支）
+                if (uLutIntensity > 0.001) {
+                    rgb = mix(rgb, applyLut(rgb), uLutIntensity);
+                }
+                gl_FragColor = vec4(rgb, c.a);
             }
         """
 
@@ -116,6 +148,23 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
     @Volatile
     private var colorOffset = FilterMatrices.glColorOffsetFor(FilterType.NONE)
 
+    // ===== LUT 状态（M5-01 第 2 步）=====
+    /** 待上传的 LUT 像素（null 表示暂无）。@Volatile：任意线程写、渲染线程读 */
+    @Volatile
+    private var pendingLut: IntArray? = null
+
+    /** 待上传 LUT 的每通道级数 */
+    @Volatile
+    private var pendingLutSize = 0
+
+    /** 是否有新 LUT 待上传纹理（渲染线程消费后置 false） */
+    @Volatile
+    private var lutDirty = false
+
+    /** LUT 强度（0 = 不启用，1 = 完全应用） */
+    @Volatile
+    private var lutIntensity = 0f
+
     // ===== GL 资源（仅渲染线程访问）=====
     private var thread: HandlerThread? = null
     private var handler: Handler? = null
@@ -134,6 +183,11 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
     private var matrixLoc = 0
     private var offsetLoc = 0
     private var samplerLoc = 0
+    private var lutSamplerLoc = 0
+    private var lutSizeLoc = 0
+    private var lutIntensityLoc = 0
+    private var lutTileCountLoc = 0
+    private var lutTextureId = 0
 
     private val quadBuffer = createFloatBuffer(QUAD_COORDS)
     private val texBuffer = createFloatBuffer(TEX_COORDS)
@@ -210,6 +264,10 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
         matrixLoc = GLES20.glGetUniformLocation(program, "uColorMatrix")
         offsetLoc = GLES20.glGetUniformLocation(program, "uColorOffset")
         samplerLoc = GLES20.glGetUniformLocation(program, "uTexture")
+        lutSamplerLoc = GLES20.glGetUniformLocation(program, "uLut")
+        lutSizeLoc = GLES20.glGetUniformLocation(program, "uLutSize")
+        lutIntensityLoc = GLES20.glGetUniformLocation(program, "uLutIntensity")
+        lutTileCountLoc = GLES20.glGetUniformLocation(program, "uLutTileCount")
 
         // 外部纹理（相机帧经 SurfaceTexture 送入）
         val texIds = IntArray(1)
@@ -297,6 +355,22 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
         GLES20.glUniformMatrix3fv(matrixLoc, 1, true, colorMatrix, 0)
         GLES20.glUniform3fv(offsetLoc, 1, colorOffset, 0)
 
+        // LUT（M5-01 第 2 步）：有则绑定到纹理单元 1 并应用；无则强度置 0（着色器跳过）
+        if (lutDirty) {
+            uploadLutTexture()
+            lutDirty = false
+        }
+        GLES20.glUniform1f(lutSizeLoc, pendingLutSize.toFloat())
+        GLES20.glUniform1f(lutTileCountLoc, LutSampler.TILE_COUNT.toFloat())
+        if (lutTextureId != 0) {
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, lutTextureId)
+            GLES20.glUniform1i(lutSamplerLoc, 1)
+            GLES20.glUniform1f(lutIntensityLoc, lutIntensity)
+        } else {
+            GLES20.glUniform1f(lutIntensityLoc, 0f)
+        }
+
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
 
         GLES20.glDisableVertexAttribArray(posLoc)
@@ -311,6 +385,10 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
             surfaceTexture = null
             inputSurface?.release()
             inputSurface = null
+            if (lutTextureId != 0) {
+                GLES20.glDeleteTextures(1, intArrayOf(lutTextureId), 0)
+                lutTextureId = 0
+            }
             if (program != 0) {
                 GLES20.glDeleteProgram(program)
                 program = 0
@@ -328,6 +406,72 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
     fun stop() {
         running = false
         synchronized(frameLock) { frameLock.notifyAll() }
+    }
+
+    // ===== LUT（M5-01 第 2 步）=====
+
+    /**
+     * 设置 LUT（可在任意线程调用）。渲染线程会在下一帧上传纹理并应用。
+     *
+     * @param pixels ARGB 行主序像素，长度须为 `(8×lutSize)²`
+     * @param lutSize 每通道级数（如 64）
+     */
+    fun setLut(pixels: IntArray, lutSize: Int) {
+        pendingLut = pixels
+        pendingLutSize = lutSize
+        lutDirty = true
+        lutIntensity = 1f
+        Log.d(TAG, "GPU LUT 已设置: 级数=$lutSize, 像素数=${pixels.size}")
+    }
+
+    /**
+     * 停用 LUT（保留已上传纹理，仅把强度置 0，着色器即跳过）。
+     * 比删纹理更简单，且便于再次启用。
+     */
+    fun clearLut() {
+        lutIntensity = 0f
+        Log.d(TAG, "GPU LUT 已停用")
+    }
+
+    /** 设置 LUT 强度（0~1）。 */
+    fun setLutIntensity(value: Float) {
+        lutIntensity = value.coerceIn(0f, 1f)
+    }
+
+    /** 上传 LUT 纹理（★ 仅渲染线程调用）。 */
+    private fun uploadLutTexture() {
+        val pixels = pendingLut ?: return
+        val lutSize = pendingLutSize
+        if (lutSize <= 0) return
+
+        val imageSize = LutSampler.imageSizeFor(lutSize)
+        val needed = imageSize * imageSize
+        if (pixels.size < needed) {
+            Log.w(TAG, "LUT 像素数不足: 需要 $needed, 实际 ${pixels.size}，已跳过上传")
+            return
+        }
+
+        if (lutTextureId == 0) {
+            val ids = IntArray(1)
+            GLES20.glGenTextures(1, ids, 0)
+            lutTextureId = ids[0]
+        }
+
+        val buffer = IntBuffer.allocate(needed)
+        buffer.put(pixels, 0, needed)
+        buffer.position(0)
+
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, lutTextureId)
+        GLES20.glTexImage2D(
+            GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA,
+            imageSize, imageSize, 0,
+            GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buffer
+        )
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        Log.i(TAG, "LUT 纹理已上传: ${imageSize}x$imageSize (级数=$lutSize)")
     }
 
     // ===== 着色器工具 =====

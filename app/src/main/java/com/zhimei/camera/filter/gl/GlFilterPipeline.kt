@@ -55,6 +55,30 @@ object GlFilterPipeline {
     }
 
     /**
+     * 设置 LUT（M5-01 第 2 步）。
+     *
+     * 渲染未启动时忽略并打日志（LUT 数据较大，不予长期持有）——请在预览启动后再设置。
+     */
+    fun setLut(pixels: IntArray, lutSize: Int) {
+        val p = processor
+        if (p == null) {
+            Log.w(TAG, "渲染未启动，LUT 设置被忽略（请在预览启动后再设置）")
+            return
+        }
+        p.setLut(pixels, lutSize)
+    }
+
+    /** 停用 LUT（回到仅色彩矩阵）。 */
+    fun clearLut() {
+        processor?.clearLut()
+    }
+
+    /** 设置 LUT 强度（0~1）。 */
+    fun setLutIntensity(value: Float) {
+        processor?.setLutIntensity(value)
+    }
+
+    /**
      * 停止渲染并释放。幂等。
      */
     fun release() {
