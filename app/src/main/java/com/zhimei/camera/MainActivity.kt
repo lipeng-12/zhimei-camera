@@ -49,6 +49,7 @@ import com.zhimei.camera.databinding.ActivityMainBinding
 import com.zhimei.camera.debug.PerfMonitor
 import com.zhimei.camera.debug.PerfOverlay
 import com.zhimei.camera.filter.FilterProcessor
+import com.zhimei.camera.filter.LutPresets
 import com.zhimei.camera.filter.gl.GlFilterPipeline
 import com.zhimei.camera.params.ParameterManager
 import com.zhimei.camera.settings.Settings
@@ -327,6 +328,13 @@ class MainActivity : AppCompatActivity() {
         )
 
         setupUI()
+
+        // M5-02：后台预热 LUT 预设（每个风格生成一次 512×512 查表，合计约数百毫秒），
+        // 避免用户首次切换滤镜时在主线程现算而顿挫。
+        // 用一次性线程而非 cameraExecutor —— 后者被分析帧占用，预热会推迟分析。
+        // 该线程只写 LutPresets 的并发缓存、不持有需回收的资源，故无需纳入 onDestroy 管理。
+        Thread(Runnable { LutPresets.warmUp() }, "lut-warmup").apply { isDaemon = true }.start()
+
         Log.i(TAG, "onCreate 完成: 初始构图=${compositionTypes[currentCompositionIndex].displayName}, " +
                 "初始滤镜=${currentFilter.displayName}, 倒计时=${timerManager.getDisplayText()}")
     }

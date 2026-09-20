@@ -51,6 +51,14 @@ android {
     buildFeatures {
         viewBinding = true
     }
+
+    // JVM 单测环境：让 android.util.Log 等无实现的方法返回默认值而不是抛
+    // "not mocked"，使"带日志的纯工具类"（如 filter/LutPresets 的缓存入口）
+    // 也能被直接测试。★ 注意：这不是"可以随便依赖 Android 类"的许可 ——
+    // 默认值多为 null/0，仍可能造成静默错误；纯算法依旧要用自有数据类隔离（见记忆规则 13）。
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
 }
 
 dependencies {

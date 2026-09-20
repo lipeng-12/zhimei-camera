@@ -4,6 +4,8 @@ import android.util.Log
 import androidx.camera.core.CameraEffect
 import androidx.core.util.Consumer
 import com.zhimei.camera.filter.FilterProcessor.FilterType
+import com.zhimei.camera.filter.LutPresets
+import com.zhimei.camera.filter.LutSampler
 import java.util.concurrent.Executor
 
 /**
@@ -41,6 +43,9 @@ object GlFilterPipeline {
         release()
         val p = GlFilterProcessor(executor)
         p.setFilter(currentType)
+        // M5-02：渲染器每次绑定都会重建，故把当前风格的 LUT 重新挂上
+        //（LUT 像素数组由 LutPresets 缓存持有，此处只是重新上传为纹理）
+        applyLutTo(p, currentType)
         processor = p
         Log.i(TAG, "创建 GPU 滤镜 effect（当前滤镜=${currentType.displayName}）")
         return GlFilterEffect(executor, p, Consumer { onError(it) })
@@ -48,10 +53,26 @@ object GlFilterPipeline {
 
     /**
      * 切换滤镜（可在任意线程调用）。渲染未启动时仅记录，下次渲染生效。
+     *
+     * M5-02：同时同步该风格的 LUT。首次切换到某风格会**生成 LUT**（约几十毫秒），
+     * 建议在 App 启动后调用 [LutPresets.warmUp] 预热以避免顿挫。
      */
     fun setFilter(type: FilterType) {
         currentType = type
-        processor?.setFilter(type)
+        processor?.let { p ->
+            p.setFilter(type)
+            applyLutTo(p, type)
+        }
+    }
+
+    /** 把某风格对应的 LUT 应用到渲染器（无风格时清除，回到仅色彩矩阵）。 */
+    private fun applyLutTo(p: GlFilterProcessor, type: FilterType) {
+        val lut = LutPresets.get(type)
+        if (lut != null) {
+            p.setLut(lut, LutSampler.LUT_SIZE)
+        } else {
+            p.clearLut()
+        }
     }
 
     /**
