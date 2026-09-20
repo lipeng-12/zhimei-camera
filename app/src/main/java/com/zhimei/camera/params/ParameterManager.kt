@@ -3,6 +3,7 @@ package com.zhimei.camera.params
 import android.util.Log
 import androidx.camera.core.Camera
 import com.zhimei.camera.ai.SceneType
+import com.zhimei.camera.camera.Camera2ParamApplier
 
 /**
  * 参数管理器 - 根据场景自动调节相机参数，支持手动微调
@@ -137,11 +138,11 @@ class ParameterManager {
      */
     private fun applyToCamera(camera: Camera?) {
         if (camera == null) {
-            Log.w(TAG, "相机尚未就绪，曝光参数未下发到硬件（仅保存在内存中，下次下发时生效）")
+            Log.w(TAG, "相机尚未就绪，曝光/白平衡/对焦参数未下发到硬件（仅保存在内存中，下次下发时生效）")
             return
         }
         try {
-            // 曝光补偿
+            // 曝光补偿（CameraX 原生接口，实时生效）
             val exposure = manualExposure ?: currentParams.exposureCompensation
             val range = camera.cameraInfo.exposureState.exposureCompensationRange
             val clamped = exposure.coerceIn(range.lower, range.upper)
@@ -151,6 +152,9 @@ class ParameterManager {
         } catch (e: Exception) {
             Log.e(TAG, "应用相机参数失败 (曝光目标=$currentParams.exposureCompensation)", e)
         }
+
+        // 白平衡 + 对焦（M4-03：走 Camera2 互操作实时下发，预览画面即可见色温/焦点变化）
+        Camera2ParamApplier.apply(camera, getCurrentWhiteBalance(), getCurrentFocusMode())
     }
 
     // ===== 手动设置 =====
@@ -178,10 +182,10 @@ class ParameterManager {
 
     fun setManualWhiteBalance(wb: WhiteBalance, camera: Camera?) {
         manualWhiteBalance = wb
-        // CameraX 不直接控制白平衡，需要 Camera2 互操作；
-        // 当前实现改为拍照时由 ImageAdjuster 以 ColorMatrix 通道增益应用
-        Log.i(TAG, "手动白平衡设为 ${wb.displayName}" +
-                "（CameraX 无硬件白平衡能力，相机绑定=${camera != null}，将在拍照时以色彩矩阵应用）")
+        // M4-03：白平衡现在通过 Camera2 互操作**实时下发到取景画面**，
+        // 不再只是拍照时才由 ImageAdjuster 用 ColorMatrix 模拟。
+        Log.i(TAG, "手动白平衡设为 ${wb.displayName}（Camera2 实时下发，取景画面立即生效）")
+        applyToCamera(camera)
     }
 
     // ===== 获取当前值 =====
