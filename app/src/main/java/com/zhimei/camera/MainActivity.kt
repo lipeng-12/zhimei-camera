@@ -34,6 +34,7 @@ import com.zhimei.camera.ai.guidance.GuidanceAdvisor
 import com.zhimei.camera.ai.guidance.LightingAdvisor
 import com.zhimei.camera.ai.guidance.PortraitAdvisor
 import com.zhimei.camera.ai.guidance.ShiftAdvisor
+import com.zhimei.camera.ai.rules.SceneRuleEngine
 import com.zhimei.camera.ai.subject.SubjectDetector
 import com.zhimei.camera.ai.tracking.SubjectTracker
 import com.zhimei.camera.beauty.BeautyProcessor
@@ -662,8 +663,16 @@ class MainActivity : AppCompatActivity() {
      * ② 取景引导管线（追踪 → 推荐框 → 对齐 → 绘制，见 [updateGuideFrame]）
      */
     private fun onFrameAnalyzed(sceneResult: SceneResult?, frame: FrameAnalysisResult) {
-        if (sceneResult != null) {
-            onSceneAnalyzed(sceneResult)
+        // ★ M4-01：模型降级兜底。SceneClassifier 依赖的 scene_model.tflite 尚未下载，
+        //   恒返回 UNKNOWN（或推理失败返回 null），此时改用规则引擎的结果，
+        //   让人像/夜景/美食/风景能真正被识别出来，而不是一律 UNKNOWN。
+        val effective = when {
+            sceneResult == null -> frame.ruleScene
+            sceneResult.sceneType == SceneType.UNKNOWN -> frame.ruleScene
+            else -> sceneResult
+        }
+        if (effective != null) {
+            onSceneAnalyzed(effective)
         }
         updateGuideFrame(frame.subjectBox)
         updateGuidanceMessage(frame.subjectBox, frame.faces, frame.gray, frame.grayWidth, frame.grayHeight)
@@ -685,7 +694,9 @@ class MainActivity : AppCompatActivity() {
         /** 灰度图宽 */
         val grayWidth: Int,
         /** 灰度图高 */
-        val grayHeight: Int
+        val grayHeight: Int,
+        /** 规则引擎识别出的场景（M4-01），模型降级时的兜底 */
+        val ruleScene: SceneResult?
     )
 
     /**
@@ -699,7 +710,7 @@ class MainActivity : AppCompatActivity() {
         val bitmap = FrameConverter.imageProxyToBitmap(imageProxy)
         if (bitmap == null) {
             Log.w(TAG, "主体/人脸检测跳过：帧转 bitmap 失败")
-            return FrameAnalysisResult(null, emptyList(), null, 0, 0)
+            return FrameAnalysisResult(null, emptyList(), null, 0, 0, null)
         }
         return try {
             // 主体检测（M2）：模型不可用或掩码无主体时返回 null
@@ -711,12 +722,20 @@ class MainActivity : AppCompatActivity() {
             // 光线诊断的灰度：只有检测到人脸才转（省一次全图转换）
             val gray = if (faces.isNotEmpty()) FrameConverter.bitmapToGray(bitmap) else null
 
+            // 场景规则识别（M4-01）：提取 ARGB 特征 → 规则判定。
+            // 作为 SceneClassifier 模型降级（scene_model.tflite 未下载）时的兜底，
+            // 让人像/夜景/美食/风景能真正被识别出来，而不是一律 UNKNOWN。
+            val argb = FrameConverter.bitmapToArgb(bitmap)
+            val features = SceneRuleEngine.extractFeatures(argb, faces.isNotEmpty())
+            val ruleScene = SceneRuleEngine.classify(features)
+
             Log.v(
                 TAG,
-                "主体+人脸+灰度检测耗时=${SystemClock.elapsedRealtime() - startedAt}ms，" +
-                        "人脸=${faces.size}，主体=${if (subjectBox != null) "有" else "无"}"
+                "主体+人脸+灰度+场景检测耗时=${SystemClock.elapsedRealtime() - startedAt}ms，" +
+                        "人脸=${faces.size}，主体=${if (subjectBox != null) "有" else "无"}，" +
+                        "规则场景=${ruleScene.sceneType.displayName}"
             )
-            FrameAnalysisResult(subjectBox, faces, gray, bitmap.width, bitmap.height)
+            FrameAnalysisResult(subjectBox, faces, gray, bitmap.width, bitmap.height, ruleScene)
         } finally {
             if (!bitmap.isRecycled) bitmap.recycle()
         }

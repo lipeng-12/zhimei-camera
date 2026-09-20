@@ -9,6 +9,7 @@ enum class SceneType(val displayName: String, val iconRes: String) {
     PORTRAIT("人像", "👤"),
     STILL_LIFE("静物", "📦"),
     FOOD("美食", "🍔"),
+    NIGHT("夜景", "🌙"),
     UNKNOWN("未知", "❓");
 
     companion object {

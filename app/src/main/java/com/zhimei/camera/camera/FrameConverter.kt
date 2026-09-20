@@ -251,6 +251,20 @@ object FrameConverter {
     }
 
     /**
+     * 把 [Bitmap] 转换为 ARGB 像素数组（M4-01，供场景规则引擎使用）。
+     *
+     * @param bitmap 输入位图（不回收，由调用方管理）
+     * @return ARGB 像素（每个 int 高 8 位 alpha、低 24 位 RGB），按行优先排列
+     */
+    fun bitmapToArgb(bitmap: Bitmap): IntArray {
+        val width = bitmap.width
+        val height = bitmap.height
+        val pixels = IntArray(width * height)
+        bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+        return pixels
+    }
+
+    /**
      * 把 [Bitmap] 转换为灰度像素数组（M3 集成接线，供光线诊断使用）。
      *
      * 灰度用 ITU-R BT.601 亮度加权（`0.299R + 0.587G + 0.114B`），

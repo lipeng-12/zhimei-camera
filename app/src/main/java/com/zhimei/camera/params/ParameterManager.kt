@@ -81,6 +81,11 @@ class ParameterManager {
                 sharpness = 5, whiteBalance = WhiteBalance.DAYLIGHT,
                 focusMode = FocusMode.MACRO
             )
+            SceneType.NIGHT -> SceneParams(
+                exposureCompensation = 2, saturation = -5, contrast = 5,
+                sharpness = 5, whiteBalance = WhiteBalance.INCANDESCENT,
+                focusMode = FocusMode.CONTINUOUS
+            )
             SceneType.UNKNOWN -> SceneParams()
         }
     }

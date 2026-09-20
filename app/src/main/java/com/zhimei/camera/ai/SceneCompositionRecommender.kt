@@ -216,6 +216,37 @@ class SceneCompositionRecommender {
                 )
             )
 
+            SceneType.NIGHT -> listOf(
+                CompositionRecommendation(
+                    CompositionOverlay.CompositionType.RULE_OF_THIRDS,
+                    "亮部（灯光/天空）放在上三分线",
+                    "夜景靠灯光与天空的亮暗对比构图，避免大面积死黑",
+                    "夜景风光",
+                    "三分线交叉点"
+                ),
+                CompositionRecommendation(
+                    CompositionOverlay.CompositionType.LEADING_LINES,
+                    "利用路灯、车轨、桥灯形成引导线",
+                    "灯光轨迹能引导视线，延长曝光效果更佳",
+                    "车轨夜景",
+                    "引导线汇聚处"
+                ),
+                CompositionRecommendation(
+                    CompositionOverlay.CompositionType.SYMMETRY,
+                    "利用水面倒影做上下对称",
+                    "平静水面倒影是夜景的经典构图",
+                    "倒影夜景",
+                    "中轴线"
+                ),
+                CompositionRecommendation(
+                    CompositionOverlay.CompositionType.CENTER,
+                    "主体（建筑/人物）居中，四周留暗",
+                    "暗部包围主体，突出亮部",
+                    "暗调主体",
+                    "画面正中心"
+                )
+            )
+
             SceneType.UNKNOWN -> listOf(
                 CompositionRecommendation(
                     CompositionOverlay.CompositionType.RULE_OF_THIRDS,
