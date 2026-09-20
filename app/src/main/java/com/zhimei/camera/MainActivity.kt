@@ -15,19 +15,13 @@ import android.util.Log
 import android.view.View
 import android.widget.SeekBar
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
-import androidx.camera.core.Camera
-import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
-import androidx.camera.core.Preview
-import androidx.camera.core.resolutionselector.AspectRatioStrategy
-import androidx.camera.core.resolutionselector.ResolutionSelector
-import androidx.camera.lifecycle.ProcessCameraProvider
-import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.google.android.material.button.MaterialButton
 import com.zhimei.camera.ai.ModelAssets
@@ -37,6 +31,7 @@ import com.zhimei.camera.ai.SceneCompositionRecommender
 import com.zhimei.camera.ai.SceneResult
 import com.zhimei.camera.ai.SceneType
 import com.zhimei.camera.beauty.BeautyProcessor
+import com.zhimei.camera.camera.CameraController
 import com.zhimei.camera.camera.DeviceCapability
 import com.zhimei.camera.camera.FrameConverter
 import com.zhimei.camera.databinding.ActivityMainBinding
@@ -62,11 +57,36 @@ class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
     private lateinit var cameraExecutor: ExecutorService
 
-    // 相机
-    private var cameraProvider: ProcessCameraProvider? = null
-    private var camera: Camera? = null
-    private var imageCapture: ImageCapture? = null
-    private var lensFacing = CameraSelector.LENS_FACING_BACK
+    /**
+     * 相机控制（M1-07 第一步从本类拆出）。
+     *
+     * 相机自身的状态（Provider / Camera / ImageCapture / 镜头朝向）已全部收进它，
+     * 本类只通过 [CameraController.camera] / [CameraController.imageCapture] 只读访问。
+     */
+    private lateinit var cameraController: CameraController
+
+    /**
+     * 相机权限申请（M1-07：从已弃用的 `onRequestPermissionsResult` 迁移到 Activity Result API）。
+     *
+     * 原实现把结果写在 `onRequestPermissionsResult(requestCode, permissions, grantResults)` 里，
+     * 该 API 在 AppCompat 1.6+ 已弃用。新写法不再需要 requestCode，也不用自己拆 `grantResults` 数组，
+     * 且**不可能出现 requestCode 撞号**。
+     *
+     * 行为差异（刻意的改进）：原实现在用户拒绝后会**立刻再次申请**，而按 Android 的机制，
+     * 用户第二次拒绝后系统会静默忽略请求 —— 表现为"点了没反应"。
+     * 现在改为明确提示去系统设置开启，不再无限重试。
+     */
+    private val requestCameraPermission = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            Log.i(TAG, "相机权限已授予，启动相机")
+            startCamera()
+        } else {
+            Log.w(TAG, "相机权限被拒绝：相机功能不可用")
+            Toast.makeText(this, "需要相机权限才能使用，请在系统设置中开启", Toast.LENGTH_LONG).show()
+        }
+    }
 
     /**
      * 本机相机硬件能力快照（启动时探测一次）。
@@ -140,7 +160,8 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val TAG = "MainActivity"
-        private const val REQUEST_CODE_PERMISSIONS = 10
+
+        /** 需要申请的权限。目前仅相机；后续 M8 加录音等再追加。 */
         private val REQUIRED_PERMISSIONS = arrayOf(Manifest.permission.CAMERA)
 
         /**
@@ -170,6 +191,16 @@ class MainActivity : AppCompatActivity() {
 
         cameraExecutor = Executors.newSingleThreadExecutor()
 
+        // 相机控制（M1-07 第一步拆出）：把"相机硬件层"独立成类，本类只保留业务与 UI。
+        // analyzer 传入本类的 SceneAnalyzer —— 帧分析的业务逻辑仍留在 Activity（第 3 步再收口）。
+        cameraController = CameraController(
+            context = this,
+            lifecycleOwner = this,
+            previewView = binding.previewView,
+            analysisExecutor = cameraExecutor,
+            analyzer = SceneAnalyzer()
+        )
+
         // 场景分类器：assets 下无 .tflite 时会自动降级为"不识别"模式（返回 UNKNOWN）
         sceneClassifier = SceneClassifier(this)
         val classifierReady = sceneClassifier?.initialize() ?: false
@@ -198,7 +229,7 @@ class MainActivity : AppCompatActivity() {
         if (permissionGranted) {
             startCamera()
         } else {
-            ActivityCompat.requestPermissions(this, REQUIRED_PERMISSIONS, REQUEST_CODE_PERMISSIONS)
+            requestCameraPermission.launch(Manifest.permission.CAMERA)
         }
 
         // 设置持久化（M1-06）：读回上次的开关与选择并应用，重启后不丢。
@@ -237,10 +268,12 @@ class MainActivity : AppCompatActivity() {
 
         // 切换摄像头
         binding.btnSwitchCamera.setOnClickListener {
-            lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK)
-                CameraSelector.LENS_FACING_FRONT else CameraSelector.LENS_FACING_BACK
-            Log.i(TAG, "切换摄像头 → ${if (lensFacing == CameraSelector.LENS_FACING_BACK) "后置" else "前置"}")
-            startCamera()
+            // 切换逻辑（含朝向翻转与重新绑定）已收进 CameraController
+            cameraController.switchLens { success ->
+                if (!success) {
+                    Toast.makeText(this, "相机启动失败", Toast.LENGTH_SHORT).show()
+                }
+            }
         }
 
         // 构图切换 - 只在几种简单构图之间切换
@@ -275,7 +308,7 @@ class MainActivity : AppCompatActivity() {
 
         // 曝光滑块
         binding.sliderExposure.addOnChangeListener { _, value, fromUser ->
-            if (fromUser) parameterManager.setManualExposure(value.toInt(), camera)
+            if (fromUser) parameterManager.setManualExposure(value.toInt(), cameraController.camera)
         }
 
         // 饱和度滑块
@@ -400,7 +433,7 @@ class MainActivity : AppCompatActivity() {
         AlertDialog.Builder(this)
             .setTitle("白平衡")
             .setSingleChoiceItems(names, wbOptions.indexOf(parameterManager.getCurrentWhiteBalance())) { dialog, which ->
-                parameterManager.setManualWhiteBalance(wbOptions[which], camera)
+                parameterManager.setManualWhiteBalance(wbOptions[which], cameraController.camera)
                 binding.btnWhiteBalance.text = wbOptions[which].displayName
                 dialog.dismiss()
             }
@@ -432,69 +465,20 @@ class MainActivity : AppCompatActivity() {
 
     // ===== 相机启动 =====
 
+    /**
+     * 启动相机。
+     *
+     * M1-07 第一步：原先这里内联了约 60 行相机绑定代码（Provider 获取、三个用例的构建与绑定），
+     * 现已整体搬进 [CameraController]。本方法只保留「失败时提示用户」这一属于 UI 层的职责。
+     */
     private fun startCamera() {
-        Log.i(TAG, "startCamera: 请求相机 (lensFacing=${if (lensFacing == CameraSelector.LENS_FACING_BACK) "后置" else "前置"})")
-        val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
-        cameraProviderFuture.addListener({
-            cameraProvider = cameraProviderFuture.get()
-            Log.d(TAG, "CameraProvider 就绪，准备绑定 Preview / ImageCapture / ImageAnalysis (16:9)")
-
-            // 设置PreviewView的实现模式 - 使用兼容模式确保画面正常
-            binding.previewView.implementationMode = androidx.camera.view.PreviewView.ImplementationMode.COMPATIBLE
-
-            // 16:9 分辨率策略
-            // setTargetAspectRatio 自 CameraX 1.3 起已弃用，改用 ResolutionSelector
-            val resolutionSelector = ResolutionSelector.Builder()
-                .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
-                .build()
-
-            // 设置预览 - 16:9比例
-            val preview = Preview.Builder()
-                .setResolutionSelector(resolutionSelector)
-                .build()
-                .also {
-                    it.setSurfaceProvider(binding.previewView.surfaceProvider)
-                }
-
-            // 设置拍照 - 16:9比例
-            imageCapture = ImageCapture.Builder()
-                .setResolutionSelector(resolutionSelector)
-                .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
-                .build()
-
-            // 设置图像分析
-            // ★ 输出格式设为 RGBA_8888（2026-09-19 体检雷 1 修复配套）：
-            // 旧实现让 CameraX 输出 YUV_420_888，再由 App 自己手写 YUV→NV21 转换，
-            // 那份转换既没处理 stride 又搞错了色度顺序，导致偏色/错位且机型间表现不一。
-            // 现在交给 CameraX 直接输出 RGBA，FrameConverter 走"一次内存拷贝"的快速路径，
-            // 既绕开了易错的转换逻辑，也省掉了 YUV→JPEG→Bitmap 的编码解码开销。
-            // 若机型不支持该格式，CameraX 会自动代为转换，不会失败。
-            val imageAnalysis = ImageAnalysis.Builder()
-                .setResolutionSelector(resolutionSelector)
-                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
-                .build()
-                .also { it.setAnalyzer(cameraExecutor, SceneAnalyzer()) }
-            Log.i(TAG, "图像分析器已配置: 输出格式=RGBA_8888, 节流=${ANALYSIS_INTERVAL_MS}ms")
-
-            // 设置相机选择器
-            val cameraSelector = CameraSelector.Builder()
-                .requireLensFacing(lensFacing)
-                .build()
-
-            try {
-                cameraProvider?.unbindAll()
-                camera = cameraProvider?.bindToLifecycle(
-                    this, cameraSelector, preview, imageCapture, imageAnalysis
-                )
-                Log.i(TAG, "相机启动成功: 曝光补偿范围=" +
-                        "${camera?.cameraInfo?.exposureState?.exposureCompensationRange}, " +
-                        "分析节流=${ANALYSIS_INTERVAL_MS}ms")
-            } catch (e: Exception) {
-                Log.e(TAG, "相机启动失败 (lensFacing=$lensFacing)", e)
+        cameraController.start { success ->
+            if (success) {
+                Log.d(TAG, "相机就绪: ${cameraController.summary()}")
+            } else {
                 Toast.makeText(this, "相机启动失败", Toast.LENGTH_SHORT).show()
             }
-        }, ContextCompat.getMainExecutor(this))
+        }
     }
 
     // ===== 场景分析 =====
@@ -550,7 +534,7 @@ class MainActivity : AppCompatActivity() {
                     Log.i(TAG, "场景变化: ${lastAppliedScene?.displayName ?: "(初始)"} → " +
                             "${result.sceneType.displayName}，置信度=${result.getConfidencePercent()}%")
                     lastAppliedScene = result.sceneType
-                    parameterManager.applySceneParams(camera, result.sceneType)
+                    parameterManager.applySceneParams(cameraController.camera, result.sceneType)
                 }
 
                 // 人脸检测暂时禁用（ML Kit在某些设备上会崩溃）
@@ -619,7 +603,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun capturePhoto() {
-        val imageCapture = imageCapture ?: run {
+        val imageCapture = cameraController.imageCapture ?: run {
             Log.w(TAG, "拍照被忽略: imageCapture 尚未就绪（相机可能未成功启动）")
             return
         }
@@ -977,28 +961,16 @@ class MainActivity : AppCompatActivity() {
         ContextCompat.checkSelfPermission(baseContext, it) == PackageManager.PERMISSION_GRANTED
     }
 
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQUEST_CODE_PERMISSIONS) {
-            val resultText = permissions.zip(grantResults.toTypedArray()).joinToString { (perm, result) ->
-                "${perm.substringAfterLast('.')}=${if (result == PackageManager.PERMISSION_GRANTED) "授予" else "拒绝"}"
-            }
-            if (allPermissionsGranted()) {
-                Log.i(TAG, "相机权限申请结果: $resultText")
-                startCamera()
-            } else {
-                Log.w(TAG, "相机权限被拒绝: $resultText，再次发起申请")
-                Toast.makeText(this, "需要相机权限才能使用，请在设置中授权", Toast.LENGTH_LONG).show()
-                // 再次请求权限，而不是直接关闭
-                ActivityCompat.requestPermissions(this, REQUIRED_PERMISSIONS, REQUEST_CODE_PERMISSIONS)
-            }
-        }
-    }
-
     override fun onDestroy() {
         super.onDestroy()
         Log.i(TAG, "onDestroy: 开始释放资源（分析线程池 / 场景分类器 / 倒计时）")
         val releaseStartedAt = SystemClock.elapsedRealtime()
+
+        // 先解绑相机用例（M1-07 第一步拆出后交由 CameraController 负责）：
+        // 停止向分析器投递新帧，再做下面「停线程 → 释放分类器」的收尾。
+        if (::cameraController.isInitialized) {
+            cameraController.unbind()
+        }
 
         // ★ 修复体检雷 2（2026-09-19）：必须先让分析线程真正停下来，再释放它正在使用的资源。
         // 旧顺序是 shutdown()（仅拒绝新任务，不打断正在执行的任务）→ 立刻 close() 分类器。
