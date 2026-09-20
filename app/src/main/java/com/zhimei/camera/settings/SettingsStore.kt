@@ -61,7 +61,15 @@ data class Settings(
      * 存整数百分比而非 0~1 浮点：UI 滑杆本来就是整数刻度，且避免浮点精度比较
      * 导致"值没变却判定为变化"而反复落盘。
      */
-    val filterIntensity: Int = 100
+    val filterIntensity: Int = 100,
+
+    /**
+     * 构图就绪自动拍摄开关（M5-05，规格 A6）。
+     *
+     * ★ 默认**关闭**：这是"机器替用户按快门"的侵入性行为，默认开启会让不明所以的用户
+     * 被"自己拍照了"吓到。需要的人自己去开。
+     */
+    val autoCaptureEnabled: Boolean = false
 )
 
 /**
@@ -101,6 +109,7 @@ class SettingsStore private constructor(private val appContext: Context) {
         private val KEY_COMPOSITION_TYPE = stringPreferencesKey("composition_type")
         private val KEY_TIMER_SECONDS = intPreferencesKey("timer_seconds")
         private val KEY_FILTER_INTENSITY = intPreferencesKey("filter_intensity")
+        private val KEY_AUTO_CAPTURE = booleanPreferencesKey("auto_capture_enabled")
 
         /** 首次启动（或某个键缺失）时使用的默认值，与 [Settings] 默认构造保持同一份来源。 */
         private val DEFAULT = Settings()
@@ -151,7 +160,8 @@ class SettingsStore private constructor(private val appContext: Context) {
                 "设置加载完成（耗时=${SystemClock.elapsedRealtime() - startedAt}ms）：" +
                         "美颜=${if (loaded.beautyEnabled) "开" else "关"}, " +
                         "滤镜=${loaded.filterName}, 辅助线=${loaded.compositionType}, " +
-                        "倒计时=${loaded.timerSeconds}s, 滤镜强度=${loaded.filterIntensity}%"
+                        "倒计时=${loaded.timerSeconds}s, 滤镜强度=${loaded.filterIntensity}%, " +
+                        "自动拍摄=${if (loaded.autoCaptureEnabled) "开" else "关"}"
             )
             loaded
         } catch (e: Exception) {
@@ -206,6 +216,9 @@ class SettingsStore private constructor(private val appContext: Context) {
     /** 设置滤镜强度百分比（入参自动收敛到 0~100）。 */
     fun setFilterIntensity(percent: Int) = update { it.copy(filterIntensity = percent.coerceIn(0, 100)) }
 
+    /** 开/关构图就绪自动拍摄（M5-05）。 */
+    fun setAutoCaptureEnabled(enabled: Boolean) = update { it.copy(autoCaptureEnabled = enabled) }
+
     // ===== 序列化 =====
 
     /** 比较前后差异，用于日志（只列出真正变化的字段）。 */
@@ -226,6 +239,9 @@ class SettingsStore private constructor(private val appContext: Context) {
         if (before.filterIntensity != after.filterIntensity) {
             changes += "滤镜强度 ${before.filterIntensity}% → ${after.filterIntensity}%"
         }
+        if (before.autoCaptureEnabled != after.autoCaptureEnabled) {
+            changes += "自动拍摄 ${before.autoCaptureEnabled} → ${after.autoCaptureEnabled}"
+        }
         return if (changes.isEmpty()) "(无字段变化)" else changes.joinToString("，")
     }
 
@@ -234,7 +250,8 @@ class SettingsStore private constructor(private val appContext: Context) {
         filterName = this[KEY_FILTER_NAME] ?: DEFAULT.filterName,
         compositionType = this[KEY_COMPOSITION_TYPE] ?: DEFAULT.compositionType,
         timerSeconds = this[KEY_TIMER_SECONDS] ?: DEFAULT.timerSeconds,
-        filterIntensity = this[KEY_FILTER_INTENSITY] ?: DEFAULT.filterIntensity
+        filterIntensity = this[KEY_FILTER_INTENSITY] ?: DEFAULT.filterIntensity,
+        autoCaptureEnabled = this[KEY_AUTO_CAPTURE] ?: DEFAULT.autoCaptureEnabled
     )
 
     private fun MutablePreferences.writeFrom(settings: Settings) {
@@ -243,5 +260,6 @@ class SettingsStore private constructor(private val appContext: Context) {
         this[KEY_COMPOSITION_TYPE] = settings.compositionType
         this[KEY_TIMER_SECONDS] = settings.timerSeconds
         this[KEY_FILTER_INTENSITY] = settings.filterIntensity
+        this[KEY_AUTO_CAPTURE] = settings.autoCaptureEnabled
     }
 }

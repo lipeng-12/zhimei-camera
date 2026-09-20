@@ -27,6 +27,7 @@ import com.zhimei.camera.ai.SceneCompositionRecommender
 import com.zhimei.camera.ai.SceneResult
 import com.zhimei.camera.ai.SceneType
 import com.zhimei.camera.ai.composition.AlignmentStateMachine
+import com.zhimei.camera.ai.composition.AutoCaptureTrigger
 import com.zhimei.camera.ai.composition.FrameRecommender
 import com.zhimei.camera.ai.composition.GeometryRules
 import com.zhimei.camera.ai.composition.GeometryRules.SubjectBox
@@ -156,6 +157,16 @@ class MainActivity : AppCompatActivity() {
 
     /** 平滑后的推荐框（★ 主线程独占，归一化 0~1） */
     private var guideFrame: SubjectBox? = null
+
+    // ===== M5-05：构图就绪自动拍摄（规格 A6）=====
+    // 对齐锁定后持续稳住 N 毫秒 → 自动释放快门。纯逻辑判定收在 AutoCaptureTrigger 里，
+    // 本类只负责"按帧驱动 + 到点按快门"。
+
+    /** 自动拍摄触发器（★ 主线程独占，纯状态机） */
+    private val autoCaptureTrigger = AutoCaptureTrigger()
+
+    /** 自动拍摄开关（★ 主线程独占；默认关，见 Settings 的说明） */
+    private var autoCaptureEnabled = false
 
     // ===== M4-04：智能焦段推荐（主体占比 → 焦段档位）=====
     // 线程分工：占比计算与档位决策（纯函数）+ 变焦下发都收口到主线程。
@@ -409,6 +420,18 @@ class MainActivity : AppCompatActivity() {
             showCustomTimerDialog()
             true
         }
+
+        // 构图就绪自动拍摄开关（M5-05）：对齐稳住 3 秒后自动释放快门
+        binding.btnAutoCapture.setOnClickListener {
+            setAutoCaptureEnabled(!autoCaptureEnabled)
+            Toast.makeText(
+                this,
+                if (autoCaptureEnabled) "自动拍摄已开启：构图对齐并稳住 3 秒后自动拍"
+                else "自动拍摄已关闭",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+        updateAutoCaptureButton()
 
         // 滤镜按钮
         binding.btnFilter.setOnClickListener { toggleFilterPanel() }
@@ -767,6 +790,9 @@ class MainActivity : AppCompatActivity() {
         }
         updateGuideFrame(frame.subjectBox)
         updateGuidanceMessage(frame.subjectBox, frame.faces, frame.gray, frame.grayWidth, frame.grayHeight)
+        // ★ M5-05：自动拍摄判定必须放在**最后** —— 它的倒计时提示要盖住上面的构图/光线建议，
+        //   顺序反了会被每帧覆盖，表现为提示疯狂闪烁。
+        updateAutoCapture(AlignmentStateMachine.isLocked(alignState))
     }
 
     /**
@@ -875,6 +901,68 @@ class MainActivity : AppCompatActivity() {
         updateFocalTier(tracked)
     }
 
+    // ===== M5-05：构图就绪自动拍摄（规格 A6）=====
+
+    /**
+     * 开关构图就绪自动拍摄（★ 主线程）。
+     *
+     * 关闭时**必须复位触发器** —— 否则下次开启可能残留"已计时/已触发"状态，
+     * 表现为"刚打开开关就立刻拍一张"。
+     */
+    private fun setAutoCaptureEnabled(enabled: Boolean) {
+        autoCaptureEnabled = enabled
+        if (!enabled) {
+            autoCaptureTrigger.reset()
+        }
+        settingsStore.setAutoCaptureEnabled(enabled)   // 持久化（第 6 项）
+        updateAutoCaptureButton()
+        Log.i(TAG, "构图就绪自动拍摄 → ${if (enabled) "开" else "关"}")
+    }
+
+    /** 刷新开关按钮的视觉状态（开启全亮、关闭半透明）。 */
+    private fun updateAutoCaptureButton() {
+        binding.btnAutoCapture.alpha = if (autoCaptureEnabled) 1f else 0.45f
+        binding.btnAutoCapture.contentDescription = getString(
+            if (autoCaptureEnabled) R.string.auto_capture_on else R.string.auto_capture_off
+        )
+    }
+
+    /**
+     * 按帧驱动自动拍摄判定（★ **只在主线程调用**，M5-05）。
+     *
+     * 调用点刻意放在 [onFrameAnalyzed] **最后**：倒计时提示要盖住构图建议文案，
+     * 就得让 [updateGuidanceMessage] 先写完、再由这里接管（那边开头有"让位"判断配合）。
+     */
+    private fun updateAutoCapture(locked: Boolean) {
+        if (!autoCaptureEnabled) return
+        val now = SystemClock.elapsedRealtime()
+        when (autoCaptureTrigger.update(locked, now)) {
+            AutoCaptureTrigger.Action.TRIGGERED -> {
+                Log.i(TAG, "构图就绪已稳住 ${AutoCaptureTrigger.DEFAULT_HOLD_MS}ms，自动释放快门")
+                // 跳过用户倒计时：自动拍摄自己已经等了"稳定 3 秒"，再叠一层会莫名拖长
+                captureHandler.captureNow()
+            }
+
+            AutoCaptureTrigger.Action.COUNTING -> {
+                val remain = autoCaptureTrigger.remainingMs(now)
+                val seconds = ((remain + 999L) / 1000L).toInt().coerceAtLeast(1)
+                val hint = getString(R.string.auto_capture_counting, seconds)
+                // 只在文案变化时更新（每帧重设 text 会让 TextView 无谓重绘）
+                if (binding.tvGuide.text != hint || binding.tvGuide.visibility != View.VISIBLE) {
+                    binding.tvGuide.animate().cancel()   // 取消可能残留的淡出动画
+                    binding.tvGuide.alpha = 1f
+                    binding.tvGuide.text = hint
+                    binding.tvGuide.visibility = View.VISIBLE
+                }
+            }
+
+            AutoCaptureTrigger.Action.ABORTED ->
+                Log.d(TAG, "自动拍摄计时中断（脱离锁定），已复位重计时")
+
+            AutoCaptureTrigger.Action.IDLE -> Unit
+        }
+    }
+
     /**
      * 智能焦段推荐（★ **只在主线程调用**，M4-04）。
      *
@@ -914,6 +1002,10 @@ class MainActivity : AppCompatActivity() {
         grayWidth: Int,
         grayHeight: Int
     ) {
+        // ★ M5-05：自动拍摄倒计时期间把操作提示位让出去 —— 否则这一层每帧都会把
+        //   tvGuide 改写成构图/光线建议，用户看不到倒计时，而且会疯狂闪烁。
+        if (autoCaptureTrigger.isCounting()) return
+
         // ① 构图位移建议：用追踪后的主体框（主体在哪 vs 三分点在哪）
         val tracked = trackState.box
         val shift = if (tracked != null) ShiftAdvisor.adviseToNearestThird(tracked, 1f, 1f) else null
@@ -1012,7 +1104,10 @@ class MainActivity : AppCompatActivity() {
         timerManager.setDuration(saved.timerSeconds)
         binding.btnTimer.contentDescription = timerManager.getDisplayText()
 
-        // ④ 美颜开关
+        // ④ 构图就绪自动拍摄开关（M5-05）：这里只恢复状态，按钮视觉在 setupUI 里统一刷新
+        autoCaptureEnabled = saved.autoCaptureEnabled
+
+        // ⑤ 美颜开关
         isBeautyEnabled = saved.beautyEnabled
 
         Log.i(
