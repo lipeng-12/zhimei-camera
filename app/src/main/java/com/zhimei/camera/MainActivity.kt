@@ -1,14 +1,11 @@
 package com.zhimei.camera
 
 import android.Manifest
-import android.content.ContentValues
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
-import android.os.Environment
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Log
@@ -19,8 +16,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.ImageAnalysis
-import androidx.camera.core.ImageCapture
-import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.core.content.ContextCompat
 import com.google.android.material.button.MaterialButton
@@ -33,20 +28,17 @@ import com.zhimei.camera.ai.SceneType
 import com.zhimei.camera.beauty.BeautyProcessor
 import com.zhimei.camera.camera.CameraController
 import com.zhimei.camera.camera.DeviceCapability
-import com.zhimei.camera.camera.FrameConverter
+import com.zhimei.camera.capture.CaptureHandler
+import com.zhimei.camera.capture.CaptureSnapshot
 import com.zhimei.camera.databinding.ActivityMainBinding
 import com.zhimei.camera.debug.PerfMonitor
 import com.zhimei.camera.debug.PerfOverlay
 import com.zhimei.camera.filter.FilterProcessor
-import com.zhimei.camera.params.ImageAdjuster
 import com.zhimei.camera.params.ParameterManager
 import com.zhimei.camera.settings.Settings
 import com.zhimei.camera.settings.SettingsStore
 import com.zhimei.camera.timer.TimerManager
 import com.zhimei.camera.ui.CompositionOverlay
-import java.io.OutputStream
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -140,6 +132,15 @@ class MainActivity : AppCompatActivity() {
 
     // 倒计时
     private val timerManager = TimerManager()
+
+    /**
+     * 拍照管线（M1-07 第 2 步拆出）。
+     *
+     * 拍照链路（取图 → 美颜 → 参数调节 → 滤镜 → 保存）与倒计时编排已全部收进它，
+     * 本类只保留「提供拍照用例 / 拍照参数快照 / UI 回调」三类职责。
+     * 它在 [onCreate] 中构造，因为依赖 cameraController / timerManager 等成员。
+     */
+    private lateinit var captureHandler: CaptureHandler
 
     // 滤镜
     private val filterProcessor = FilterProcessor()
@@ -239,6 +240,25 @@ class MainActivity : AppCompatActivity() {
         applySavedSettings(settingsStore.loadBlocking())
 
         setupPerfMonitor()
+
+        // 拍照管线（M1-07 第 2 步拆出）：构造时注入"取用例 / 读参数快照 / UI 回调"三种能力。
+        // 所有回调都已由 CaptureHandler 内部派发到主线程，这里直接写 UI 操作即可。
+        captureHandler = CaptureHandler(
+            context = this,
+            getImageCapture = { cameraController.imageCapture },
+            snapshotProvider = { buildCaptureSnapshot() },
+            timerManager = timerManager,
+            beautyProcessor = beautyProcessor,
+            filterProcessor = filterProcessor,
+            onCaptureButtonEnabled = { enabled -> binding.btnCapture.isEnabled = enabled },
+            onPhotoSaved = { uri -> lastPhotoUri = uri },
+            onToast = { msg -> Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() },
+            onCountdownTick = { seconds -> binding.tvTimer.text = seconds.toString() },
+            onCountdownVisibility = { visible ->
+                binding.tvTimer.visibility = if (visible) View.VISIBLE else View.GONE
+            },
+        )
+
         setupUI()
         Log.i(TAG, "onCreate 完成: 初始构图=${compositionTypes[currentCompositionIndex].displayName}, " +
                 "初始滤镜=${currentFilter.displayName}, 倒计时=${timerManager.getDisplayText()}")
@@ -258,9 +278,9 @@ class MainActivity : AppCompatActivity() {
             true
         }
 
-        // 拍照
+        // 拍照（M1-07 第 2 步：快门与倒计时编排已收进 CaptureHandler）
         binding.btnCapture.setOnClickListener {
-            onCaptureClick()
+            captureHandler.capture()
         }
         // 确保按钮可用
         binding.btnCapture.isEnabled = true
@@ -386,13 +406,12 @@ class MainActivity : AppCompatActivity() {
 
         filterProcessor.getAllFilters().forEach { filterType ->
             val chip = MaterialButton(this).apply {
+                // ★ 把滤镜类型绑定到 View（体检问题 13）：选中态更新时从 tag 读，
+                // 不再靠"子 View 下标 == 滤镜列表下标"对齐，布局顺序变了也不会错位
+                tag = filterType
                 text = "${filterType.iconRes} ${filterType.displayName}"
                 textSize = 12f
                 setTextColor(getColor(R.color.white))
-                backgroundTintList = android.content.res.ColorStateList.valueOf(
-                    if (filterType == currentFilter) getColor(R.color.white_70)
-                    else getColor(R.color.white_30)
-                )
                 setPadding(16, 8, 16, 8)
                 setOnClickListener {
                     currentFilter = filterType
@@ -403,6 +422,7 @@ class MainActivity : AppCompatActivity() {
                     updateFilterSelection()
                 }
             }
+            updateChipSelectedState(chip, filterType)
             container.addView(chip)
         }
     }
@@ -411,12 +431,17 @@ class MainActivity : AppCompatActivity() {
         val container = binding.filterChips
         for (i in 0 until container.childCount) {
             val chip = container.getChildAt(i) as? MaterialButton ?: continue
-            val filterType = filterProcessor.getAllFilters()[i]
-            chip.backgroundTintList = android.content.res.ColorStateList.valueOf(
-                if (filterType == currentFilter) getColor(R.color.white_70)
-                else getColor(R.color.white_30)
-            )
+            val filterType = chip.tag as? FilterProcessor.FilterType ?: continue
+            updateChipSelectedState(chip, filterType)
         }
+    }
+
+    /** 按"当前选中滤镜"刷新单个 chip 的背景色，选中与未选中用同一处逻辑，避免状态分叉。 */
+    private fun updateChipSelectedState(chip: MaterialButton, filterType: FilterProcessor.FilterType) {
+        chip.backgroundTintList = android.content.res.ColorStateList.valueOf(
+            if (filterType == currentFilter) getColor(R.color.white_70)
+            else getColor(R.color.white_30)
+        )
     }
 
     private fun toggleFilterPanel() {
@@ -567,192 +592,25 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ===== 拍照流程 =====
+    // ===== 拍照快照（M1-07 第 2 步）=====
 
-    private fun onCaptureClick() {
-        // 去掉"正在拍照..."的提示：倒计时模式下这句话会误导用户以为已经拍了
-        val duration = timerManager.getCurrentDuration()
-        Log.d(TAG, "点击快门: 倒计时=${timerManager.getDisplayText()}")
-        if (duration == TimerManager.TIMER_OFF) {
-            capturePhoto()
-        } else {
-            startCountdown()
-        }
-    }
-
-    private fun startCountdown() {
-        Log.d(TAG, "启动倒计时: ${timerManager.getCurrentDuration()} 秒")
-        binding.tvTimer.visibility = View.VISIBLE
-        timerManager.start(object : TimerManager.TimerCallback {
-            override fun onTick(secondsRemaining: Int) {
-                Log.v(TAG, "倒计时剩余 $secondsRemaining 秒")
-                runOnUiThread { binding.tvTimer.text = secondsRemaining.toString() }
-            }
-            override fun onFinish() {
-                Log.d(TAG, "倒计时结束，触发拍照")
-                runOnUiThread {
-                    binding.tvTimer.visibility = View.GONE
-                    capturePhoto()
-                }
-            }
-            override fun onCancel() {
-                Log.d(TAG, "倒计时被取消，不触发拍照")
-                runOnUiThread { binding.tvTimer.visibility = View.GONE }
-            }
-        })
-    }
-
-    private fun capturePhoto() {
-        val imageCapture = cameraController.imageCapture ?: run {
-            Log.w(TAG, "拍照被忽略: imageCapture 尚未就绪（相机可能未成功启动）")
-            return
-        }
-        binding.btnCapture.isEnabled = false
-        Log.i(TAG, "开始拍照: 美颜=" +
-                "${if (isBeautyEnabled && beautySettings.isEnabled) beautyProcessor.getSettingsDescription(beautySettings) else "关闭"}, " +
-                "滤镜=${currentFilter.displayName}, 饱和度=${parameterManager.getCurrentSaturation()}, " +
-                "对比度=${parameterManager.getCurrentContrast()}, " +
-                "白平衡=${parameterManager.getCurrentWhiteBalance().displayName}, " +
-                "锐度=${parameterManager.getCurrentSharpness()}")
-
-        imageCapture.takePicture(cameraExecutor,
-            object : ImageCapture.OnImageCapturedCallback() {
-                override fun onCaptureSuccess(image: ImageProxy) {
-                    val pipelineStartedAt = SystemClock.elapsedRealtime()
-                    try {
-                        // 统一走 FrameConverter（2026-09-19：原先本类与 SceneClassifier
-                        // 各有一份已分叉的实现，是 T9 泄漏的根源，现收敛为全项目唯一实现）
-                        val source = FrameConverter.imageProxyToBitmap(image)
-                        if (source == null) {
-                            Log.w(TAG, "拍照成功但位图解码失败，放弃后续处理")
-                            return
-                        }
-                        Log.d(TAG, "拍照成功: 原始位图 ${source.width}x${source.height}, " +
-                                "format=${image.format}, rotation=${image.imageInfo.rotationDegrees}")
-
-                        var bitmap = source
-                        try {
-                            // 应用美颜
-                            if (isBeautyEnabled && beautySettings.isEnabled) {
-                                val beautyStartedAt = SystemClock.elapsedRealtime()
-                                bitmap = bitmap.transform {
-                                    beautyProcessor.applyBeauty(it, beautySettings, lastFaceBounds)
-                                }
-                                Log.d(TAG, "① 美颜完成: ${beautyProcessor.getSettingsDescription(beautySettings)}, " +
-                                        "faceBounds=${lastFaceBounds ?: "全图"}, " +
-                                        "耗时=${SystemClock.elapsedRealtime() - beautyStartedAt}ms")
-                            } else {
-                                Log.d(TAG, "① 美颜跳过: isBeautyEnabled=$isBeautyEnabled, 档位=${beautySettings.smoothLevel}/" +
-                                        "${beautySettings.whitenLevel}/${beautySettings.slimLevel}")
-                            }
-
-                            // 应用饱和度/对比度/白平衡/锐度
-                            // （此前这四个调节项只写进了 ParameterManager 的字段，从未落到画面上）
-                            val saturation = parameterManager.getCurrentSaturation()
-                            val contrast = parameterManager.getCurrentContrast()
-                            val whiteBalance = parameterManager.getCurrentWhiteBalance()
-                            val sharpness = parameterManager.getCurrentSharpness()
-                            if (ImageAdjuster.hasVisibleEffect(saturation, contrast, whiteBalance, sharpness)) {
-                                val adjustStartedAt = SystemClock.elapsedRealtime()
-                                bitmap = bitmap.transform {
-                                    ImageAdjuster.apply(it, saturation, contrast, whiteBalance, sharpness)
-                                }
-                                Log.d(TAG, "② 参数调节完成: 饱和度=$saturation 对比度=$contrast " +
-                                        "白平衡=${whiteBalance.displayName} 锐度=$sharpness, " +
-                                        "耗时=${SystemClock.elapsedRealtime() - adjustStartedAt}ms")
-                            } else {
-                                Log.d(TAG, "② 参数调节跳过: 四项均为默认值")
-                            }
-
-                            // 应用滤镜
-                            if (currentFilter != FilterProcessor.FilterType.NONE) {
-                                val filterStartedAt = SystemClock.elapsedRealtime()
-                                bitmap = bitmap.transform {
-                                    filterProcessor.applyFilter(it, currentFilter)
-                                }
-                                Log.d(TAG, "③ 滤镜完成: ${currentFilter.displayName}, " +
-                                        "耗时=${SystemClock.elapsedRealtime() - filterStartedAt}ms")
-                            } else {
-                                Log.d(TAG, "③ 滤镜跳过: 当前为原图")
-                            }
-
-                            saveBitmapToGallery(bitmap)
-                            Log.i(TAG, "拍照链路完成: 输出 ${bitmap.width}x${bitmap.height}, " +
-                                    "总耗时=${SystemClock.elapsedRealtime() - pipelineStartedAt}ms")
-                        } finally {
-                            // 中间位图已逐级回收，这里回收最后这张（已写入相册，不再需要）
-                            val wasRecycled = bitmap.isRecycled
-                            if (!wasRecycled) bitmap.recycle()
-                            Log.v(TAG, "末位图已回收（此前已回收=$wasRecycled）")
-                        }
-                    } catch (e: Exception) {
-                        Log.e(TAG, "处理拍照结果失败（已耗时=${SystemClock.elapsedRealtime() - pipelineStartedAt}ms）", e)
-                        runOnUiThread { Toast.makeText(this@MainActivity, "拍照处理失败", Toast.LENGTH_SHORT).show() }
-                    } finally {
-                        image.close()
-                        runOnUiThread { binding.btnCapture.isEnabled = true }
-                    }
-                }
-
-                override fun onError(exception: ImageCaptureException) {
-                    Log.e(TAG, "拍照失败: 错误码=${exception.imageCaptureError}", exception)
-                    runOnUiThread {
-                        binding.btnCapture.isEnabled = true
-                        Toast.makeText(this@MainActivity, "拍照失败", Toast.LENGTH_SHORT).show()
-                    }
-                }
-            })
-    }
-
-    private fun saveBitmapToGallery(bitmap: Bitmap) {
-        val saveStartedAt = SystemClock.elapsedRealtime()
-        try {
-            val fileName = "ZM_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())}.jpg"
-            Log.d(TAG, "开始保存照片: $fileName (${bitmap.width}x${bitmap.height}, " +
-                    "${bitmap.byteCount / 1024}KB, recycled=${bitmap.isRecycled})")
-
-            val contentValues = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
-                put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/ZhimeiCamera")
-                    put(MediaStore.Images.Media.IS_PENDING, 1)
-                }
-            }
-
-            val resolver = contentResolver
-            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, contentValues)
-            Log.d(TAG, "MediaStore URI: $uri")
-
-            if (uri != null) {
-                // 保存最后一张照片的URI
-                lastPhotoUri = uri
-
-                val outputStream: OutputStream? = resolver.openOutputStream(uri)
-                if (outputStream == null) {
-                    Log.e(TAG, "打开 MediaStore 输出流失败，照片未写入: $uri")
-                } else {
-                    outputStream.use { bitmap.compress(Bitmap.CompressFormat.JPEG, 95, it) }
-                    Log.d(TAG, "JPEG 压缩并写入成功: $fileName, " +
-                            "耗时=${SystemClock.elapsedRealtime() - saveStartedAt}ms")
-                }
-
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    contentValues.clear()
-                    contentValues.put(MediaStore.Images.Media.IS_PENDING, 0)
-                    val updatedRows = resolver.update(uri, contentValues, null, null)
-                    Log.d(TAG, "清除 IS_PENDING: 影响行数=$updatedRows")
-                }
-                Log.i(TAG, "照片已保存到相册: $uri (总耗时=${SystemClock.elapsedRealtime() - saveStartedAt}ms)")
-                runOnUiThread { Toast.makeText(this, "照片已保存到相册", Toast.LENGTH_SHORT).show() }
-            } else {
-                Log.e(TAG, "MediaStore URI 为空，无法创建照片文件")
-                runOnUiThread { Toast.makeText(this, "保存失败：无法创建文件", Toast.LENGTH_SHORT).show() }
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "保存照片失败（已耗时=${SystemClock.elapsedRealtime() - saveStartedAt}ms）", e)
-            runOnUiThread { Toast.makeText(this, "保存失败: ${e.message}", Toast.LENGTH_SHORT).show() }
-        }
+    /**
+     * 构建拍照参数快照，供 [CaptureHandler] 在按下快门瞬间读取。
+     *
+     * 在**主线程**一次性读齐所有可变参数，再交给拍照线程使用，
+     * 从根上避免"拍照线程读、主线程写"的跨线程竞态（第 3 步收口并发的前置准备）。
+     */
+    private fun buildCaptureSnapshot(): CaptureSnapshot {
+        return CaptureSnapshot(
+            beautyEnabled = isBeautyEnabled,
+            beautySettings = beautySettings,
+            lastFaceBounds = lastFaceBounds,
+            filter = currentFilter,
+            saturation = parameterManager.getCurrentSaturation(),
+            contrast = parameterManager.getCurrentContrast(),
+            whiteBalance = parameterManager.getCurrentWhiteBalance(),
+            sharpness = parameterManager.getCurrentSharpness(),
+        )
     }
 
     // ===== 性能仪表（M1-05，仅调试包可见）=====
@@ -875,40 +733,9 @@ class MainActivity : AppCompatActivity() {
 
     // ===== 工具方法 =====
 
-    // 2026-09-19：原 imageProxyToBitmap / rotateBitmap 两个方法已删除，
-    // 统一改为调用 camera/FrameConverter.kt 中的唯一实现。
-    // 删除原因：本类与 SceneClassifier 各存一份同名实现且已分叉（一处回收位图、一处不回收），
-    // 既是 T9 位图泄漏的根源，也让 YUV 转换的错误写法被复制传播了两份。
-
-    /**
-     * 用处理器生成新位图，并在替换后回收旧位图。
-     *
-     * 拍照链路中「美颜 → 参数调节 → 滤镜」每一步都会产生一张新位图，
-     * 旧位图若不回收，连拍时多张大图同时驻留内存，低内存机型容易 OOM。
-     * 若处理器返回的是同一对象（未实际处理），则跳过回收，避免误回收正在使用的位图。
-     */
-    private fun Bitmap.transform(block: (Bitmap) -> Bitmap): Bitmap {
-        val stepStartedAt = SystemClock.elapsedRealtime()
-        // 先取出宽高：位图回收后不宜再读取尺寸属性
-        val inWidth = width
-        val inHeight = height
-        val result = try {
-            block(this)
-        } catch (e: Exception) {
-            Log.e(TAG, "位图处理抛出异常，已回收入参位图 ($inWidth x $inHeight)", e)
-            recycle()
-            throw e
-        }
-        if (result !== this) {
-            recycle()
-            Log.v(TAG, "位图已替换: $inWidth x $inHeight → ${result.width}x${result.height}, " +
-                    "旧位图已回收, 耗时=${SystemClock.elapsedRealtime() - stepStartedAt}ms")
-        } else {
-            Log.v(TAG, "位图未发生替换（处理器返回原对象），跳过回收, " +
-                    "耗时=${SystemClock.elapsedRealtime() - stepStartedAt}ms")
-        }
-        return result
-    }
+    // 2026-09-19：原 imageProxyToBitmap / rotateBitmap 两个方法已删除，统一走 FrameConverter；
+    // 2026-09-20（M1-07 第 2 步）：Bitmap.transform 随拍照管线一并搬进 CaptureHandler。
+    // 本类不再持有任何图像转换 / 位图处理的实现。
 
     private fun openLastPhoto() {
         Log.d(TAG, "打开相册: lastPhotoUri=$lastPhotoUri")
@@ -963,7 +790,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        Log.i(TAG, "onDestroy: 开始释放资源（分析线程池 / 场景分类器 / 倒计时）")
+        Log.i(TAG, "onDestroy: 开始释放资源（分析线程池 / 拍照线程池 / 场景分类器 / 倒计时）")
         val releaseStartedAt = SystemClock.elapsedRealtime()
 
         // 先解绑相机用例（M1-07 第一步拆出后交由 CameraController 负责）：
@@ -993,6 +820,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         sceneClassifier?.close()
+        // 拍照管线（M1-07 第 2 步拆出）：停止拍照线程。它与分析线程相互独立，
+        // 各自 awaitTermination，互不阻塞。
+        if (::captureHandler.isInitialized) {
+            captureHandler.release()
+        }
         perfMonitor?.stop()
         timerManager.release()
         Log.i(TAG, "资源释放完成（耗时=${SystemClock.elapsedRealtime() - releaseStartedAt}ms）")
