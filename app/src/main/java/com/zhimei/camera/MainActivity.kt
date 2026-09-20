@@ -27,8 +27,12 @@ import com.zhimei.camera.ai.SceneResult
 import com.zhimei.camera.ai.SceneType
 import com.zhimei.camera.ai.composition.AlignmentStateMachine
 import com.zhimei.camera.ai.composition.FrameRecommender
+import com.zhimei.camera.ai.composition.GeometryRules
 import com.zhimei.camera.ai.composition.GeometryRules.SubjectBox
+import com.zhimei.camera.ai.face.FaceDetector
 import com.zhimei.camera.ai.guidance.GuidanceAdvisor
+import com.zhimei.camera.ai.guidance.LightingAdvisor
+import com.zhimei.camera.ai.guidance.PortraitAdvisor
 import com.zhimei.camera.ai.guidance.ShiftAdvisor
 import com.zhimei.camera.ai.subject.SubjectDetector
 import com.zhimei.camera.ai.tracking.SubjectTracker
@@ -134,6 +138,9 @@ class MainActivity : AppCompatActivity() {
 
     /** 主体检测器。模型加载失败为 null，此时取景引导自动降级（不显示推荐框）。 */
     private var subjectDetector: SubjectDetector? = null
+
+    /** 人脸检测器（M3-01）。模型加载失败为 null，此时拍人指导（姿势/光线）自动降级。 */
+    private var faceDetector: FaceDetector? = null
 
     /** 主体追踪状态（★ 主线程独占） */
     private var trackState = SubjectTracker.State.INITIAL
@@ -249,6 +256,10 @@ class MainActivity : AppCompatActivity() {
         // 主体检测器（M2 集成）：加载 selfie_segmenter，失败时取景引导自动降级（不显示推荐框）
         subjectDetector = SubjectDetector(this)
         Log.i(TAG, "主体检测器初始化结果: ${if (subjectDetector?.isAvailable == true) "就绪" else "失败"}")
+
+        // 人脸检测器（M3-01）：加载 blaze_face_short_range，失败时拍人指导（姿势/光线）自动降级
+        faceDetector = FaceDetector(this)
+        Log.i(TAG, "人脸检测器初始化结果: ${if (faceDetector?.isAvailable == true) "就绪" else "失败"}")
 
         // 硬件能力自动探测（M1-08）：长焦 / RAW / 手动曝光等能力因机型而异，
         // 运行时探测后即可让相关功能"有就启用、没有就隐藏"，不依赖用户上报机型。
@@ -589,12 +600,14 @@ class MainActivity : AppCompatActivity() {
                             "${sceneResult.sceneType.displayName}(${sceneResult.getConfidencePercent()}%)")
                 }
 
-                // ③ 主体检测推理（M2 集成）：场景分类失败也不影响主体检测，两条链路独立
-                val subjectBox = detectSubject(imageProxy)
+                // ③ 主体检测 + 人脸检测 + 灰度（M3 集成）：合并为**一次** bitmap 转换，
+                //    避免主体/人脸/光线各自转一遍造成重复解码。两条链路相互独立，
+                //    场景分类失败也不影响主体与人脸检测。
+                val frameResult = analyzeSubjects(imageProxy)
 
-                // ④ ★ 收口到主线程：场景处理（标签/构图提示/下发参数）+ 取景引导管线（追踪/推荐/对齐/绘制）。
-                //    分析线程只做推理，读字段、写 UI 的动作全归主线程，消除数据竞争（体检问题 6）。
-                runOnUiThread { onFrameAnalyzed(sceneResult, subjectBox) }
+                // ④ ★ 收口到主线程：场景处理（标签/构图提示/下发参数）+ 取景引导管线（追踪/推荐/对齐/绘制）
+                //    + 拍人指导（姿势/光线文案）。分析线程只做推理，读字段、写 UI 的动作全归主线程。
+                runOnUiThread { onFrameAnalyzed(sceneResult, frameResult) }
 
                 // 人脸检测暂时禁用（ML Kit在某些设备上会崩溃）
                 // TODO: 后续使用TensorFlow Lite替代ML Kit进行人脸检测
@@ -648,32 +661,64 @@ class MainActivity : AppCompatActivity() {
      * ① 场景处理（标签/构图提示/下发参数，沿用 [onSceneAnalyzed]）
      * ② 取景引导管线（追踪 → 推荐框 → 对齐 → 绘制，见 [updateGuideFrame]）
      */
-    private fun onFrameAnalyzed(sceneResult: SceneResult?, subjectBox: SubjectBox?) {
+    private fun onFrameAnalyzed(sceneResult: SceneResult?, frame: FrameAnalysisResult) {
         if (sceneResult != null) {
             onSceneAnalyzed(sceneResult)
         }
-        updateGuideFrame(subjectBox)
+        updateGuideFrame(frame.subjectBox)
+        updateGuidanceMessage(frame.subjectBox, frame.faces, frame.gray, frame.grayWidth, frame.grayHeight)
     }
 
     /**
-     * 主体检测（★ **在分析线程调用**，M2 集成）。
+     * 一次帧分析的结果（分析线程产出，主线程消费）。
      *
-     * 帧转 bitmap → [SubjectDetector.detect] → 回收 bitmap。
-     * 返回归一化主体框；转换失败、模型不可用或掩码无主体时返回 null（追踪器会据此判跟丢）。
+     * 主体/人脸/灰度三项合并为**一次** bitmap 转换的产物，避免重复解码。
+     * 全部是普通数据（不持 bitmap 引用），可安全跨线程传递。
      */
-    private fun detectSubject(imageProxy: ImageProxy): SubjectBox? {
-        val detector = subjectDetector ?: return null
+    private data class FrameAnalysisResult(
+        /** 归一化主体框（0~1），无主体时为 null */
+        val subjectBox: SubjectBox?,
+        /** 检测到的人脸列表（已 NMS 去重、按分数降序），无人脸时为空 */
+        val faces: List<FaceDetector.Face>,
+        /** 全图灰度（供光线诊断），无人脸时为 null（省一次转换） */
+        val gray: IntArray?,
+        /** 灰度图宽 */
+        val grayWidth: Int,
+        /** 灰度图高 */
+        val grayHeight: Int
+    )
+
+    /**
+     * 主体 + 人脸 + 灰度检测（★ **在分析线程调用**，M3 集成）。
+     *
+     * 帧转 bitmap **一次**，依次做主体检测、人脸检测，只有检测到人脸才转灰度（光线诊断用）。
+     * 返回归一化主体框 + 人脸列表 + 灰度；转换失败时返回空结果（各链路自动降级）。
+     */
+    private fun analyzeSubjects(imageProxy: ImageProxy): FrameAnalysisResult {
         val startedAt = SystemClock.elapsedRealtime()
         val bitmap = FrameConverter.imageProxyToBitmap(imageProxy)
         if (bitmap == null) {
-            Log.w(TAG, "主体检测跳过：帧转 bitmap 失败")
-            return null
+            Log.w(TAG, "主体/人脸检测跳过：帧转 bitmap 失败")
+            return FrameAnalysisResult(null, emptyList(), null, 0, 0)
         }
         return try {
-            detector.detect(bitmap)
+            // 主体检测（M2）：模型不可用或掩码无主体时返回 null
+            val subjectBox = subjectDetector?.detect(bitmap)
+
+            // 人脸检测（M3-01）：模型不可用或无人脸时返回空列表
+            val faces = faceDetector?.detect(bitmap) ?: emptyList()
+
+            // 光线诊断的灰度：只有检测到人脸才转（省一次全图转换）
+            val gray = if (faces.isNotEmpty()) FrameConverter.bitmapToGray(bitmap) else null
+
+            Log.v(
+                TAG,
+                "主体+人脸+灰度检测耗时=${SystemClock.elapsedRealtime() - startedAt}ms，" +
+                        "人脸=${faces.size}，主体=${if (subjectBox != null) "有" else "无"}"
+            )
+            FrameAnalysisResult(subjectBox, faces, gray, bitmap.width, bitmap.height)
         } finally {
             if (!bitmap.isRecycled) bitmap.recycle()
-            Log.v(TAG, "主体检测耗时=${SystemClock.elapsedRealtime() - startedAt}ms")
         }
     }
 
@@ -699,11 +744,6 @@ class MainActivity : AppCompatActivity() {
                 alignState = AlignmentStateMachine.State.NOT_ALIGNED
                 binding.compositionOverlay.setGuideFrame(null, false)
             }
-            // 隐藏指导文案（主体都没了，构图提示无意义）
-            if (guideMessage != null) {
-                guideMessage = null
-                showGuideMessage(null)
-            }
             return
         }
 
@@ -720,15 +760,44 @@ class MainActivity : AppCompatActivity() {
 
         // ④ 绘制：锁定变绿
         binding.compositionOverlay.setGuideFrame(smoothed, AlignmentStateMachine.isLocked(alignState))
+    }
 
-        // ⑤ 指导文案（M3-05）：构图位移建议 → 文案合成 → 防抖 → 淡入淡出
-        //    本帧只有构图（位移）一类建议；光线/姿势建议需人脸检测（M3-01 的 FaceDetector），
-        //    将在 M3 整体集成接线时一并接入（此处先跑通构图这一条链路）。
-        val shift = ShiftAdvisor.adviseToNearestThird(smoothed, 1f, 1f)
-        val message = GuidanceAdvisor.compose(shift, emptyList(), emptyList())
-        val shown = GuidanceAdvisor.next(message.text, guideMessage, guideMessageSwitchAtMs, SystemClock.elapsedRealtime())
+    /**
+     * 拍人指导文案（★ **只在主线程调用**，M3 集成）。
+     *
+     * 把三类建议（构图位移 / 姿势 / 光线）统一合成一条最高优先级的文案：
+     * ① 构图：主体框 vs 三分交点 → [ShiftAdvisor]
+     * ② 姿势：人脸关键点 → [PortraitAdvisor]
+     * ③ 光线：人脸框 + 灰度 → [LightingAdvisor]
+     * 再经 [GuidanceAdvisor.compose] 合成 + [GuidanceAdvisor.next] 防抖 → [showGuideMessage] 显示。
+     */
+    private fun updateGuidanceMessage(
+        subjectBox: SubjectBox?,
+        faces: List<FaceDetector.Face>,
+        gray: IntArray?,
+        grayWidth: Int,
+        grayHeight: Int
+    ) {
+        // ① 构图位移建议：用追踪后的主体框（主体在哪 vs 三分点在哪）
+        val tracked = trackState.box
+        val shift = if (tracked != null) ShiftAdvisor.adviseToNearestThird(tracked, 1f, 1f) else null
+
+        // ② 姿势建议：用首张人脸（分数最高）
+        val face = faces.firstOrNull()
+        val portraitAdvices = if (face != null) PortraitAdvisor.analyze(face) else emptyList()
+
+        // ③ 光线建议：用人脸框 + 灰度
+        val lightingAdvices = if (face != null && gray != null && grayWidth > 0 && grayHeight > 0) {
+            val box = GeometryRules.SubjectBox(face.box.left, face.box.top, face.box.right, face.box.bottom)
+            LightingAdvisor.diagnose(gray, grayWidth, grayHeight, box).advices
+        } else emptyList()
+
+        // ④ 合成 + 防抖 + 显示
+        val message = GuidanceAdvisor.compose(shift, portraitAdvices, lightingAdvices)
+        val now = SystemClock.elapsedRealtime()
+        val shown = GuidanceAdvisor.next(message.text, guideMessage, guideMessageSwitchAtMs, now)
         if (shown != guideMessage) {
-            guideMessageSwitchAtMs = SystemClock.elapsedRealtime()
+            guideMessageSwitchAtMs = now
             Log.i(TAG, "指导文案切换: ${guideMessage ?: "(无)"} → ${shown ?: "(无)"}")
         }
         guideMessage = shown
@@ -988,6 +1057,8 @@ class MainActivity : AppCompatActivity() {
         sceneClassifier?.close()
         // 主体检测器（M2 集成）：与分析线程同样在「线程终止后」释放，避免竞态
         subjectDetector?.close()
+        // 人脸检测器（M3-01）：与分析线程同样在「线程终止后」释放，避免竞态
+        faceDetector?.close()
         // 拍照管线（M1-07 第 2 步拆出）：停止拍照线程。它与分析线程相互独立，
         // 各自 awaitTermination，互不阻塞。
         if (::captureHandler.isInitialized) {

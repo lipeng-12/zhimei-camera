@@ -251,6 +251,31 @@ object FrameConverter {
     }
 
     /**
+     * 把 [Bitmap] 转换为灰度像素数组（M3 集成接线，供光线诊断使用）。
+     *
+     * 灰度用 ITU-R BT.601 亮度加权（`0.299R + 0.587G + 0.114B`），
+     * 与 [com.zhimei.camera.ai.ModelRunner] 内部的 `luma` 口径一致。
+     *
+     * @param bitmap 输入位图（不回收，由调用方管理）
+     * @return 灰度数组（0~255，长度 = 宽×高），按行优先排列
+     */
+    fun bitmapToGray(bitmap: Bitmap): IntArray {
+        val width = bitmap.width
+        val height = bitmap.height
+        val pixels = IntArray(width * height)
+        bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+        val gray = IntArray(width * height)
+        for (i in pixels.indices) {
+            val p = pixels[i]
+            val r = (p shr 16) and 0xFF
+            val g = (p shr 8) and 0xFF
+            val b = p and 0xFF
+            gray[i] = (299 * r + 587 * g + 114 * b) / 1000
+        }
+        return gray
+    }
+
+    /**
      * 按旋转角度矫正位图。
      *
      * **内存约定**：若确实产生了新的位图对象，会**回收传入的源位图**；
