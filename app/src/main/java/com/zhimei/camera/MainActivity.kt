@@ -28,6 +28,8 @@ import com.zhimei.camera.ai.SceneType
 import com.zhimei.camera.ai.composition.AlignmentStateMachine
 import com.zhimei.camera.ai.composition.FrameRecommender
 import com.zhimei.camera.ai.composition.GeometryRules.SubjectBox
+import com.zhimei.camera.ai.guidance.GuidanceAdvisor
+import com.zhimei.camera.ai.guidance.ShiftAdvisor
 import com.zhimei.camera.ai.subject.SubjectDetector
 import com.zhimei.camera.ai.tracking.SubjectTracker
 import com.zhimei.camera.beauty.BeautyProcessor
@@ -141,6 +143,15 @@ class MainActivity : AppCompatActivity() {
 
     /** 平滑后的推荐框（★ 主线程独占，归一化 0~1） */
     private var guideFrame: SubjectBox? = null
+
+    // ===== M3 集成：指导文案呈现（文案合成 + 防抖 + 淡入淡出）=====
+    // 线程分工：文案合成（纯函数）与 UI 呈现都收口到主线程。
+
+    /** 当前显示的指导文案（★ 主线程独占），null 表示当前无提示 */
+    private var guideMessage: String? = null
+
+    /** 上次文案切换的单调时间戳（用于 3 秒防抖，★ 主线程独占） */
+    private var guideMessageSwitchAtMs = 0L
 
     // 参数管理
     private val parameterManager = ParameterManager()
@@ -688,6 +699,11 @@ class MainActivity : AppCompatActivity() {
                 alignState = AlignmentStateMachine.State.NOT_ALIGNED
                 binding.compositionOverlay.setGuideFrame(null, false)
             }
+            // 隐藏指导文案（主体都没了，构图提示无意义）
+            if (guideMessage != null) {
+                guideMessage = null
+                showGuideMessage(null)
+            }
             return
         }
 
@@ -704,6 +720,42 @@ class MainActivity : AppCompatActivity() {
 
         // ④ 绘制：锁定变绿
         binding.compositionOverlay.setGuideFrame(smoothed, AlignmentStateMachine.isLocked(alignState))
+
+        // ⑤ 指导文案（M3-05）：构图位移建议 → 文案合成 → 防抖 → 淡入淡出
+        //    本帧只有构图（位移）一类建议；光线/姿势建议需人脸检测（M3-01 的 FaceDetector），
+        //    将在 M3 整体集成接线时一并接入（此处先跑通构图这一条链路）。
+        val shift = ShiftAdvisor.adviseToNearestThird(smoothed, 1f, 1f)
+        val message = GuidanceAdvisor.compose(shift, emptyList(), emptyList())
+        val shown = GuidanceAdvisor.next(message.text, guideMessage, guideMessageSwitchAtMs, SystemClock.elapsedRealtime())
+        if (shown != guideMessage) {
+            guideMessageSwitchAtMs = SystemClock.elapsedRealtime()
+            Log.i(TAG, "指导文案切换: ${guideMessage ?: "(无)"} → ${shown ?: "(无)"}")
+        }
+        guideMessage = shown
+        showGuideMessage(shown)
+    }
+
+    /**
+     * 把指导文案显示到 [ActivityMainBinding.tvGuide]，带淡入淡出（M3-05）。
+     *
+     * ★ 只在主线程调用。文案为 null 时淡出隐藏，否则淡入显示。
+     */
+    private fun showGuideMessage(text: String?) {
+        val tv = binding.tvGuide
+        if (text == null) {
+            if (tv.visibility == View.VISIBLE) {
+                tv.animate().alpha(0f).setDuration(200).withEndAction {
+                    tv.visibility = View.GONE
+                }.start()
+            }
+            return
+        }
+        tv.text = text
+        if (tv.visibility != View.VISIBLE) {
+            tv.alpha = 0f
+            tv.visibility = View.VISIBLE
+            tv.animate().alpha(1f).setDuration(200).start()
+        }
     }
 
     // ===== 拍照快照（M1-07 第 2 步）=====
