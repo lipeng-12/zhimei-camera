@@ -49,6 +49,7 @@ import com.zhimei.camera.databinding.ActivityMainBinding
 import com.zhimei.camera.debug.PerfMonitor
 import com.zhimei.camera.debug.PerfOverlay
 import com.zhimei.camera.filter.FilterProcessor
+import com.zhimei.camera.filter.gl.GlFilterPipeline
 import com.zhimei.camera.params.ParameterManager
 import com.zhimei.camera.settings.Settings
 import com.zhimei.camera.settings.SettingsStore
@@ -489,6 +490,7 @@ class MainActivity : AppCompatActivity() {
                     currentFilter = filterType
                     Log.i(TAG, "选择滤镜: ${filterType.iconRes} ${filterType.displayName}")
                     settingsStore.setFilter(filterType.name)  // 持久化（M1-06）
+                    GlFilterPipeline.setFilter(filterType)    // M5-01：GPU 预览实时变色
                     Toast.makeText(this@MainActivity, filterType.displayName, Toast.LENGTH_SHORT).show()
                     // 更新选中状态
                     updateFilterSelection()
@@ -923,6 +925,7 @@ class MainActivity : AppCompatActivity() {
         currentFilter = FilterProcessor.FilterType.values()
             .firstOrNull { it.name == saved.filterName }
             ?: FilterProcessor.FilterType.NONE
+        GlFilterPipeline.setFilter(currentFilter)  // M5-01：恢复的滤镜同步到 GPU 预览
 
         // ② 构图辅助线
         val guideIndex = compositionTypes.indexOfFirst { it.name == saved.compositionType }
@@ -1121,6 +1124,8 @@ class MainActivity : AppCompatActivity() {
         subjectDetector?.close()
         // 人脸检测器（M3-01）：与分析线程同样在「线程终止后」释放，避免竞态
         faceDetector?.close()
+        // GPU 滤镜管线（M5-01）：停止渲染线程并释放 EGL/纹理等 GL 资源
+        GlFilterPipeline.release()
         // 拍照管线（M1-07 第 2 步拆出）：停止拍照线程。它与分析线程相互独立，
         // 各自 awaitTermination，互不阻塞。
         if (::captureHandler.isInitialized) {

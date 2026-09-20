@@ -7,12 +7,14 @@ import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.Preview
+import androidx.camera.core.UseCaseGroup
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
+import com.zhimei.camera.filter.gl.GlFilterPipeline
 import java.util.concurrent.Executor
 
 /**
@@ -102,10 +104,13 @@ class CameraController(
                     .build()
                     .also { it.setSurfaceProvider(previewView.surfaceProvider) }
 
-                imageCapture = ImageCapture.Builder()
+                // 用局部变量承接：下面要放进 UseCaseGroup，而 `imageCapture` 是可变属性，
+                // 直接引用会因"可能已被改动"而无法智能转换（编译期报错）。
+                val capture = ImageCapture.Builder()
                     .setResolutionSelector(resolutionSelector)
                     .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
                     .build()
+                imageCapture = capture
 
                 // ★ 分析输出格式设为 RGBA_8888（M1-04 体检雷 1 的配套修复）：
                 // 旧实现让 CameraX 输出 YUV_420_888，再由 App 手写 YUV→NV21 转换，
@@ -127,10 +132,21 @@ class CameraController(
                     .requireLensFacing(lensFacing)
                     .build()
 
+                // ★ M5-01：把 GPU 滤镜 effect 挂到预览，实现「切滤镜预览立刻变色」。
+                // 用 UseCaseGroup 一次性绑定（CameraX 1.3 起 effect 通过 UseCaseGroup 挂载）。
+                val glEffect = GlFilterPipeline.createEffect(
+                    ContextCompat.getMainExecutor(context)
+                ) { err -> Log.e(TAG, "GPU 滤镜渲染错误（预览可能无滤镜）", err) }
+
+                val useCaseGroup = UseCaseGroup.Builder()
+                    .addUseCase(preview)
+                    .addUseCase(capture)
+                    .addUseCase(imageAnalysis)
+                    .addEffect(glEffect)
+                    .build()
+
                 cameraProvider?.unbindAll()
-                camera = cameraProvider?.bindToLifecycle(
-                    lifecycleOwner, selector, preview, imageCapture, imageAnalysis
-                )
+                camera = cameraProvider?.bindToLifecycle(lifecycleOwner, selector, useCaseGroup)
                 Log.i(
                     TAG,
                     "相机启动成功（$lensDesc）：曝光补偿范围=" +

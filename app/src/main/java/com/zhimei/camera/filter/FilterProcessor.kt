@@ -2,7 +2,6 @@ package com.zhimei.camera.filter
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
@@ -10,7 +9,12 @@ import android.os.SystemClock
 import android.util.Log
 
 /**
- * 滤镜处理器 - 通过ColorMatrix实现热门滤镜效果
+ * 滤镜处理器（CPU 路径）。
+ *
+ * 负责**拍照时**把滤镜烧进成片（预览的实时滤镜由 `filter/gl/` 的 GPU 管线负责，见 M5-01）。
+ *
+ * 色彩矩阵定义已集中到 [FilterMatrices]（CPU/GPU 共用同一套，避免"预览与成片不一致"），
+ * 本类只负责把矩阵画到位图上。
  */
 class FilterProcessor {
 
@@ -33,7 +37,7 @@ class FilterProcessor {
     }
 
     /**
-     * 应用滤镜到Bitmap
+     * 应用滤镜到 Bitmap（CPU，拍照链路用）。
      */
     fun applyFilter(bitmap: Bitmap, filterType: FilterType): Bitmap {
         if (filterType == FilterType.NONE) {
@@ -61,91 +65,16 @@ class FilterProcessor {
     }
 
     /**
-     * 获取滤镜对应的ColorMatrix
+     * 获取滤镜对应的 ColorMatrix（矩阵数据来自 [FilterMatrices]，CPU/GPU 一致）。
      */
-    private fun getColorMatrix(filterType: FilterType): ColorMatrix {
-        return when (filterType) {
-            FilterType.NONE -> ColorMatrix()
-
-            // 繁华如梦：暖金色调，饱和度略降，高光偏暖
-            FilterType.FANHUA -> ColorMatrix(floatArrayOf(
-                1.1f, 0.1f, 0.0f, 0f, 15f,
-                0.0f, 1.0f, 0.0f, 0f, 8f,
-                0.0f, 0.0f, 0.85f, 0f, 0f,
-                0f, 0f, 0f, 1f, 0f
-            ))
-
-            // 拍光：复古胶片感，低对比度，偏青绿
-            FilterType.SHIGUANG -> ColorMatrix(floatArrayOf(
-                0.9f, 0.1f, 0.0f, 0f, 10f,
-                0.05f, 0.95f, 0.05f, 0f, 5f,
-                0.0f, 0.1f, 0.85f, 0f, 15f,
-                0f, 0f, 0f, 1f, 0f
-            ))
-
-            // 胶片：经典胶片色调，偏暖黄，暗部偏绿
-            FilterType.JIAOPIAN -> ColorMatrix(floatArrayOf(
-                1.05f, 0.15f, 0.0f, 0f, 8f,
-                0.0f, 1.0f, 0.05f, 0f, 4f,
-                0.0f, 0.05f, 0.85f, 0f, 10f,
-                0f, 0f, 0f, 1f, 0f
-            ))
-
-            // 黑白：经典黑白，保留层次感
-            FilterType.HEIBAI -> ColorMatrix(floatArrayOf(
-                0.3f, 0.59f, 0.11f, 0f, 0f,
-                0.3f, 0.59f, 0.11f, 0f, 0f,
-                0.3f, 0.59f, 0.11f, 0f, 0f,
-                0f, 0f, 0f, 1f, 0f
-            ))
-
-            // 日系：低饱和、偏青蓝、高亮度、柔和
-            FilterType.RIXI -> ColorMatrix(floatArrayOf(
-                0.85f, 0.05f, 0.05f, 0f, 15f,
-                0.0f, 0.9f, 0.05f, 0f, 10f,
-                0.05f, 0.1f, 0.95f, 0f, 20f,
-                0f, 0f, 0f, 1f, 0f
-            ))
-
-            // 港风：高对比度、偏青绿暗部、暖色高光
-            FilterType.GANGFENG -> ColorMatrix(floatArrayOf(
-                1.15f, 0.05f, 0.0f, 0f, 5f,
-                0.0f, 1.05f, 0.05f, 0f, 3f,
-                0.0f, 0.1f, 0.9f, 0f, 8f,
-                0f, 0f, 0f, 1f, 0f
-            ))
-
-            // 清新：高亮度、低对比、偏绿蓝
-            FilterType.QINGXIN -> ColorMatrix(floatArrayOf(
-                0.95f, 0.05f, 0.0f, 0f, 12f,
-                0.0f, 1.05f, 0.05f, 0f, 10f,
-                0.0f, 0.05f, 0.95f, 0f, 15f,
-                0f, 0f, 0f, 1f, 0f
-            ))
-
-            // 暖阳：暖色调、高亮度、偏橙黄
-            FilterType.NUANYANG -> ColorMatrix(floatArrayOf(
-                1.15f, 0.1f, 0.0f, 0f, 12f,
-                0.05f, 1.05f, 0.0f, 0f, 6f,
-                0.0f, 0.0f, 0.8f, 0f, 0f,
-                0f, 0f, 0f, 1f, 0f
-            ))
-
-            // 森系：偏绿、低对比、自然清新
-            FilterType.SENXI -> ColorMatrix(floatArrayOf(
-                0.9f, 0.05f, 0.0f, 0f, 8f,
-                0.05f, 1.1f, 0.05f, 0f, 8f,
-                0.0f, 0.1f, 0.85f, 0f, 5f,
-                0f, 0f, 0f, 1f, 0f
-            ))
-        }
-    }
+    private fun getColorMatrix(filterType: FilterType): ColorMatrix =
+        ColorMatrix(FilterMatrices.matrixFor(filterType))
 
     /**
      * 获取所有滤镜列表
      */
     fun getAllFilters(): List<FilterType> {
-        val all = FilterType.values().toList()
+        val all = FilterType.entries.toList()
         Log.d(TAG, "可用滤镜 ${all.size} 种: ${all.joinToString { it.displayName }}")
         return all
     }
