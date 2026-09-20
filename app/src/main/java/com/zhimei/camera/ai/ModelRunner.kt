@@ -257,6 +257,78 @@ class ModelRunner private constructor(
     }
 
     /**
+     * 图像输入模型的**多输出**快捷路径：缩放 → 归一化 → 推理，返回**全部**输出张量的扁平 float 数组。
+     *
+     * 与 [runImage] 的区别只在返回值：它返回第 0 号输出，本方法返回所有输出（顺序与 [outputSpecs] 一致）。
+     * 适用于「一个图像进、多个 float 张量出」的模型 —— 例如 BlazeFace 人脸检测
+     * （分数 `[1,896,1]` + 框/关键点回归 `[1,896,16]` 两个输出）。
+     *
+     * 返回 `null` 表示本次未成功 —— 可能是：
+     * - 模型已释放
+     * - 输入不是 4D 图像张量、或存在非 float32 输出
+     * - 推理异常且 CPU 降级重试仍失败
+     *
+     * 调用方不需要（也不应该）回收返回的数组；内部缓冲会被复用。
+     */
+    fun runImageAll(bitmap: Bitmap): List<FloatArray>? {
+        if (inputSpecs.size != 1) {
+            Log.w(TAG, "[$name] 有 ${inputSpecs.size} 个输入张量，runImageAll 只支持单输入，请改用 runTensors")
+            return null
+        }
+        val inSpec = inputSpec
+        if (!inSpec.isImageLike || outputSpecs.any { !it.isFloat }) {
+            Log.w(TAG, "[$name] 不满足 runImageAll 条件：需 4D 图像输入 + 全部 float32 输出（输入=${inSpec}）")
+            return null
+        }
+
+        return synchronized(lock) {
+            if (closed) {
+                Log.w(TAG, "[$name] 已释放，忽略本次推理")
+                return@synchronized null
+            }
+            if (!inputSpecLogged) {
+                inputSpecLogged = true
+                Log.d(
+                    TAG,
+                    "[$name] 预处理规格：缩放到 ${inSpec.imageWidth}x${inSpec.imageHeight}，" +
+                            "通道=${inSpec.channels}，数值域=${if (inSpec.isFloat) "float32 [0,1]" else "uint8 [0,255]"}，" +
+                            "输出 ${outputSpecs.size} 个张量"
+                )
+            }
+
+            // 第一次尝试
+            val first = try {
+                inferImageOnceAll(bitmap, inSpec)
+            } catch (e: Exception) {
+                Log.e(TAG, "[$name] 推理失败：${e.message}", e)
+                null
+            }
+            if (first != null) {
+                onInferenceSucceeded(inSpec, outputSpec, first[0].size)
+                return@synchronized first
+            }
+
+            // GPU 降级重试（与 runImage 同一套兜底策略）
+            if (computeUnit == ComputeUnit.GPU) {
+                Log.w(TAG, "[$name] GPU 推理失败，尝试降级为 CPU 后重试一次")
+                if (rebuildAsCpu()) {
+                    val retried = try {
+                        inferImageOnceAll(bitmap, inSpec)
+                    } catch (e: Exception) {
+                        Log.e(TAG, "[$name] 降级 CPU 后重试仍失败：${e.message}", e)
+                        null
+                    }
+                    if (retried != null) {
+                        onInferenceSucceeded(inSpec, outputSpec, retried[0].size)
+                    }
+                    return@synchronized retried
+                }
+            }
+            null
+        }
+    }
+
+    /**
      * 通用推理：由调用方自备全部输入/输出张量容器（键为张量序号）。
      *
      * 适用于 [runImage] 覆盖不到的情况 —— 多输入、非图像输入、非 float32 输出。
@@ -324,6 +396,35 @@ class ModelRunner private constructor(
         val floats = FloatArray(outSpec.elementCount)
         buffer.asFloatBuffer().get(floats)
         return floats
+    }
+
+    /**
+     * 执行一次图像推理并读取**全部** float 输出（对应 [runImageAll]）。
+     *
+     * 与 [inferImageOnce] 同源，只差"读回第 0 号输出"改为"读回所有输出"。
+     * 不在此处捕获异常 —— 是否降级重试由调用方（[runImageAll]）决定。
+     * 调用方必须已持有 [lock]。
+     */
+    private fun inferImageOnceAll(bitmap: Bitmap, inSpec: TensorSpec): List<FloatArray> {
+        val startedAt = SystemClock.elapsedRealtime()
+        fillImageInput(bitmap, inSpec, inputBuffers[0])
+
+        val outputs = HashMap<Int, Any>(outputBuffers.size)
+        outputBuffers.forEachIndexed { index, buffer ->
+            buffer.rewind()
+            outputs[index] = buffer
+        }
+
+        interpreter.runForMultipleInputsOutputs(arrayOf<Any>(inputBuffers[0]), outputs)
+        recordTiming(SystemClock.elapsedRealtime() - startedAt)
+
+        // 读回全部输出（顺序与 outputSpecs 一致）
+        return outputBuffers.mapIndexed { index, buffer ->
+            buffer.rewind()
+            val floats = FloatArray(outputSpecs[index].elementCount)
+            buffer.asFloatBuffer().get(floats)
+            floats
+        }
     }
 
     /**
