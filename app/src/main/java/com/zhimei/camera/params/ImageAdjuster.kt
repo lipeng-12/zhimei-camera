@@ -21,11 +21,14 @@ import android.util.Log
  *  - saturation 饱和度：-20 ~ +20
  *  - contrast   对比度：-20 ~ +20
  *  - sharpness  锐度  ：-20 ~ +20
+ *  - brightness 亮度  ：-20 ~ +20（M6-03 新增；拍照链路暂未接入，编辑页在用）
  *  - whiteBalance 白平衡：WhiteBalance 枚举 → 通道增益
  *
  * 实现说明：
- *  - 饱和度/对比度/白平衡都是逐像素线性变换，用 ColorMatrix 一次性合成后绘制，开销极低
+ *  - 亮度/饱和度/对比度/白平衡都是逐像素线性变换，用 ColorMatrix 一次性合成后绘制，开销极低
  *  - 锐化在数学上是卷积，ColorMatrix 做不到，另用 3x3 拉普拉斯核实现
+ *  - ★ 四项色调参数全为默认值时**不做色彩矩阵绘制**（少一次整图拷贝）；
+ *    这既是省开销，也让"分步执行"（先色调、再锐化）与"一次调用"完全等价
  */
 object ImageAdjuster {
 
@@ -33,6 +36,9 @@ object ImageAdjuster {
 
     /** 锐化强度上限系数（amount = ±20 时对应的权重） */
     private const val MAX_SHARPEN_WEIGHT = 0.6f
+
+    /** 亮度偏移上限（brightness = ±20 时对应 ±51 灰阶，约 ±20%） */
+    private const val MAX_BRIGHTNESS_OFFSET = 51f
 
     /**
      * 判断这组参数是否会产生可见变化。
@@ -42,46 +48,65 @@ object ImageAdjuster {
         saturation: Int,
         contrast: Int,
         whiteBalance: ParameterManager.WhiteBalance,
-        sharpness: Int
+        sharpness: Int,
+        brightness: Int = 0
     ): Boolean {
         val visible = saturation != 0 ||
                 contrast != 0 ||
                 sharpness != 0 ||
+                brightness != 0 ||
                 whiteBalance != ParameterManager.WhiteBalance.AUTO
-        Log.v(TAG, "参数可见性判定: 饱和度=$saturation 对比度=$contrast 白平衡=${whiteBalance.displayName} " +
-                "锐度=$sharpness → ${if (visible) "需要处理" else "全部默认，跳过"}")
+        Log.v(TAG, "参数可见性判定: 亮度=$brightness 饱和度=$saturation 对比度=$contrast " +
+                "白平衡=${whiteBalance.displayName} 锐度=$sharpness → ${if (visible) "需要处理" else "全部默认，跳过"}")
         return visible
     }
 
     /**
-     * 依次应用 白平衡 → 饱和度 → 对比度 → 锐度。
+     * 依次应用 白平衡 → 亮度 → 饱和度 → 对比度 → 锐度。
      *
-     * @return 处理后的新 Bitmap；调用方不再使用入参时需自行 recycle
+     * @param brightness 亮度 -20~+20（默认 0 = 不调整；带默认值是为了不打扰既有调用方）
+     * @return 处理后的新 Bitmap；无可见变化时**原样返回入参**，调用方需用同一性判断后再决定是否回收
      */
     fun apply(
         source: Bitmap,
         saturation: Int,
         contrast: Int,
         whiteBalance: ParameterManager.WhiteBalance,
-        sharpness: Int
+        sharpness: Int,
+        brightness: Int = 0
     ): Bitmap {
         val startedAt = SystemClock.elapsedRealtime()
-        Log.d(TAG, "开始图像调节: 输入 ${source.width}x${source.height}, 饱和度=$saturation, " +
-                "对比度=$contrast, 白平衡=${whiteBalance.displayName}, 锐度=$sharpness")
+        Log.d(TAG, "开始图像调节: 输入 ${source.width}x${source.height}, 亮度=$brightness, " +
+                "饱和度=$saturation, 对比度=$contrast, 白平衡=${whiteBalance.displayName}, 锐度=$sharpness")
 
-        // 白平衡 / 饱和度 / 对比度 合成一个 ColorMatrix，一次绘制完成
-        val matrixStartedAt = SystemClock.elapsedRealtime()
-        var bitmap = applyColorMatrix(source, buildColorMatrix(saturation, contrast, whiteBalance))
-        Log.d(TAG, "色彩矩阵应用完成: ${bitmap.width}x${bitmap.height}, " +
-                "耗时=${SystemClock.elapsedRealtime() - matrixStartedAt}ms")
+        // 白平衡 / 亮度 / 饱和度 / 对比度 合成一个 ColorMatrix，一次绘制完成
+        val toneNeeded = saturation != 0 || contrast != 0 || brightness != 0 ||
+                whiteBalance != ParameterManager.WhiteBalance.AUTO
+        var bitmap = if (toneNeeded) {
+            val matrixStartedAt = SystemClock.elapsedRealtime()
+            val result = applyColorMatrix(
+                source,
+                buildColorMatrix(saturation, contrast, whiteBalance, brightness)
+            )
+            Log.d(TAG, "色彩矩阵应用完成: ${result.width}x${result.height}, " +
+                    "耗时=${SystemClock.elapsedRealtime() - matrixStartedAt}ms")
+            result
+        } else {
+            Log.d(TAG, "色彩矩阵跳过: 亮度/饱和度/对比度/白平衡均为默认值（省一次整图拷贝）")
+            source
+        }
+        /** 当前 [bitmap] 是否是我们新分配的（否则就是调用方的入参，绝不能回收） */
+        var owned = toneNeeded
 
         if (sharpness != 0) {
             val sharpenStartedAt = SystemClock.elapsedRealtime()
             val sharpened = applySharpen(bitmap, sharpness)
             if (sharpened !== bitmap) {
-                bitmap.recycle()
+                // ★ 只在色调段确实新建过位图时才回收中间图 ——
+                // 色调段被跳过时 bitmap 仍是**调用方的入参**，回收它会让调用方拿到已回收位图
+                if (owned) bitmap.recycle()
+                bitmap = sharpened
             }
-            bitmap = sharpened
             Log.d(TAG, "锐化完成: ${bitmap.width}x${bitmap.height}, " +
                     "耗时=${SystemClock.elapsedRealtime() - sharpenStartedAt}ms")
         } else {
@@ -97,7 +122,8 @@ object ImageAdjuster {
     private fun buildColorMatrix(
         saturation: Int,
         contrast: Int,
-        whiteBalance: ParameterManager.WhiteBalance
+        whiteBalance: ParameterManager.WhiteBalance,
+        brightness: Int = 0
     ): ColorMatrix {
         val result = ColorMatrix() // 单位阵
         val applied = mutableListOf<String>()
@@ -106,6 +132,12 @@ object ImageAdjuster {
         if (wb != null) {
             result.postConcat(wb)
             applied.add("白平衡(${whiteBalance.displayName})")
+        }
+
+        if (brightness != 0) {
+            // 纯偏移，放在饱和度之前：亮度先整体抬/压，再由对比度围绕中灰拉伸
+            result.postConcat(brightnessMatrix(brightness))
+            applied.add("亮度(${"%+d".format(brightness)} → ${"%.0f".format(brightness / 20f * MAX_BRIGHTNESS_OFFSET)})")
         }
 
         if (saturation != 0) {
@@ -124,6 +156,22 @@ object ImageAdjuster {
 
         Log.v(TAG, "合成 ColorMatrix: ${if (applied.isEmpty()) "无（单位阵）" else applied.joinToString(" + ")}")
         return result
+    }
+
+    /**
+     * 亮度矩阵：三通道同加一个偏移量
+     * out = in + offset
+     */
+    private fun brightnessMatrix(brightness: Int): ColorMatrix {
+        val offset = brightness / 20f * MAX_BRIGHTNESS_OFFSET
+        return ColorMatrix(
+            floatArrayOf(
+                1f, 0f, 0f, 0f, offset,
+                0f, 1f, 0f, 0f, offset,
+                0f, 0f, 1f, 0f, offset,
+                0f, 0f, 0f, 1f, 0f
+            )
+        )
     }
 
     /**

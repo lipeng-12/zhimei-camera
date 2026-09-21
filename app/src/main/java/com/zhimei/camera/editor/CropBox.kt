@@ -246,6 +246,27 @@ object EditorGeometry {
     }
 
     /**
+     * 算出"等比缩到最长边不超过 [maxSize]"后的尺寸（纯函数，供单元测试直接调用）。
+     *
+     * 拖动滑杆时用低分辨率图做实时预览（每帧几十毫秒才跟得上手），
+     * 松手后再按原尺寸重渲一次 —— 这个函数就是"缩到多大"的唯一出处。
+     *
+     * @param maxSize ≤0 或尺寸非法时原样返回（表示不缩放）
+     * @return `[宽, 高]`，且保证两边都 ≥1（`createScaledBitmap` 传 0 会抛异常）
+     */
+    fun scaledSize(srcW: Int, srcH: Int, maxSize: Int): IntArray {
+        if (srcW <= 0 || srcH <= 0) return intArrayOf(0, 0)
+        if (maxSize <= 0) return intArrayOf(srcW, srcH)
+        val longest = maxOf(srcW, srcH)
+        if (longest <= maxSize) return intArrayOf(srcW, srcH)
+        val scale = maxSize.toFloat() / longest
+        return intArrayOf(
+            (srcW * scale).roundToInt().coerceAtLeast(1),
+            (srcH * scale).roundToInt().coerceAtLeast(1)
+        )
+    }
+
+    /**
      * 图像右转 90° 后，裁剪框跟着转。
      *
      * 新坐标系里旧点 `(u,v)` 会落到 `(1-v, u)`，所以旧框的四个角各转一次再取外包。

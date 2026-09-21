@@ -76,10 +76,10 @@
         <item name="chipCornerRadius">16dp</item>
     </style>
 
-    <!-- 裁剪比例 chip 样式（M6-02）
+    <!-- 可切换 chip 样式（M6-02 裁剪比例 / M6-03 模式行共用）
          基于 Chip.Filter（自带 checkable），选中态用颜色选择器表现 ——
          若像 SceneChip 那样把 chipBackgroundColor 写死成常量，勾选就完全没有视觉反馈了。 -->
-    <style name="Widget.ZhimeiCamera.RatioChip" parent="Widget.Material3.Chip.Filter">
+    <style name="Widget.ZhimeiCamera.ToggleChip" parent="Widget.Material3.Chip.Filter">
         <item name="chipBackgroundColor">@color/selector_ratio_chip_bg</item>
         <item name="android:textColor">@color/selector_ratio_chip_text</item>
         <item name="chipStrokeWidth">0dp</item>

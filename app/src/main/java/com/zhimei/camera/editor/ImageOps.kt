@@ -70,6 +70,19 @@ object ImageOps {
     }
 
     /**
+     * 等比缩放到"最长边不超过 [maxSize]"。
+     *
+     * @return 缩放后的位图；**本来就不超限时原样返回入参**（调用方别无条件回收）
+     */
+    fun scaleTo(src: Bitmap, maxSize: Int): Bitmap {
+        val size = EditorGeometry.scaledSize(src.width, src.height, maxSize)
+        if (size[0] == src.width && size[1] == src.height) return src
+        return timedTransform(src, "缩放→最长边$maxSize") {
+            Bitmap.createScaledBitmap(it, size[0], size[1], true)
+        }
+    }
+
+    /**
      * 回收 [bitmap]，但满足下列任一条时**跳过**：
      * - 为 null 或已回收；
      * - 与 [keep] 是同一个对象（还被人用着）。

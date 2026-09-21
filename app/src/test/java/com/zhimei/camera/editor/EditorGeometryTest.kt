@@ -485,4 +485,82 @@ class EditorGeometryTest {
             EditorGeometry.flipBoxHorizontal(CropBox(0.1f, 0.2f, 0.6f, 0.8f))
         )
     }
+
+    // ===================== 等比缩放尺寸（拖动实时预览用） =====================
+
+    @Test
+    fun `缩放_本来就不超限时原样返回`() {
+        assertEquals(
+            intArrayOf(1280, 960).toList(),
+            EditorGeometry.scaledSize(1280, 960, 2048).toList()
+        )
+        // 刚好等于上限也不缩放
+        assertEquals(
+            intArrayOf(720, 540).toList(),
+            EditorGeometry.scaledSize(720, 540, 720).toList()
+        )
+    }
+
+    @Test
+    fun `缩放_超过上限时最长边压到上限`() {
+        val size = EditorGeometry.scaledSize(2048, 1536, 720)
+        assertEquals("最长边应等于上限: ${size.toList()}", 720, size[0])
+        assertEquals("短边应等比缩放: ${size.toList()}", 540, size[1])
+    }
+
+    @Test
+    fun `缩放_竖图按高度压`() {
+        val size = EditorGeometry.scaledSize(1536, 2048, 720)
+        assertEquals("短边应等比缩放: ${size.toList()}", 540, size[0])
+        assertEquals("最长边应等于上限: ${size.toList()}", 720, size[1])
+    }
+
+    @Test
+    fun `缩放_宽高比基本不变`() {
+        val cases = listOf(
+            Triple(4000, 3000, 720),
+            Triple(3000, 4000, 720),
+            Triple(2048, 1536, 1080),
+            Triple(10000, 500, 512)
+        )
+        for ((w, h, max) in cases) {
+            val size = EditorGeometry.scaledSize(w, h, max)
+            val before = w.toFloat() / h
+            val after = size[0].toFloat() / size[1]
+            // ★ 用**相对**误差：极扁的图短边四舍五入到 1 像素时，绝对误差看着大，比例上其实没事
+            val relative = Math.abs(before - after) / before
+            assertTrue(
+                "$w x $h → ${size.toList()} 比例漂了 ($before → $after, 相对 ${relative})",
+                relative < 0.03f
+            )
+            assertTrue("$w x $h → ${size.toList()} 超限", maxOf(size[0], size[1]) <= max)
+        }
+    }
+
+    @Test
+    fun `缩放_上限非正表示不缩放`() {
+        assertEquals(intArrayOf(1000, 500).toList(), EditorGeometry.scaledSize(1000, 500, 0).toList())
+        assertEquals(intArrayOf(1000, 500).toList(), EditorGeometry.scaledSize(1000, 500, -7).toList())
+    }
+
+    @Test
+    fun `缩放_尺寸非法返回全零`() {
+        assertEquals(intArrayOf(0, 0).toList(), EditorGeometry.scaledSize(0, 500, 720).toList())
+        assertEquals(intArrayOf(0, 0).toList(), EditorGeometry.scaledSize(500, -1, 720).toList())
+    }
+
+    @Test
+    fun `缩放_极扁的图也至少1像素`() {
+        // createScaledBitmap 传 0 会直接抛异常
+        val size = EditorGeometry.scaledSize(10000, 3, 512)
+        assertTrue("宽应 ≥1，实际 ${size[0]}", size[0] >= 1)
+        assertTrue("高应 ≥1，实际 ${size[1]}", size[1] >= 1)
+    }
+
+    @Test
+    fun `缩放_四千万像素大图不会算爆`() {
+        val size = EditorGeometry.scaledSize(8000, 6000, 720)
+        assertEquals(720, size[0])
+        assertEquals(540, size[1])
+    }
 }

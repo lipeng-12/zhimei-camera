@@ -75,7 +75,18 @@
     <string name="editor_saving">正在保存…</string>
     <string name="editor_saved">已另存为新图，原片未改动</string>
     <string name="editor_save_failed">保存失败</string>
-    <string name="editor_hint_geometry">点「裁剪」拖四角选范围 · 左转/右转/翻转即时生效 · 保存不覆盖原片</string>
+    <string name="editor_hint_geometry">点「裁剪」拖四角选范围 · 「调节」调明暗色彩 · 「滤镜」选风格 · 保存不覆盖原片</string>
+
+    <!-- 拍后编辑页 · 参数与滤镜（M6-03） -->
+    <string name="editor_adjust">调节</string>
+    <string name="editor_filter">滤镜</string>
+    <string name="editor_adjust_hint">向左减弱 · 向右增强</string>
+    <string name="editor_reset">重置</string>
+    <string name="editor_brightness">亮度</string>
+    <string name="editor_contrast">对比度</string>
+    <string name="editor_saturation">饱和度</string>
+    <string name="editor_sharpness">锐度</string>
+    <string name="editor_adjust_reset_done">已重置调节项</string>
 
     <!-- 拍后编辑页 · 几何编辑（M6-02） -->
     <string name="editor_rotate_left">左转</string>

@@ -1,11 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  拍后编辑页（M6-01 骨架 → M6-02 加几何编辑）。
-  三块区域：
+  拍后编辑页（M6-01 骨架 → M6-02 几何编辑 → M6-03 参数与滤镜）。
+  四块区域：
     ① 顶栏：返回 / 保存副本（保存永远是"另存新图"，不覆盖原片）
-    ② 图片区：图片 + 裁剪遮罩层（默认隐藏，点「裁剪」才出现）
-    ③ 底部：常规态显示工具栏（左转/右转/翻转/裁剪）；裁剪态换成"比例选择 + 取消/完成"
-  M6-03 会再加参数与滤镜滑杆。
+    ② 图片区：图片 + 裁剪遮罩层（默认隐藏）
+    ③ 面板区：调节（亮度/对比度/饱和度/锐度）｜滤镜（预设 + 强度）｜裁剪（比例 + 取消/完成）
+              —— 三者互斥显示，由底部「裁剪/调节/滤镜」模式 chip 控制
+    ④ 底部：模式行 + 几何快捷操作行（左转/右转/翻转）
 -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
@@ -86,7 +87,7 @@
             android:indeterminateTint="@color/white" />
     </FrameLayout>
 
-    <!-- 提示行（当前阶段说明 / 处理中 / 加载失败提示） -->
+    <!-- 提示行（当前阶段说明 / 处理中 / 裁剪尺寸 / 加载失败提示） -->
     <TextView
         android:id="@+id/tvEditorHint"
         android:layout_width="match_parent"
@@ -99,9 +100,405 @@
         android:textColor="@color/white_70"
         android:textSize="12sp" />
 
-    <!-- 工具栏（常规态） -->
+    <!-- ===== 调节面板（M6-03） ===== -->
     <LinearLayout
-        android:id="@+id/toolBar"
+        android:id="@+id/adjustPanel"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:background="@color/white_30"
+        android:paddingStart="10dp"
+        android:paddingEnd="10dp"
+        android:paddingTop="4dp"
+        android:paddingBottom="6dp"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/editor_adjust_hint"
+                android:textColor="@color/white_70"
+                android:textSize="11sp" />
+
+            <View
+                android:layout_width="0dp"
+                android:layout_height="0dp"
+                android:layout_weight="1" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnResetAdjust"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minWidth="0dp"
+                android:paddingStart="10dp"
+                android:paddingEnd="10dp"
+                android:text="@string/editor_reset"
+                android:textColor="@color/white"
+                android:textSize="12sp" />
+        </LinearLayout>
+
+        <!-- 亮度 -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
+
+            <TextView
+                android:layout_width="46dp"
+                android:layout_height="wrap_content"
+                android:text="@string/editor_brightness"
+                android:textColor="@color/white"
+                android:textSize="12sp" />
+
+            <com.google.android.material.slider.Slider
+                android:id="@+id/sliderBrightness"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:valueFrom="-20"
+                android:valueTo="20"
+                android:stepSize="1"
+                android:value="0"
+                app:thumbColor="@color/white"
+                app:trackColorActive="@color/white"
+                app:trackColorInactive="@color/white_30"
+                app:labelBehavior="gone" />
+
+            <TextView
+                android:id="@+id/tvBrightness"
+                android:layout_width="34dp"
+                android:layout_height="wrap_content"
+                android:gravity="end"
+                android:textColor="@color/white"
+                android:textSize="12sp"
+                tools:text="0" />
+        </LinearLayout>
+
+        <!-- 对比度 -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
+
+            <TextView
+                android:layout_width="46dp"
+                android:layout_height="wrap_content"
+                android:text="@string/editor_contrast"
+                android:textColor="@color/white"
+                android:textSize="12sp" />
+
+            <com.google.android.material.slider.Slider
+                android:id="@+id/sliderContrast"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:valueFrom="-20"
+                android:valueTo="20"
+                android:stepSize="1"
+                android:value="0"
+                app:thumbColor="@color/white"
+                app:trackColorActive="@color/white"
+                app:trackColorInactive="@color/white_30"
+                app:labelBehavior="gone" />
+
+            <TextView
+                android:id="@+id/tvContrast"
+                android:layout_width="34dp"
+                android:layout_height="wrap_content"
+                android:gravity="end"
+                android:textColor="@color/white"
+                android:textSize="12sp"
+                tools:text="0" />
+        </LinearLayout>
+
+        <!-- 饱和度 -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
+
+            <TextView
+                android:layout_width="46dp"
+                android:layout_height="wrap_content"
+                android:text="@string/editor_saturation"
+                android:textColor="@color/white"
+                android:textSize="12sp" />
+
+            <com.google.android.material.slider.Slider
+                android:id="@+id/sliderSaturation"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:valueFrom="-20"
+                android:valueTo="20"
+                android:stepSize="1"
+                android:value="0"
+                app:thumbColor="@color/white"
+                app:trackColorActive="@color/white"
+                app:trackColorInactive="@color/white_30"
+                app:labelBehavior="gone" />
+
+            <TextView
+                android:id="@+id/tvSaturation"
+                android:layout_width="34dp"
+                android:layout_height="wrap_content"
+                android:gravity="end"
+                android:textColor="@color/white"
+                android:textSize="12sp"
+                tools:text="0" />
+        </LinearLayout>
+
+        <!-- 锐度 -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
+
+            <TextView
+                android:layout_width="46dp"
+                android:layout_height="wrap_content"
+                android:text="@string/editor_sharpness"
+                android:textColor="@color/white"
+                android:textSize="12sp" />
+
+            <com.google.android.material.slider.Slider
+                android:id="@+id/sliderSharpness"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:valueFrom="-20"
+                android:valueTo="20"
+                android:stepSize="1"
+                android:value="0"
+                app:thumbColor="@color/white"
+                app:trackColorActive="@color/white"
+                app:trackColorInactive="@color/white_30"
+                app:labelBehavior="gone" />
+
+            <TextView
+                android:id="@+id/tvSharpness"
+                android:layout_width="34dp"
+                android:layout_height="wrap_content"
+                android:gravity="end"
+                android:textColor="@color/white"
+                android:textSize="12sp"
+                tools:text="0" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <!-- ===== 滤镜面板（M6-03） ===== -->
+    <LinearLayout
+        android:id="@+id/filterPanel"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:background="@color/white_30"
+        android:padding="8dp"
+        android:visibility="gone">
+
+        <HorizontalScrollView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:scrollbars="none">
+
+            <LinearLayout
+                android:id="@+id/filterChips"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal" />
+        </HorizontalScrollView>
+
+        <!-- 滤镜强度：仅选中非「原图」时显示 —— 原图没有强度可调 -->
+        <LinearLayout
+            android:id="@+id/filterIntensityRow"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:orientation="horizontal"
+            android:gravity="center_vertical"
+            android:visibility="gone">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/filter_intensity"
+                android:textColor="@color/white"
+                android:textSize="11sp" />
+
+            <com.google.android.material.slider.Slider
+                android:id="@+id/sliderFilterIntensity"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:valueFrom="0"
+                android:valueTo="100"
+                android:stepSize="1"
+                android:value="100"
+                app:thumbColor="@color/white"
+                app:trackColorActive="@color/white"
+                app:trackColorInactive="@color/white_30"
+                app:labelBehavior="gone" />
+
+            <TextView
+                android:id="@+id/tvFilterIntensity"
+                android:layout_width="38dp"
+                android:layout_height="wrap_content"
+                android:gravity="end"
+                android:textColor="@color/white"
+                android:textSize="11sp"
+                tools:text="100%" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <!-- ===== 裁剪栏（M6-02）：比例选择 + 取消/完成 ===== -->
+    <LinearLayout
+        android:id="@+id/cropBar"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:background="@color/white_30"
+        android:padding="8dp"
+        android:visibility="gone">
+
+        <HorizontalScrollView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:scrollbars="none">
+
+            <com.google.android.material.chip.ChipGroup
+                android:id="@+id/ratioChips"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                app:singleLine="true"
+                app:singleSelection="true"
+                app:selectionRequired="true">
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chipRatioFree"
+                    style="@style/Widget.ZhimeiCamera.ToggleChip"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:checkable="true"
+                    android:text="@string/editor_ratio_free" />
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chipRatioSquare"
+                    style="@style/Widget.ZhimeiCamera.ToggleChip"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:checkable="true"
+                    android:text="@string/editor_ratio_square" />
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chipRatio4x3"
+                    style="@style/Widget.ZhimeiCamera.ToggleChip"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:checkable="true"
+                    android:text="@string/editor_ratio_4_3" />
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chipRatio3x4"
+                    style="@style/Widget.ZhimeiCamera.ToggleChip"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:checkable="true"
+                    android:text="@string/editor_ratio_3_4" />
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chipRatio16x9"
+                    style="@style/Widget.ZhimeiCamera.ToggleChip"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:checkable="true"
+                    android:text="@string/editor_ratio_16_9" />
+            </com.google.android.material.chip.ChipGroup>
+        </HorizontalScrollView>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnCropCancel"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/editor_crop_cancel"
+                android:textColor="@color/white"
+                app:strokeColor="@color/white_50" />
+
+            <View
+                android:layout_width="0dp"
+                android:layout_height="0dp"
+                android:layout_weight="1" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnCropConfirm"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/editor_crop_confirm"
+                android:textColor="@color/black"
+                app:backgroundTint="@color/white" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <!-- ===== 模式行：裁剪 / 调节 / 滤镜（互斥，再点一下收起） ===== -->
+    <com.google.android.material.chip.ChipGroup
+        android:id="@+id/modeChips"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:paddingStart="8dp"
+        android:paddingEnd="8dp"
+        android:paddingTop="2dp"
+        app:singleLine="true"
+        app:singleSelection="true"
+        app:selectionRequired="false">
+
+        <com.google.android.material.chip.Chip
+            android:id="@+id/chipModeCrop"
+            style="@style/Widget.ZhimeiCamera.ToggleChip"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:checkable="true"
+            android:text="@string/editor_crop" />
+
+        <com.google.android.material.chip.Chip
+            android:id="@+id/chipModeAdjust"
+            style="@style/Widget.ZhimeiCamera.ToggleChip"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:checkable="true"
+            android:text="@string/editor_adjust" />
+
+        <com.google.android.material.chip.Chip
+            android:id="@+id/chipModeFilter"
+            style="@style/Widget.ZhimeiCamera.ToggleChip"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:checkable="true"
+            android:text="@string/editor_filter" />
+    </com.google.android.material.chip.ChipGroup>
+
+    <!-- ===== 几何快捷操作行（裁剪模式下隐藏，让位给比例与确认按钮） ===== -->
+    <LinearLayout
+        android:id="@+id/geometryRow"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="horizontal"
@@ -160,118 +557,5 @@
             app:iconPadding="2dp"
             app:iconSize="22dp"
             app:iconTint="@color/white" />
-
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/btnCrop"
-            style="@style/Widget.Material3.Button.TextButton"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:insetTop="0dp"
-            android:insetBottom="0dp"
-            android:text="@string/editor_crop"
-            android:textColor="@color/white"
-            android:textSize="11sp"
-            app:icon="@drawable/ic_crop"
-            app:iconGravity="textTop"
-            app:iconPadding="2dp"
-            app:iconSize="22dp"
-            app:iconTint="@color/white" />
-    </LinearLayout>
-
-    <!-- 裁剪栏（裁剪态）：比例选择 + 取消/完成 -->
-    <LinearLayout
-        android:id="@+id/cropBar"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:orientation="vertical"
-        android:background="@color/white_30"
-        android:padding="8dp"
-        android:visibility="gone">
-
-        <HorizontalScrollView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:scrollbars="none">
-
-            <com.google.android.material.chip.ChipGroup
-                android:id="@+id/ratioChips"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                app:singleLine="true"
-                app:singleSelection="true"
-                app:selectionRequired="true">
-
-                <com.google.android.material.chip.Chip
-                    android:id="@+id/chipRatioFree"
-                    style="@style/Widget.ZhimeiCamera.RatioChip"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:checkable="true"
-                    android:text="@string/editor_ratio_free" />
-
-                <com.google.android.material.chip.Chip
-                    android:id="@+id/chipRatioSquare"
-                    style="@style/Widget.ZhimeiCamera.RatioChip"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:checkable="true"
-                    android:text="@string/editor_ratio_square" />
-
-                <com.google.android.material.chip.Chip
-                    android:id="@+id/chipRatio4x3"
-                    style="@style/Widget.ZhimeiCamera.RatioChip"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:checkable="true"
-                    android:text="@string/editor_ratio_4_3" />
-
-                <com.google.android.material.chip.Chip
-                    android:id="@+id/chipRatio3x4"
-                    style="@style/Widget.ZhimeiCamera.RatioChip"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:checkable="true"
-                    android:text="@string/editor_ratio_3_4" />
-
-                <com.google.android.material.chip.Chip
-                    android:id="@+id/chipRatio16x9"
-                    style="@style/Widget.ZhimeiCamera.RatioChip"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:checkable="true"
-                    android:text="@string/editor_ratio_16_9" />
-            </com.google.android.material.chip.ChipGroup>
-        </HorizontalScrollView>
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:orientation="horizontal"
-            android:gravity="center_vertical">
-
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btnCropCancel"
-                style="@style/Widget.Material3.Button.OutlinedButton"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="@string/editor_crop_cancel"
-                android:textColor="@color/white"
-                app:strokeColor="@color/white_50" />
-
-            <View
-                android:layout_width="0dp"
-                android:layout_height="0dp"
-                android:layout_weight="1" />
-
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btnCropConfirm"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="@string/editor_crop_confirm"
-                android:textColor="@color/black"
-                app:backgroundTint="@color/white" />
-        </LinearLayout>
     </LinearLayout>
 </LinearLayout>
