@@ -46,6 +46,16 @@
             </intent-filter>
         </activity>
 
+        <!--
+            拍后编辑页（M6-01）。
+            exported=false：只由本应用的主界面启动，不对外暴露（避免被第三方 App 拉起）。
+        -->
+        <activity
+            android:name=".editor.EditorActivity"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:theme="@style/Theme.ZhimeiCamera" />
+
         <!-- 照片存储Provider -->
         <provider
             android:name="androidx.core.content.FileProvider"

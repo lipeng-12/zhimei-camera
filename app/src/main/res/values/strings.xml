@@ -65,6 +65,18 @@
     <string name="auto_capture_on">自动拍摄：开</string>
     <string name="auto_capture_counting">构图就绪 · %d 秒后自动拍</string>
 
+    <!-- 拍后编辑页（M6） -->
+    <string name="editor_title">编辑</string>
+    <string name="editor_back">返回</string>
+    <string name="editor_save_copy">保存副本</string>
+    <string name="editor_image_desc">待编辑的图片</string>
+    <string name="editor_loading">正在载入图片…</string>
+    <string name="editor_load_failed">无法打开这张照片</string>
+    <string name="editor_saving">正在保存…</string>
+    <string name="editor_saved">已另存为新图，原片未改动</string>
+    <string name="editor_save_failed">保存失败</string>
+    <string name="editor_hint_skeleton">编辑页骨架：裁剪 / 旋转 / 参数 / 滤镜将在后续加入</string>
+
     <!-- 提示信息 -->
     <string name="photo_saved">照片已保存</string>
     <string name="error_camera">相机错误</string>

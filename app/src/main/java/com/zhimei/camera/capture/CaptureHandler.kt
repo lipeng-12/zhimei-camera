@@ -1,14 +1,10 @@
 package com.zhimei.camera.capture
 
-import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.net.Uri
-import android.os.Build
-import android.os.Environment
 import android.os.SystemClock
-import android.provider.MediaStore
 import android.util.Log
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
@@ -19,13 +15,10 @@ import com.zhimei.camera.camera.FrameConverter
 import com.zhimei.camera.filter.FilterProcessor
 import com.zhimei.camera.filter.LutApplier
 import com.zhimei.camera.filter.LutSampler
+import com.zhimei.camera.image.ImageIo
 import com.zhimei.camera.params.ImageAdjuster
 import com.zhimei.camera.params.ParameterManager
 import com.zhimei.camera.timer.TimerManager
-import java.io.OutputStream
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -305,60 +298,21 @@ class CaptureHandler(
         )
     }
 
+    /**
+     * 把成片保存到相册。
+     *
+     * M6-01 起改为调用 `image/ImageIo` 的**全项目唯一实现** —— 编辑页"另存为新图"也用同一套，
+     * 避免 MediaStore 的 `IS_PENDING` / 相对路径等细节两处分叉（分叉的典型后果：
+     * 一处忘了清 IS_PENDING，保存的图在别的 App 里永远读不到）。
+     */
     private fun saveBitmapToGallery(bitmap: Bitmap) {
-        val saveStartedAt = SystemClock.elapsedRealtime()
-        try {
-            val fileName = "ZM_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())}.jpg"
-            Log.d(
-                TAG,
-                "开始保存照片: $fileName (${bitmap.width}x${bitmap.height}, " +
-                        "${bitmap.byteCount / 1024}KB, recycled=${bitmap.isRecycled})"
-            )
-
-            val contentValues = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
-                put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/ZhimeiCamera")
-                    put(MediaStore.Images.Media.IS_PENDING, 1)
-                }
-            }
-
-            val resolver = context.contentResolver
-            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, contentValues)
-            Log.d(TAG, "MediaStore URI: $uri")
-
-            if (uri != null) {
-                // 回报已保存照片的 URI（供相册"查看最近一张"使用），主线程派发
-                postToMain { onPhotoSaved(uri) }
-
-                val outputStream: OutputStream? = resolver.openOutputStream(uri)
-                if (outputStream == null) {
-                    Log.e(TAG, "打开 MediaStore 输出流失败，照片未写入: $uri")
-                } else {
-                    outputStream.use { bitmap.compress(Bitmap.CompressFormat.JPEG, 95, it) }
-                    Log.d(
-                        TAG,
-                        "JPEG 压缩并写入成功: $fileName, " +
-                                "耗时=${SystemClock.elapsedRealtime() - saveStartedAt}ms"
-                    )
-                }
-
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    contentValues.clear()
-                    contentValues.put(MediaStore.Images.Media.IS_PENDING, 0)
-                    val updatedRows = resolver.update(uri, contentValues, null, null)
-                    Log.d(TAG, "清除 IS_PENDING: 影响行数=$updatedRows")
-                }
-                Log.i(TAG, "照片已保存到相册: $uri (总耗时=${SystemClock.elapsedRealtime() - saveStartedAt}ms)")
-                postToMain { onToast("照片已保存到相册") }
-            } else {
-                Log.e(TAG, "MediaStore URI 为空，无法创建照片文件")
-                postToMain { onToast("保存失败：无法创建文件") }
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "保存照片失败（已耗时=${SystemClock.elapsedRealtime() - saveStartedAt}ms）", e)
-            postToMain { onToast("保存失败: ${e.message}") }
+        val uri = ImageIo.saveToGallery(context, bitmap, ImageIo.PREFIX_CAPTURE)
+        if (uri != null) {
+            // 回报已保存照片的 URI（供相册"查看最近一张"使用），主线程派发
+            postToMain { onPhotoSaved(uri) }
+            postToMain { onToast("照片已保存到相册") }
+        } else {
+            postToMain { onToast("保存失败") }
         }
     }
 

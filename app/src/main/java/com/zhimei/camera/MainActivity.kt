@@ -7,7 +7,6 @@ import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
-import android.provider.MediaStore
 import android.util.Log
 import android.view.View
 import android.widget.SeekBar
@@ -50,9 +49,11 @@ import com.zhimei.camera.capture.CaptureSnapshot
 import com.zhimei.camera.databinding.ActivityMainBinding
 import com.zhimei.camera.debug.PerfMonitor
 import com.zhimei.camera.debug.PerfOverlay
+import com.zhimei.camera.editor.EditorActivity
 import com.zhimei.camera.filter.FilterProcessor
 import com.zhimei.camera.filter.LutPresets
 import com.zhimei.camera.filter.gl.GlFilterPipeline
+import com.zhimei.camera.image.ImageIo
 import com.zhimei.camera.params.ParameterManager
 import com.zhimei.camera.settings.Settings
 import com.zhimei.camera.settings.SettingsStore
@@ -1208,49 +1209,30 @@ class MainActivity : AppCompatActivity() {
     // 2026-09-20（M1-07 第 2 步）：Bitmap.transform 随拍照管线一并搬进 CaptureHandler。
     // 本类不再持有任何图像转换 / 位图处理的实现。
 
+    /**
+     * 相册入口 → 进入**拍后编辑页**（M6-01）。
+     *
+     * 之前是交给系统看图器打开（`ACTION_VIEW`）；M6 起改为进自己的编辑页，
+     * 用户能直接对刚拍的照片做轻修，且保存时**另存为新图、原片不动**。
+     *
+     * 取图优先级：本次会话刚拍的 → 相册里最新的一张。
+     */
     private fun openLastPhoto() {
-        Log.d(TAG, "打开相册: lastPhotoUri=$lastPhotoUri")
+        Log.d(TAG, "打开编辑页: lastPhotoUri=$lastPhotoUri")
         try {
-            // 如果有最后一张照片的URI，直接打开
-            if (lastPhotoUri != null) {
-                val intent = android.content.Intent(android.content.Intent.ACTION_VIEW)
-                intent.setDataAndType(lastPhotoUri, "image/jpeg")
-                intent.addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                startActivity(intent)
-                Log.d(TAG, "直接打开本次会话最近拍摄的照片: $lastPhotoUri")
+            val uri = lastPhotoUri ?: ImageIo.queryLatestPhoto(this)?.also {
+                lastPhotoUri = it
+                Log.d(TAG, "从 MediaStore 找回最近一张照片: $it")
+            }
+            if (uri == null) {
+                Log.i(TAG, "相册无照片可编辑（${ImageIo.ALBUM_SUBDIR} 目录为空）")
+                Toast.makeText(this, "还没有拍摄照片", Toast.LENGTH_SHORT).show()
                 return
             }
-
-            // 如果没有保存的URI，查询最新的照片
-            val projection = arrayOf(MediaStore.Images.Media._ID)
-            val sortOrder = "${MediaStore.Images.Media.DATE_ADDED} DESC"
-            val cursor = contentResolver.query(
-                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                projection,
-                "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?",
-                arrayOf("%ZhimeiCamera%"),
-                sortOrder
-            )
-
-            cursor?.use {
-                if (it.moveToFirst()) {
-                    val id = it.getLong(it.getColumnIndexOrThrow(MediaStore.Images.Media._ID))
-                    val uri = android.content.ContentUris.withAppendedId(
-                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id
-                    )
-                    lastPhotoUri = uri
-                    val intent = android.content.Intent(android.content.Intent.ACTION_VIEW)
-                    intent.setDataAndType(uri, "image/jpeg")
-                    intent.addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    startActivity(intent)
-                    Log.d(TAG, "从 MediaStore 找回最近一张照片: $uri")
-                } else {
-                    Log.i(TAG, "相册查询无结果: ZhimeiCamera 目录下暂无照片 (cursor 为空或结果集为空)")
-                    Toast.makeText(this, "还没有拍摄照片", Toast.LENGTH_SHORT).show()
-                }
-            }
+            startActivity(EditorActivity.intent(this, uri))
+            Log.d(TAG, "已进入编辑页: $uri")
         } catch (e: Exception) {
-            Log.e(TAG, "打开照片失败 (目标=$lastPhotoUri)", e)
+            Log.e(TAG, "打开编辑页失败 (目标=$lastPhotoUri)", e)
             Toast.makeText(this, "无法打开照片", Toast.LENGTH_SHORT).show()
         }
     }
