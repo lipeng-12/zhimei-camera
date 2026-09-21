@@ -2,7 +2,6 @@ package com.zhimei.camera.capture
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.Rect
 import android.net.Uri
 import android.os.SystemClock
 import android.util.Log
@@ -197,12 +196,11 @@ class CaptureHandler(
                             if (snapshot.beautyEnabled && snapshot.beautySettings.isEnabled) {
                                 val beautyStartedAt = SystemClock.elapsedRealtime()
                                 bitmap = bitmap.transform {
-                                    beautyProcessor.applyBeauty(it, snapshot.beautySettings, snapshot.lastFaceBounds)
+                                    beautyProcessor.applyBeauty(it, snapshot.beautySettings)
                                 }
                                 Log.d(
                                     TAG,
                                     "① 美颜完成: ${beautyProcessor.getSettingsDescription(snapshot.beautySettings)}, " +
-                                            "faceBounds=${snapshot.lastFaceBounds ?: "全图"}, " +
                                             "耗时=${SystemClock.elapsedRealtime() - beautyStartedAt}ms"
                                 )
                             } else {
@@ -368,7 +366,6 @@ class CaptureHandler(
 data class CaptureSnapshot(
     val beautyEnabled: Boolean,
     val beautySettings: BeautyProcessor.BeautySettings,
-    val lastFaceBounds: Rect?,
     val filter: FilterProcessor.FilterType,
     /** 滤镜强度 0~1（M5-03）：与预览用同一个值，保证"所见即所得" */
     val filterIntensity: Float,

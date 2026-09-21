@@ -3,7 +3,6 @@ package com.zhimei.camera
 import android.Manifest
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
-import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
@@ -193,7 +192,6 @@ class MainActivity : AppCompatActivity() {
     // 美颜
     private val beautyProcessor = BeautyProcessor()
     private var beautySettings = BeautyProcessor.BeautySettings()
-    private var lastFaceBounds: Rect? = null
     private var isBeautyEnabled = false
 
     /**
@@ -1068,7 +1066,6 @@ class MainActivity : AppCompatActivity() {
         return CaptureSnapshot(
             beautyEnabled = isBeautyEnabled,
             beautySettings = beautySettings,
-            lastFaceBounds = lastFaceBounds,
             filter = currentFilter,
             filterIntensity = currentFilterIntensity,   // M5-03：与预览同一个强度，保证所见即所得
             // M5-04：把该风格的 LUT 带进快照，拍照线程据此把风格烘焙进成片。
