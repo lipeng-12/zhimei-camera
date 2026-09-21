@@ -10,8 +10,14 @@ import java.io.Closeable
 /**
  * 主体检测器（M2-02）。
  *
- * 用 MediaPipe **Selfie Segmenter**（已入模型，244KB）输出人像前景掩码，
+ * 用 MediaPipe **Selfie Segmenter** 输出人像前景掩码，
  * 从掩码中**反推主体包围框**，并做时间维度的指数平滑，避免框抖。
+ *
+ * ## ★ 模型已换（M6-06 真机首跑后）
+ * 旧 `selfie_segmenter.tflite`（244KB）带了 MediaPipe 自定义算子 `Convolution2DTransposeBias`，
+ * 标准 TFLite 解释器（无论 CPU 还是 GPU 委托）都无法加载 → 首次真机暴露，主体检测一直是死路径。
+ * 现换成 MediaPipe 官方的 **selfie_multiclass_256x256**（15.6MB，纯标准算子），
+ * 输出 6 类（背景/头发/身体皮肤/面部皮肤/衣物/其它），前景 = 1 − 背景，见 [toForegroundMask]。
  *
  * ## 为什么是 Selfie Segmenter 而不是通用显著性模型
  * 项目模型清单（`docs/模型清单.md`）已决策：Selfie Segmenter 是"显著性/主体检测"
@@ -128,6 +134,25 @@ class SubjectDetector(context: Context) : Closeable {
                 bottom = p.bottom * b + current.bottom * a
             )
         }
+
+        /**
+         * 把分割模型输出转成单通道「前景概率」掩码（0~1）。
+         *
+         * ★ selfie_multiclass（M6-06 换入，替代带 Convolution2DTransposeBias 自定义算子的旧模型）
+         * 输出 **6 类**：0=背景、1=头发、2=身体皮肤、3=面部皮肤、4=衣物、5=其它。
+         * softmax 下「前景」= 1 − 背景概率（第 0 通道）。旧单通道模型则原样返回。
+         *
+         * @return 单通道前景掩码（长度 = w×h）；入参非法返回 null
+         */
+        fun toForegroundMask(mask: FloatArray, w: Int, h: Int, channels: Int): FloatArray? {
+            if (w <= 0 || h <= 0 || channels <= 0 || mask.size < w * h * channels) return null
+            if (channels == 1) return mask // 单通道（旧模型）直接复用，不额外分配
+            val fg = FloatArray(w * h)
+            for (i in fg.indices) {
+                fg[i] = 1f - mask[i * channels] // 第 0 通道是背景概率
+            }
+            return fg
+        }
     }
 
     /** 推理器。模型缺失/加载失败时为 null，此时 [detect] 恒返回 null（功能降级不崩溃）。 */
@@ -168,7 +193,13 @@ class SubjectDetector(context: Context) : Closeable {
             return null
         }
         val spec = r.outputSpec
-        val box = maskToBox(output, spec.imageWidth, spec.imageHeight, spec.channels, MASK_THRESHOLD)
+        // 多类分割（6 类）先转成单通道前景，再反推主体框（旧模型单通道则直接复用）
+        val foreground = toForegroundMask(output, spec.imageWidth, spec.imageHeight, spec.channels)
+        if (foreground == null) {
+            Log.w(TAG, "主体掩码尺寸非法（w=${spec.imageWidth} h=${spec.imageHeight} ch=${spec.channels}）")
+            return null
+        }
+        val box = maskToBox(foreground, spec.imageWidth, spec.imageHeight, 1, MASK_THRESHOLD)
         if (box == null) {
             Log.v(TAG, "掩码中未发现足够前景像素（阈值=${MASK_THRESHOLD}），本帧无主体")
             return null

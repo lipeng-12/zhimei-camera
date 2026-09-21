@@ -4,6 +4,7 @@ import com.zhimei.camera.ai.composition.GeometryRules.SubjectBox
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -149,5 +150,47 @@ class SubjectDetectorTest {
         val current = SubjectBox(0.3f, 0.3f, 0.7f, 0.7f)
         val result = SubjectDetector.smoothBox(prev, current, -1f) // 越界 → 收敛到 0
         assertEquals(prev, result)
+    }
+
+    // ===== 多类分割 → 前景掩码（M6-06 换模型新增） =====
+
+    @Test
+    fun `前景掩码_6类取背景的补`() {
+        val w = 4
+        val h = 4
+        val ch = 6
+        val mask = FloatArray(w * h * ch) { 0.0f }
+        // 第 0 通道（背景）填 0.2 → 前景应为 1 - 0.2 = 0.8
+        for (i in 0 until w * h) mask[i * ch] = 0.2f
+        val fg = SubjectDetector.toForegroundMask(mask, w, h, ch)
+        assertNotNull(fg)
+        assertEquals(w * h, fg!!.size)
+        for (v in fg) assertEquals(0.8f, v, 1e-6f)
+    }
+
+    @Test
+    fun `前景掩码_背景概率为1则前景为0`() {
+        val w = 2
+        val h = 2
+        val ch = 6
+        val mask = FloatArray(w * h * ch) { 0.0f }
+        for (i in 0 until w * h) mask[i * ch] = 1.0f // 全是背景
+        val fg = SubjectDetector.toForegroundMask(mask, w, h, ch)!!
+        for (v in fg) assertEquals(0.0f, v, 1e-6f)
+    }
+
+    @Test
+    fun `前景掩码_单通道原样复用同一对象`() {
+        val mask = FloatArray(16) { 0.5f }
+        val fg = SubjectDetector.toForegroundMask(mask, 4, 4, 1)
+        assertNotNull(fg)
+        assertTrue("单通道应直接复用原数组，避免无谓分配", fg === mask)
+    }
+
+    @Test
+    fun `前景掩码_非法入参返回null`() {
+        assertNull(SubjectDetector.toForegroundMask(FloatArray(10), 4, 4, 6)) // 长度不足
+        assertNull(SubjectDetector.toForegroundMask(FloatArray(16), 0, 4, 1)) // 宽为 0
+        assertNull(SubjectDetector.toForegroundMask(FloatArray(16), 4, 4, 0)) // 通道为 0
     }
 }
