@@ -95,7 +95,7 @@
     <string name="editor_flip_h">翻转</string>
     <string name="editor_crop">裁剪</string>
     <string name="editor_processing">正在处理…</string>
-    <string name="editor_crop_hint">拖动四角调整裁剪范围，选好比例后点「完成」</string>
+    <string name="editor_crop_hint">拖动四角调整范围 · 点「智能」自动框住主体</string>
     <string name="editor_crop_size">裁剪后约 %1$d × %2$d 像素</string>
     <string name="editor_crop_cancel">取消</string>
     <string name="editor_crop_confirm">完成</string>
@@ -105,6 +105,14 @@
     <string name="editor_ratio_3_4">3:4</string>
     <string name="editor_ratio_16_9">16:9</string>
     <string name="editor_export_low_res">原图过大，已按较低分辨率保存</string>
+
+    <!-- 拍后编辑页 · 智能裁剪（M6-06） -->
+    <string name="editor_smart">智能</string>
+    <string name="editor_smart_desc">智能裁剪</string>
+    <string name="editor_smart_detecting">正在识别主体…</string>
+    <string name="editor_smart_applied">已自动框住主体 · 可拖动微调</string>
+    <string name="editor_smart_manual">已按主体重新取框 · 可拖动微调</string>
+    <string name="editor_smart_none">智能未能取框，请手动拖动选范围</string>
 
     <!-- 提示信息 -->
     <string name="photo_saved">照片已保存</string>

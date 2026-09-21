@@ -15,6 +15,7 @@ import androidx.appcompat.app.AppCompatActivity
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.slider.Slider
 import com.zhimei.camera.R
+import com.zhimei.camera.ai.subject.SubjectDetector
 import com.zhimei.camera.databinding.ActivityEditorBinding
 import com.zhimei.camera.filter.FilterProcessor
 import com.zhimei.camera.image.ImageIo
@@ -25,11 +26,11 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToInt
 
 /**
- * 拍后编辑页（M6-01 骨架 → M6-02 几何编辑 → M6-03 参数与滤镜）。
+ * 拍后编辑页（M6-01 骨架 → M6-02 几何编辑 → M6-03 参数与滤镜 → M6-06 智能裁剪）。
  *
  * ## 定位（规格理念：手动为主 + 可选轻修）
  * 用户从主界面相册按钮点进来，**在副本上**做轻量修改，**绝不覆盖原片**。
- * 现支持：左转/右转 90°、水平翻转、裁剪（含比例锁定）、
+ * 现支持：左转/右转 90°、水平翻转、裁剪（含比例锁定 + 智能取框）、
  * 亮度/对比度/饱和度/锐度调节、9 种滤镜 + 强度。
  *
  * ## ★ 两条铁律
@@ -146,6 +147,34 @@ class EditorActivity : AppCompatActivity() {
      */
     private val renderTicket = AtomicInteger(0)
 
+    // ---- 智能裁剪（M6-06）----
+
+    /**
+     * 主体检测器，**懒创建**（首次用到才加载模型，不让"打开编辑页"白白付这份开销）。
+     * 检测线程独占使用，页面结束时释放。
+     */
+    private var subjectDetector: SubjectDetector? = null
+
+    /**
+     * 最近一次检出的主体框（归一化，相对 [orientedBitmap]）。
+     * ★ 与裁剪框一样：**旋转/翻转时必须跟着做同样的变换**，
+     * 否则底图转过了、主体框还停在旧坐标系，智能裁剪会框到别的地方去。
+     */
+    private var subjectBox: CropBox? = null
+
+    /** 检测是否在进行中（避免连点「智能」时重复跑模型）。 */
+    private var detectingSubject = false
+
+    /** 用户是否亲手调整过裁剪框。自动建议只在"用户还没动过"时才覆盖。 */
+    private var cropBoxTouched = false
+
+    /**
+     * 主体识别请求序号。与 [renderTicket] 同一套路：
+     * 底图一旦发生旋转/翻转（坐标系变了），在途的那次识别结果就必须作废 ——
+     * 否则它带着**旧坐标系**的主体框回来，会把刚同步好的主体框覆盖成错的。
+     */
+    private val detectTicket = AtomicInteger(0)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding = ActivityEditorBinding.inflate(layoutInflater)
@@ -182,7 +211,12 @@ class EditorActivity : AppCompatActivity() {
         }
 
         // 拖动裁剪框时只更新一行提示，不做任何重活 —— 这里手指每移动一下都会回调
-        binding.cropOverlay.onBoxChanged = { box -> showCropSize(box) }
+        binding.cropOverlay.onBoxChanged = { box ->
+            // 用户亲手拖过之后，自动建议就不再覆盖他的框（否则等于跟用户抢方向盘）
+            cropBoxTouched = true
+            showCropSize(box)
+        }
+        binding.btnSmartCrop.setOnClickListener { requestSmartCrop(auto = false) }
 
         setupAdjustPanel()
         setupFilterPanel()
@@ -229,6 +263,10 @@ class EditorActivity : AppCompatActivity() {
                 cropBox = CropBox.FULL
                 adjustments = EditAdjustments()
                 editFilter = EditFilter.NONE
+                // 换图后旧主体框失效（坐标系是相对底图的），在途识别也一并作废
+                subjectBox = null
+                cropBoxTouched = false
+                detectTicket.incrementAndGet()
                 clearBitmaps()
                 orientedBitmap = bitmap
                 displayDirty = true
@@ -405,13 +443,17 @@ class EditorActivity : AppCompatActivity() {
         }
         val nextOrientation = nextOrient(orientation)
         val nextCrop = rotateBox(cropBox)
+        // 底图要转了：在途的主体识别带的是旧坐标系，作废掉（回来时会被丢弃）
+        detectTicket.incrementAndGet()
         beginBusy(getString(R.string.editor_processing))
         val startedAt = SystemClock.elapsedRealtime()
 
         ioExecutor.execute {
             val newBase = applyBitmap(base)
             val elapsed = SystemClock.elapsedRealtime() - startedAt
-            runOnUiThread { commitGeometry(label, base, newBase, nextOrientation, nextCrop, elapsed) }
+            runOnUiThread {
+                commitGeometry(label, base, newBase, nextOrientation, nextCrop, rotateBox, elapsed)
+            }
         }
     }
 
@@ -422,6 +464,7 @@ class EditorActivity : AppCompatActivity() {
         newBase: Bitmap,
         newOrientation: Orientation,
         newCrop: CropBox,
+        mapBox: (CropBox) -> CropBox,
         elapsedMs: Long
     ) {
         if (isFinishing || isDestroyed) {
@@ -432,6 +475,8 @@ class EditorActivity : AppCompatActivity() {
         }
         orientation = newOrientation
         cropBox = newCrop
+        // ★ 主体框必须与底图、裁剪框一起转（第四样）—— 漏了这一样，智能裁剪会框到别处
+        subjectBox = subjectBox?.let { mapBox(it) }
         orientedBitmap = newBase
         displayDirty = true
         cropViewDirty = true
@@ -444,7 +489,7 @@ class EditorActivity : AppCompatActivity() {
         Log.i(
             TAG,
             "「$label」完成: 图 ${newBase.width}x${newBase.height}, 方向=$newOrientation, " +
-                    "裁剪框=$newCrop, 耗时=${elapsedMs}ms"
+                    "裁剪框=$newCrop, 主体框=${subjectBox ?: "无"}, 耗时=${elapsedMs}ms"
         )
         // busy 保持到这次渲染结束 —— 中间不能让用户再发一个几何操作
         requestRender(
@@ -464,12 +509,19 @@ class EditorActivity : AppCompatActivity() {
             return
         }
         cropMode = true
+        // 新的一轮裁剪：用户还没动过框，自动建议可以覆盖
+        cropBoxTouched = false
         binding.cropOverlay.setImageSize(base.width, base.height)
         binding.cropOverlay.aspectRatio = null
         binding.cropOverlay.cropBox = cropBox
         binding.cropOverlay.visibility = View.VISIBLE
         binding.ratioChips.check(R.id.chipRatioFree)
         Log.i(TAG, "进入裁剪模式: 图 ${base.width}x${base.height}, 当前裁剪框=$cropBox")
+        // 还没裁过 → 主动识别主体并自动框住（验收："主体偏边的照片，进入后自动框住主体"）；
+        // 已经裁过 → 尊重用户上次的结果，只在他点「智能」时才重新建议
+        if (cropBox.isFull()) {
+            requestSmartCrop(auto = true)
+        }
         if (cropViewDirty || cropViewBitmap == null) {
             // 显示"未裁剪 + 已调色"的图：否则调完色再进裁剪会看到颜色突然没了
             requestRender(RenderSlot.UNCROPPED, maxSize = 0, blocking = true, label = "进入裁剪")
@@ -503,15 +555,21 @@ class EditorActivity : AppCompatActivity() {
         }
     }
 
+    /** 比例 chip → 像素宽高比；`null` 表示自由。 */
+    private fun ratioOf(chipId: Int): Float? = when (chipId) {
+        R.id.chipRatioSquare -> 1f
+        R.id.chipRatio4x3 -> 4f / 3f
+        R.id.chipRatio3x4 -> 3f / 4f
+        R.id.chipRatio16x9 -> 16f / 9f
+        else -> null
+    }
+
+    /** 当前选中的裁剪比例（与遮罩上锁定的比例同源，避免两处各写一份判断）。 */
+    private fun currentRatio(): Float? = ratioOf(binding.ratioChips.checkedChipId)
+
     /** 比例预设切换：自由 / 1:1 / 4:3 / 3:4 / 16:9。只改遮罩上的框，不需要重渲。 */
     private fun onRatioSelected(chipId: Int) {
-        val ratio = when (chipId) {
-            R.id.chipRatioSquare -> 1f
-            R.id.chipRatio4x3 -> 4f / 3f
-            R.id.chipRatio3x4 -> 3f / 4f
-            R.id.chipRatio16x9 -> 16f / 9f
-            else -> null
-        }
+        val ratio = ratioOf(chipId)
         if (!cropMode) {
             Log.d(TAG, "比例选择被忽略（不在裁剪模式）: chipId=$chipId")
             return
@@ -522,10 +580,114 @@ class EditorActivity : AppCompatActivity() {
             Log.d(TAG, "裁剪比例：自由（保持当前框=$cropBox）")
             return
         }
-        val box = EditorGeometry.ratioBox(ratio, base.width, base.height)
+        // 已识别到主体就按主体取框（换个比例也照样框得住主体），否则退回"居中最大"
+        val suggested = subjectBox?.let { SmartCrop.suggest(it, ratio, base.width, base.height) }
+        val box = suggested ?: EditorGeometry.ratioBox(ratio, base.width, base.height)
         binding.cropOverlay.cropBox = box
         showCropSize(box)
-        Log.d(TAG, "裁剪比例：$ratio → 裁剪框=$box")
+        Log.d(TAG, "裁剪比例：$ratio → 裁剪框=$box（按主体=${suggested != null}）")
+    }
+
+    // ---------------------------------------------------------------- 智能裁剪（M6-06）
+
+    /**
+     * 开始一次主体识别。**不设 busy**：识别只是"锦上添花"，
+     * 不该把界面锁住几百毫秒（用户完全可以边等边手动拖框）。
+     *
+     * @param auto true = 进入裁剪模式时的自动建议（用户已动过框就不覆盖）；
+     *             false = 用户主动点「智能」（无条件重新取框）
+     */
+    private fun requestSmartCrop(auto: Boolean) {
+        val base = orientedBitmap ?: return
+        if (!cropMode) {
+            Log.d(TAG, "智能裁剪被忽略：不在裁剪模式 (auto=$auto)")
+            return
+        }
+        if (detectingSubject) {
+            Log.d(TAG, "智能裁剪被忽略：上一次识别尚未结束 (auto=$auto)")
+            return
+        }
+        detectingSubject = true
+        val ticket = detectTicket.incrementAndGet()
+        val startedAt = SystemClock.elapsedRealtime()
+        binding.btnSmartCrop.isEnabled = false
+        binding.tvEditorHint.text = getString(R.string.editor_smart_detecting)
+        Log.i(TAG, "智能裁剪：开始识别主体 (auto=$auto, 图 ${base.width}x${base.height})")
+
+        ioExecutor.execute {
+            val detected = obtainSubjectDetector()?.let { detector ->
+                // 编辑页只有一张静态图，不需要时间平滑：每次识别都从头算
+                detector.reset()
+                detector.detect(base)
+            }?.let { CropBox(it.left, it.top, it.right, it.bottom) }
+            val elapsed = SystemClock.elapsedRealtime() - startedAt
+            runOnUiThread { onSubjectDetected(detected, auto, ticket, elapsed) }
+        }
+    }
+
+    /** 懒创建主体检测器；模型不可用时返回 null（功能降级，不影响其它编辑操作）。 */
+    private fun obtainSubjectDetector(): SubjectDetector? {
+        val existing = subjectDetector
+        if (existing != null) return if (existing.isAvailable) existing else null
+        val created = SubjectDetector(this)
+        subjectDetector = created
+        return if (created.isAvailable) created else null
+    }
+
+    private fun onSubjectDetected(box: CropBox?, auto: Boolean, ticket: Int, elapsedMs: Long) {
+        detectingSubject = false
+        if (ticket != detectTicket.get()) {
+            Log.d(TAG, "智能裁剪：结果已过期（期间底图发生旋转/翻转），丢弃 (耗时=${elapsedMs}ms)")
+            return
+        }
+        if (isFinishing || isDestroyed) {
+            Log.w(TAG, "编辑页已结束，丢弃主体识别结果")
+            return
+        }
+        binding.btnSmartCrop.isEnabled = orientedBitmap != null
+
+        if (box == null) {
+            Log.w(TAG, "智能裁剪：未识别到主体（模型不可用或画面无人像），保持当前裁剪框，耗时=${elapsedMs}ms")
+            binding.tvEditorHint.text = getString(R.string.editor_smart_none)
+            return
+        }
+        subjectBox = box
+        Log.i(TAG, "智能裁剪：识别到主体 $box，耗时=${elapsedMs}ms")
+        applySubjectSuggestion(auto)
+    }
+
+    /**
+     * 把主体框换算成建议裁剪框并套用到遮罩上。
+     *
+     * @param auto true = 自动建议，**用户手动调过框就不覆盖**（否则等于跟用户抢方向盘）
+     */
+    private fun applySubjectSuggestion(auto: Boolean) {
+        val subject = subjectBox ?: return
+        val base = orientedBitmap ?: return
+        if (!cropMode) {
+            Log.d(TAG, "主体框已记录，但不在裁剪模式，暂不套用")
+            return
+        }
+        if (auto && cropBoxTouched) {
+            Log.d(TAG, "自动建议跳过：用户已手动调整过裁剪框")
+            return
+        }
+        val ratio = currentRatio()
+        val box = SmartCrop.suggest(subject, ratio, base.width, base.height)
+        if (box == null) {
+            // 主体过小/过大/框过窄都属于"给不出靠谱建议"，安全降级为不动
+            Log.w(TAG, "智能裁剪：本次不适合自动取框（主体=$subject），保持当前框")
+            binding.tvEditorHint.text = getString(R.string.editor_smart_none)
+            return
+        }
+        binding.cropOverlay.cropBox = box
+        binding.tvEditorHint.text = getString(
+            if (auto) R.string.editor_smart_applied else R.string.editor_smart_manual
+        )
+        Log.i(
+            TAG,
+            "智能裁剪：建议框=$box (auto=$auto, 比例=${ratio ?: "自由"}, 主体=$subject)"
+        )
     }
 
     /**
@@ -847,6 +1009,8 @@ class EditorActivity : AppCompatActivity() {
         binding.sliderFilterIntensity.isEnabled = enabled
         binding.btnCropCancel.isEnabled = enabled
         binding.btnCropConfirm.isEnabled = enabled
+        // 识别中保持禁用，否则用户能连点「智能」把检测任务堆起来
+        binding.btnSmartCrop.isEnabled = enabled && !detectingSubject
         // ★ ChipGroup 的 isEnabled 不会传给子 chip，必须逐个设
         binding.chipRatioFree.isEnabled = enabled
         binding.chipRatioSquare.isEnabled = enabled
@@ -906,5 +1070,10 @@ class EditorActivity : AppCompatActivity() {
         binding.imagePreview.setImageDrawable(null)
         binding.cropOverlay.visibility = View.GONE
         clearBitmaps()
+        // 主体检测器持有 native 资源，必须显式释放；同时作废可能在途的识别结果
+        detectTicket.incrementAndGet()
+        subjectDetector?.close()
+        subjectDetector = null
+        subjectBox = null
     }
 }

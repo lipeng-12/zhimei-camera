@@ -363,7 +363,7 @@
         </LinearLayout>
     </LinearLayout>
 
-    <!-- ===== 裁剪栏（M6-02）：比例选择 + 取消/完成 ===== -->
+    <!-- ===== 裁剪栏（M6-02）：比例选择 + 智能取框 + 取消/完成 ===== -->
     <LinearLayout
         android:id="@+id/cropBar"
         android:layout_width="match_parent"
@@ -443,6 +443,27 @@
                 android:text="@string/editor_crop_cancel"
                 android:textColor="@color/white"
                 app:strokeColor="@color/white_50" />
+
+            <!-- 智能取框（M6-06）：再点一次就按主体重新建议；用户拖过框之后仍可用 -->
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnSmartCrop"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minWidth="0dp"
+                android:paddingStart="10dp"
+                android:paddingEnd="10dp"
+                android:contentDescription="@string/editor_smart_desc"
+                android:text="@string/editor_smart"
+                android:textColor="@color/white"
+                android:textSize="12sp"
+                app:icon="@drawable/ic_smart_crop"
+                app:iconPadding="4dp"
+                app:iconSize="18dp"
+                app:iconTint="@color/white" />
 
             <View
                 android:layout_width="0dp"
