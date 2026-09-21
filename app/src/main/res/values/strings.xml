@@ -114,6 +114,14 @@
     <string name="editor_smart_manual">已按主体重新取框 · 可拖动微调</string>
     <string name="editor_smart_none">智能未能取框，请手动拖动选范围</string>
 
+    <!-- 拍后编辑页 · 消除去物（M6-07） -->
+    <string name="editor_erase">消除</string>
+    <string name="editor_erase_hint">涂抹要消除的区域（如背景路人），点「完成」填充</string>
+    <string name="editor_erase_brush">笔刷</string>
+    <string name="editor_erase_clear">清除</string>
+    <string name="editor_erase_apply">完成</string>
+    <string name="editor_erase_nothing">尚未涂抹任何区域</string>
+
     <!-- 提示信息 -->
     <string name="photo_saved">照片已保存</string>
     <string name="error_camera">相机错误</string>

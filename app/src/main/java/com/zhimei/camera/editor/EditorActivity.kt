@@ -175,6 +175,18 @@ class EditorActivity : AppCompatActivity() {
      */
     private val detectTicket = AtomicInteger(0)
 
+    // ---- 消除去物（M6-07）----
+
+    /** 是否处于消除模式。 */
+    private var eraseMode = false
+
+    /**
+     * 累积待消除掩码（相对 [orientedBitmap] 全图坐标系，true = 待消除）。
+     * ★ 与裁剪框、主体框一样是"要一起变的东西"：旋转/翻转时必须跟着做同样的变换，
+     * 否则保存时按错位的掩码重做，消除的区域就跑偏了。
+     */
+    private var eraseMask: BooleanArray? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding = ActivityEditorBinding.inflate(layoutInflater)
@@ -187,17 +199,18 @@ class EditorActivity : AppCompatActivity() {
         binding.btnSave.setOnClickListener { saveAsCopy() }
 
         binding.btnRotateLeft.setOnClickListener {
-            runGeometryOp("左转90°", EditorGeometry::rotateBoxCcw, Orientation::rotatedCcw, ImageOps::rotateCcw)
+            runGeometryOp("左转90°", EditorGeometry::rotateBoxCcw, Orientation::rotatedCcw, ImageOps::rotateCcw, Inpaint::rotateMaskCcw)
         }
         binding.btnRotateRight.setOnClickListener {
-            runGeometryOp("右转90°", EditorGeometry::rotateBoxCw, Orientation::rotatedCw, ImageOps::rotateCw)
+            runGeometryOp("右转90°", EditorGeometry::rotateBoxCw, Orientation::rotatedCw, ImageOps::rotateCw, Inpaint::rotateMaskCw)
         }
         binding.btnFlipH.setOnClickListener {
             runGeometryOp(
                 "水平翻转",
                 EditorGeometry::flipBoxHorizontal,
                 Orientation::flippedHorizontal,
-                ImageOps::flipHorizontal
+                ImageOps::flipHorizontal,
+                Inpaint::flipMaskHorizontal
             )
         }
 
@@ -217,6 +230,20 @@ class EditorActivity : AppCompatActivity() {
             showCropSize(box)
         }
         binding.btnSmartCrop.setOnClickListener { requestSmartCrop(auto = false) }
+
+        // 消除模式（M6-07）
+        binding.btnEraseClear.setOnClickListener {
+            binding.eraseOverlay.clear()
+            Log.d(TAG, "清除涂抹标记")
+        }
+        binding.btnEraseConfirm.setOnClickListener { exitEraseMode(apply = true) }
+        binding.sliderEraseRadius.addOnChangeListener(object : Slider.OnChangeListener {
+            override fun onValueChange(slider: Slider, value: Float, fromUser: Boolean) {
+                binding.eraseOverlay.brushRadius = value
+                binding.tvEraseRadius.text = value.roundToInt().toString()
+                if (fromUser) Log.d(TAG, "笔刷半径设为 ${value.roundToInt()}")
+            }
+        })
 
         setupAdjustPanel()
         setupFilterPanel()
@@ -267,6 +294,9 @@ class EditorActivity : AppCompatActivity() {
                 subjectBox = null
                 cropBoxTouched = false
                 detectTicket.incrementAndGet()
+                // 换图后旧消除掩码失效
+                eraseMask = null
+                eraseMode = false
                 clearBitmaps()
                 orientedBitmap = bitmap
                 displayDirty = true
@@ -312,6 +342,7 @@ class EditorActivity : AppCompatActivity() {
         val snapCrop = cropBox
         val snapAdjust = adjustments
         val snapFilter = editFilter
+        val snapErase = eraseMask
         val startedAt = SystemClock.elapsedRealtime()
 
         ioExecutor.execute {
@@ -325,14 +356,25 @@ class EditorActivity : AppCompatActivity() {
             var cur = base
             var out: Bitmap? = null
             try {
+                // ① 消除在全图上做（裁剪之前），掩码是相对全图的
+                if (snapErase != null) {
+                    val inpainted = ImageOps.inpaint(cur, snapErase)
+                    if (inpainted !== cur) {
+                        cur = inpainted
+                        owned = inpainted
+                    }
+                }
+                // ② 裁剪
                 if (slot == RenderSlot.CROPPED) {
                     val px = EditorGeometry.toPixelBox(snapCrop, base.width, base.height)
-                    val cropped = ImageOps.crop(base, px)
-                    if (cropped !== base) {
+                    val cropped = ImageOps.crop(cur, px)
+                    if (cropped !== cur) {
+                        if (owned != null) owned!!.recycle() // 回收上一步的中间产物（可能是消除结果）
                         cur = cropped
                         owned = cropped
                     }
                 }
+                // ③ 低分辨率缩放（拖动预览用）
                 if (maxSize > 0) {
                     val small = ImageOps.scaleTo(cur, maxSize)
                     if (small !== cur) {
@@ -341,6 +383,7 @@ class EditorActivity : AppCompatActivity() {
                         owned = small
                     }
                 }
+                // ④ 调色
                 out = EditPipeline.apply(cur, snapAdjust, snapFilter)
                 // 中间图用完就回收；只有当它就是最终结果时才留着
                 if (owned != null && owned !== out) owned!!.recycle()
@@ -412,9 +455,11 @@ class EditorActivity : AppCompatActivity() {
         runOnUiThread { if (busy) endBusy(currentHintRes()) }
     }
 
-    /** 提示行的"待机文案"：裁剪模式下提示怎么裁剪，其他时候提示各面板能干什么。 */
+    /** 提示行的"待机文案"：裁剪/消除模式下提示各自怎么操作，其他时候提示各面板能干什么。 */
     private fun currentHintRes(): Int =
-        if (cropMode) R.string.editor_crop_hint else R.string.editor_hint_geometry
+        if (cropMode) R.string.editor_crop_hint
+        else if (eraseMode) R.string.editor_erase_hint
+        else R.string.editor_hint_geometry
 
     /** 把当前模式该显示的位图挂到 ImageView 上。 */
     private fun showCurrent() {
@@ -434,7 +479,8 @@ class EditorActivity : AppCompatActivity() {
         label: String,
         rotateBox: (CropBox) -> CropBox,
         nextOrient: (Orientation) -> Orientation,
-        applyBitmap: (Bitmap) -> Bitmap
+        applyBitmap: (Bitmap) -> Bitmap,
+        mapMask: (BooleanArray, Int, Int) -> BooleanArray
     ) {
         val base = orientedBitmap ?: return
         if (busy) {
@@ -452,7 +498,7 @@ class EditorActivity : AppCompatActivity() {
             val newBase = applyBitmap(base)
             val elapsed = SystemClock.elapsedRealtime() - startedAt
             runOnUiThread {
-                commitGeometry(label, base, newBase, nextOrientation, nextCrop, rotateBox, elapsed)
+                commitGeometry(label, base, newBase, nextOrientation, nextCrop, rotateBox, mapMask, elapsed)
             }
         }
     }
@@ -465,6 +511,7 @@ class EditorActivity : AppCompatActivity() {
         newOrientation: Orientation,
         newCrop: CropBox,
         mapBox: (CropBox) -> CropBox,
+        mapMask: (BooleanArray, Int, Int) -> BooleanArray,
         elapsedMs: Long
     ) {
         if (isFinishing || isDestroyed) {
@@ -477,6 +524,8 @@ class EditorActivity : AppCompatActivity() {
         cropBox = newCrop
         // ★ 主体框必须与底图、裁剪框一起转（第四样）—— 漏了这一样，智能裁剪会框到别处
         subjectBox = subjectBox?.let { mapBox(it) }
+        // ★ 消除掩码也要一起转（第五样），以旧底图尺寸作源、产出新底图尺寸
+        eraseMask = eraseMask?.let { mapMask(it, oldBase.width, oldBase.height) }
         orientedBitmap = newBase
         displayDirty = true
         cropViewDirty = true
@@ -489,7 +538,7 @@ class EditorActivity : AppCompatActivity() {
         Log.i(
             TAG,
             "「$label」完成: 图 ${newBase.width}x${newBase.height}, 方向=$newOrientation, " +
-                    "裁剪框=$newCrop, 主体框=${subjectBox ?: "无"}, 耗时=${elapsedMs}ms"
+                    "裁剪框=$newCrop, 主体框=${subjectBox ?: "无"}, 消除掩码=${if (eraseMask != null) "有" else "无"}, 耗时=${elapsedMs}ms"
         )
         // busy 保持到这次渲染结束 —— 中间不能让用户再发一个几何操作
         requestRender(
@@ -713,27 +762,85 @@ class EditorActivity : AppCompatActivity() {
             return
         }
         val wantCrop = checkedId == R.id.chipModeCrop
-        Log.d(TAG, "模式切换: checkedId=$checkedId, wantCrop=$wantCrop, 当前cropMode=$cropMode")
-        if (wantCrop && !cropMode) {
-            enterCropMode()
-        } else if (!wantCrop && cropMode) {
-            exitCropMode(apply = false)
-        } else {
-            binding.tvEditorHint.text = getString(currentHintRes())
-        }
+        val wantErase = checkedId == R.id.chipModeErase
+        Log.d(TAG, "模式切换: checkedId=$checkedId, wantCrop=$wantCrop, wantErase=$wantErase")
+        // 先退出旧模式，再进入新模式（裁剪与消除互斥，调节/滤镜是被动收起）
+        if (!wantCrop && cropMode) exitCropMode(apply = false)
+        if (!wantErase && eraseMode) exitEraseMode(apply = false)
+        if (wantCrop && !cropMode) enterCropMode()
+        if (wantErase && !eraseMode) enterEraseMode()
+        binding.tvEditorHint.text = getString(currentHintRes())
         updatePanels()
     }
 
-    /** 面板互斥：裁剪栏 / 调节面板 / 滤镜面板 同时最多一个可见。 */
+    /** 面板互斥：裁剪栏 / 消除栏 / 调节面板 / 滤镜面板 同时最多一个可见。 */
     private fun updatePanels() {
         val mode = binding.modeChips.checkedChipId
-        val adjustOpen = !cropMode && mode == R.id.chipModeAdjust
-        val filterOpen = !cropMode && mode == R.id.chipModeFilter
+        val adjustOpen = !cropMode && !eraseMode && mode == R.id.chipModeAdjust
+        val filterOpen = !cropMode && !eraseMode && mode == R.id.chipModeFilter
         binding.cropBar.visibility = if (cropMode) View.VISIBLE else View.GONE
+        binding.eraseBar.visibility = if (eraseMode) View.VISIBLE else View.GONE
         binding.adjustPanel.visibility = if (adjustOpen) View.VISIBLE else View.GONE
         binding.filterPanel.visibility = if (filterOpen) View.VISIBLE else View.GONE
-        // 裁剪模式下让位给"比例 + 取消/完成"；调节/滤镜面板打开时几何行仍保留（常会连用）
-        binding.geometryRow.visibility = if (cropMode) View.GONE else View.VISIBLE
+        // 裁剪/消除模式下让位给各自面板；调节/滤镜打开时几何行仍保留（常会连用）
+        binding.geometryRow.visibility = if (cropMode || eraseMode) View.GONE else View.VISIBLE
+    }
+
+    // ---------------------------------------------------------------- 消除模式（M6-07）
+
+    private fun enterEraseMode() {
+        val base = orientedBitmap ?: return
+        if (busy) {
+            Log.d(TAG, "进入消除模式被忽略：有阻塞任务在跑")
+            return
+        }
+        eraseMode = true
+        binding.eraseOverlay.setImageSize(base.width, base.height)
+        binding.eraseOverlay.clear() // 进入即清空上一轮的涂抹
+        binding.eraseOverlay.visibility = View.VISIBLE
+        Log.i(TAG, "进入消除模式: 图 ${base.width}x${base.height}")
+        if (displayDirty || displayBitmap == null) {
+            requestRender(RenderSlot.CROPPED, maxSize = 0, blocking = true, label = "进入消除")
+        } else {
+            showCurrent()
+        }
+    }
+
+    /**
+     * 退出消除模式。
+     *
+     * @param apply true = 应用当前涂抹（并入累积掩码、重渲填充）；false = 丢弃未完成的涂抹
+     */
+    private fun exitEraseMode(apply: Boolean) {
+        if (!eraseMode) return
+        val hasMarks = binding.eraseOverlay.hasMarks()
+        if (apply && hasMarks) {
+            val mask = binding.eraseOverlay.getMask()
+            if (mask != null) {
+                eraseMask = mergeMask(eraseMask, mask)
+                Log.i(TAG, "应用消除: 累计掩码像素=${eraseMask!!.count { it }}")
+                displayDirty = true
+                cropViewDirty = true
+            }
+        }
+        eraseMode = false
+        binding.eraseOverlay.visibility = View.GONE
+        binding.eraseOverlay.clear()
+        updatePanels()
+        if (apply && hasMarks) {
+            requestRender(RenderSlot.CROPPED, maxSize = 0, blocking = true, label = "应用消除")
+        } else {
+            showCurrent()
+            binding.tvEditorHint.text = getString(currentHintRes())
+        }
+    }
+
+    /** 把本轮涂抹掩码并入累积掩码（两者同尺寸，逐像素 OR）。 */
+    private fun mergeMask(acc: BooleanArray?, add: BooleanArray): BooleanArray {
+        if (acc == null) return add
+        val merged = BooleanArray(acc.size)
+        for (i in acc.indices) merged[i] = acc[i] || add[i]
+        return merged
     }
 
     // ---------------------------------------------------------------- 调节面板
@@ -912,6 +1019,10 @@ class EditorActivity : AppCompatActivity() {
         val snapCrop = cropBox
         val snapAdjust = adjustments
         val snapFilter = editFilter
+        val snapErase = eraseMask
+        // 消除掩码是相对「方向后的显示图」的，记录其源尺寸，导出时缩放到原图尺寸重做
+        val snapMaskW = orientedBitmap?.width ?: 0
+        val snapMaskH = orientedBitmap?.height ?: 0
         val startedAt = SystemClock.elapsedRealtime()
         beginBusy(getString(R.string.editor_saving))
         Log.i(
@@ -939,6 +1050,15 @@ class EditorActivity : AppCompatActivity() {
             if (orientedFull !== stage) {
                 stage.recycle()
                 stage = orientedFull
+            }
+            // 消除：掩码从显示图尺寸缩放到原图尺寸，按原分辨率重做同一套消除（与预览一致）
+            if (snapErase != null && snapMaskW > 0 && snapMaskH > 0) {
+                val scaledMask = Inpaint.scaleMask(snapErase, snapMaskW, snapMaskH, stage.width, stage.height)
+                val inpainted = ImageOps.inpaint(stage, scaledMask)
+                if (inpainted !== stage) {
+                    stage.recycle()
+                    stage = inpainted
+                }
             }
             val px = EditorGeometry.toPixelBox(snapCrop, stage.width, stage.height)
             val cropped = ImageOps.crop(stage, px)
@@ -1020,11 +1140,17 @@ class EditorActivity : AppCompatActivity() {
         binding.chipModeCrop.isEnabled = enabled
         binding.chipModeAdjust.isEnabled = enabled
         binding.chipModeFilter.isEnabled = enabled
+        binding.chipModeErase.isEnabled = enabled
+        binding.btnEraseClear.isEnabled = enabled
+        binding.btnEraseConfirm.isEnabled = enabled
+        binding.sliderEraseRadius.isEnabled = enabled
         // 滤镜 chip 是动态加的，逐个设
         val chips = binding.filterChips
         for (i in 0 until chips.childCount) chips.getChildAt(i).isEnabled = enabled
         // 裁剪遮罩：禁用后不再接收触摸，避免"渲染中手指还在拖框"
         binding.cropOverlay.isEnabled = enabled
+        // 消除涂抹层同样处理
+        binding.eraseOverlay.isEnabled = enabled
     }
 
     /**

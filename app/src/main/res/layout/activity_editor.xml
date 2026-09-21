@@ -79,6 +79,13 @@
             android:layout_height="match_parent"
             android:visibility="gone" />
 
+        <!-- 消除涂抹层（M6-07）：手指涂抹标记要消除的区域，默认隐藏 -->
+        <com.zhimei.camera.ui.EraseOverlayView
+            android:id="@+id/eraseOverlay"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:visibility="gone" />
+
         <ProgressBar
             android:id="@+id/progressLoading"
             android:layout_width="wrap_content"
@@ -480,6 +487,91 @@
         </LinearLayout>
     </LinearLayout>
 
+    <!-- ===== 消除面板（M6-07）：笔刷大小 + 清除/完成 ===== -->
+    <LinearLayout
+        android:id="@+id/eraseBar"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:background="@color/white_30"
+        android:padding="8dp"
+        android:visibility="gone">
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/editor_erase_hint"
+            android:textColor="@color/white_70"
+            android:textSize="11sp" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
+
+            <TextView
+                android:layout_width="46dp"
+                android:layout_height="wrap_content"
+                android:text="@string/editor_erase_brush"
+                android:textColor="@color/white"
+                android:textSize="12sp" />
+
+            <com.google.android.material.slider.Slider
+                android:id="@+id/sliderEraseRadius"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:valueFrom="8"
+                android:valueTo="96"
+                android:stepSize="4"
+                android:value="32"
+                app:thumbColor="@color/white"
+                app:trackColorActive="@color/white"
+                app:trackColorInactive="@color/white_30"
+                app:labelBehavior="gone" />
+
+            <TextView
+                android:id="@+id/tvEraseRadius"
+                android:layout_width="38dp"
+                android:layout_height="wrap_content"
+                android:gravity="end"
+                android:textColor="@color/white"
+                android:textSize="11sp"
+                tools:text="32" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnEraseClear"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/editor_erase_clear"
+                android:textColor="@color/white"
+                app:strokeColor="@color/white_50" />
+
+            <View
+                android:layout_width="0dp"
+                android:layout_height="0dp"
+                android:layout_weight="1" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnEraseConfirm"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/editor_erase_apply"
+                android:textColor="@color/black"
+                app:backgroundTint="@color/white" />
+        </LinearLayout>
+    </LinearLayout>
+
     <!-- ===== 模式行：裁剪 / 调节 / 滤镜（互斥，再点一下收起） ===== -->
     <com.google.android.material.chip.ChipGroup
         android:id="@+id/modeChips"
@@ -515,6 +607,14 @@
             android:layout_height="wrap_content"
             android:checkable="true"
             android:text="@string/editor_filter" />
+
+        <com.google.android.material.chip.Chip
+            android:id="@+id/chipModeErase"
+            style="@style/Widget.ZhimeiCamera.ToggleChip"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:checkable="true"
+            android:text="@string/editor_erase" />
     </com.google.android.material.chip.ChipGroup>
 
     <!-- ===== 几何快捷操作行（裁剪模式下隐藏，让位给比例与确认按钮） ===== -->

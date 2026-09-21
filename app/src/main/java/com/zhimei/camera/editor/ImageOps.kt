@@ -83,6 +83,28 @@ object ImageOps {
     }
 
     /**
+     * 对掩码区域做 inpainting 消除（M6-07）。
+     *
+     * 纯算法在 [Inpaint]（IntArray 版，可单测），这里只做「Bitmap ↔ IntArray」的搬运。
+     * ★ 永远返回**新**位图（不会复用 [src]），调用方可安全回收不再使用的 [src]。
+     *
+     * @param mask 与 [src] 同尺寸的掩码（true = 待消除）
+     */
+    fun inpaint(src: Bitmap, mask: BooleanArray): Bitmap {
+        val w = src.width
+        val h = src.height
+        require(mask.size == w * h) { "掩码尺寸 ${mask.size} 与位图 ${w}x${h} 不符" }
+        val startedAt = SystemClock.elapsedRealtime()
+        val pixels = IntArray(w * h)
+        src.getPixels(pixels, 0, w, 0, 0, w, h)
+        val filled = Inpaint.inpaint(pixels, mask, w, h)
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        out.setPixels(filled, 0, w, 0, 0, w, h)
+        Log.d(TAG, "消除填充: ${w}x${h}, 耗时=${SystemClock.elapsedRealtime() - startedAt}ms")
+        return out
+    }
+
+    /**
      * 回收 [bitmap]，但满足下列任一条时**跳过**：
      * - 为 null 或已回收；
      * - 与 [keep] 是同一个对象（还被人用着）。
