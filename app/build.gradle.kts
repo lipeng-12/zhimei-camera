@@ -79,6 +79,11 @@ dependencies {
     // tensorflow-lite-support 全程未被使用，已于 M1-01 移除。
     implementation("org.tensorflow:tensorflow-lite:2.14.0")
     implementation("org.tensorflow:tensorflow-lite-gpu:2.14.0")
+    // ★ tensorflow-lite-gpu-api 必须显式声明：GpuDelegate 构造时引用 GpuDelegateFactory$Options，
+    //   该类在 -gpu-api 里，而 tensorflow-lite-gpu 的 POM 并不传递依赖它 → 缺了会在真机
+    //   NoClassDefFoundError（首次真机启动即崩）。M6-06 已把 ModelRunner 的 catch 改成 Throwable
+    //   兜底降级 CPU，但补上依赖才能让 GPU 委托真正可用（否则一直走 CPU）。
+    implementation("org.tensorflow:tensorflow-lite-gpu-api:2.14.0")
 
     // ★ 协程运行时 —— **不能删**（M1-01 实测结论）
     // 本项目代码里**没有直接使用协程**（统一用 Executor + Handler 做异步），
