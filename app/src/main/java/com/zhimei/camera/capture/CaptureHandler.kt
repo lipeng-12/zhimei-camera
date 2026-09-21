@@ -10,6 +10,7 @@ import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.core.content.ContextCompat
 import com.zhimei.camera.beauty.BeautyProcessor
+import com.zhimei.camera.beauty.FaceGeometry
 import com.zhimei.camera.camera.FrameConverter
 import com.zhimei.camera.filter.FilterProcessor
 import com.zhimei.camera.filter.LutApplier
@@ -196,7 +197,7 @@ class CaptureHandler(
                             if (snapshot.beautyEnabled && snapshot.beautySettings.isEnabled) {
                                 val beautyStartedAt = SystemClock.elapsedRealtime()
                                 bitmap = bitmap.transform {
-                                    beautyProcessor.applyBeauty(it, snapshot.beautySettings)
+                                    beautyProcessor.applyBeauty(it, snapshot.beautySettings, snapshot.face)
                                 }
                                 Log.d(
                                     TAG,
@@ -366,6 +367,12 @@ class CaptureHandler(
 data class CaptureSnapshot(
     val beautyEnabled: Boolean,
     val beautySettings: BeautyProcessor.BeautySettings,
+    /**
+     * 拍照时刻的面部几何（M6-05 大眼用），眼位为**归一化**坐标。
+     * 主线程从最近一次帧分析结果取，并做过时效检查（太旧视为无）——
+     * 否则人已经走开了，变形还会落回原来的位置。
+     */
+    val face: FaceGeometry?,
     val filter: FilterProcessor.FilterType,
     /** 滤镜强度 0~1（M5-03）：与预览用同一个值，保证"所见即所得" */
     val filterIntensity: Float,

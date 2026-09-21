@@ -39,6 +39,8 @@ import com.zhimei.camera.ai.subject.SubjectDetector
 import com.zhimei.camera.ai.tracking.SubjectTracker
 import com.zhimei.camera.ai.zoom.FocalRecommender
 import com.zhimei.camera.beauty.BeautyProcessor
+import com.zhimei.camera.beauty.BigEyeWarp
+import com.zhimei.camera.beauty.FaceGeometry
 import com.zhimei.camera.camera.CameraController
 import com.zhimei.camera.camera.CameraZoomController
 import com.zhimei.camera.camera.DeviceCapability
@@ -195,6 +197,16 @@ class MainActivity : AppCompatActivity() {
     private var isBeautyEnabled = false
 
     /**
+     * 最近一次帧分析得到的**面部几何**（归一化眼位，M6-05 大眼用）+ 取得它的时刻。
+     *
+     * ★ 只存**归一化**坐标：分析帧与成片尺寸差几十倍，存像素值就必须做换算，
+     * 而换算一旦出错就是"变形落在错误位置"（上一轮 `lastFaceBounds` 就是这个问题，已删除）。
+     * 画幅是否一致由 `BigEyeWarp.aspectMatches` 在应用前把关。
+     */
+    private var lastFaceGeometry: FaceGeometry? = null
+    private var lastFaceGeometryAtMs = 0L
+
+    /**
      * 设置持久化（M1-06）。在 [onCreate] 中初始化并加载一次。
      *
      * 用法：读走 [SettingsStore.current]（同步、零阻塞）；写调用 `setXxx()`（内存立即生效、异步落盘）。
@@ -252,6 +264,16 @@ class MainActivity : AppCompatActivity() {
          * 同时让 runOnUiThread 每帧排队。实测每 500ms 取一帧已足够。
          */
         private const val ANALYSIS_INTERVAL_MS = 500L
+
+        /**
+         * 面部几何的最长可用时长（毫秒，M6-05 大眼）。
+         *
+         * 帧分析每 500ms 一次，所以 1500ms 相当于"最近 3 次分析里出现过人脸"。
+         * 为什么允许"不是当前帧"：按下快门那一帧不一定检出人脸，
+         * 用刚消失前的位置比"整段跳过"体验更好。
+         * 但必须有上限 —— 否则人已经走开，变形还会落回原来的位置。
+         */
+        private const val FACE_GEOMETRY_MAX_AGE_MS = 1500L
 
         /**
          * 等待分析线程池终止的最长时间（毫秒）。
@@ -472,7 +494,7 @@ class MainActivity : AppCompatActivity() {
             binding.beautyControls.visibility = View.GONE
             beautySettings = BeautyProcessor.BeautySettings()
             settingsStore.setBeautyEnabled(false)  // 持久化（M1-06）
-            Log.i(TAG, "美颜关闭，参数已重置为默认值（磨皮/美白/瘦脸均归零）")
+            Log.i(TAG, "美颜关闭，参数已重置为默认值（磨皮/美白/大眼/瘦脸均归零）")
         }
 
         binding.seekSmooth.setOnSeekBarChangeListener(createBeautyListener {
@@ -482,6 +504,15 @@ class MainActivity : AppCompatActivity() {
         binding.seekWhiten.setOnSeekBarChangeListener(createBeautyListener {
             beautySettings = beautySettings.copy(whitenLevel = it)
             Log.d(TAG, "美白档位设为 $it → 当前美颜: ${beautyProcessor.getSettingsDescription(beautySettings)}")
+        })
+        // 大眼（M6-05）：档位 1 即验收标准里的"力度 50%"（中心放大约 1.18 倍）
+        binding.seekEye.setOnSeekBarChangeListener(createBeautyListener {
+            beautySettings = beautySettings.copy(eyeLevel = it)
+            Log.d(
+                TAG,
+                "大眼档位设为 $it（力度=${BigEyeWarp.strengthFor(it)}）" +
+                        " → 当前美颜: ${beautyProcessor.getSettingsDescription(beautySettings)}"
+            )
         })
         binding.seekSlim.setOnSeekBarChangeListener(createBeautyListener {
             beautySettings = beautySettings.copy(slimLevel = it)
@@ -788,10 +819,42 @@ class MainActivity : AppCompatActivity() {
             onSceneAnalyzed(effective)
         }
         updateGuideFrame(frame.subjectBox)
+        updateFaceGeometry(frame)
         updateGuidanceMessage(frame.subjectBox, frame.faces, frame.gray, frame.grayWidth, frame.grayHeight)
         // ★ M5-05：自动拍摄判定必须放在**最后** —— 它的倒计时提示要盖住上面的构图/光线建议，
         //   顺序反了会被每帧覆盖，表现为提示疯狂闪烁。
         updateAutoCapture(AlignmentStateMachine.isLocked(alignState))
+    }
+
+    /**
+     * 记下最近一次检测到的**眼位**（M6-05 大眼用）。
+     *
+     * 只在**检出人脸**时更新，并记录取得时刻 —— 按下快门那一帧不一定检出人脸，
+     * 用"刚消失前"的位置比整段跳过体验更好；但超过 [FACE_GEOMETRY_MAX_AGE_MS] 即视为无效，
+     * 否则人已经走开、变形还落回原来的位置。
+     *
+     * ★ 存的是**归一化**坐标（0~1），与分辨率无关 —— 分析帧与成片尺寸差几十倍，
+     * 存像素值就必须做换算，而换算一旦出错就是"变形落在错误位置"。
+     * 关键点顺序见 [FaceDetector]：0=右眼、1=左眼（变形对左右对称，先后不影响结果）。
+     */
+    private fun updateFaceGeometry(frame: FrameAnalysisResult) {
+        val face = frame.faces.firstOrNull() ?: return
+        if (face.keypoints.size < 2) {
+            Log.d(TAG, "面部几何未更新: 关键点不足（${face.keypoints.size} < 2）")
+            return
+        }
+        val a = face.keypoints[0]
+        val b = face.keypoints[1]
+        lastFaceGeometry = FaceGeometry(
+            leftEyeX = a.x,
+            leftEyeY = a.y,
+            rightEyeX = b.x,
+            rightEyeY = b.y,
+            frameWidth = frame.grayWidth,
+            frameHeight = frame.grayHeight
+        )
+        lastFaceGeometryAtMs = SystemClock.elapsedRealtime()
+        Log.v(TAG, "面部几何已更新: 眼位=(${a.x},${a.y})/(${b.x},${b.y}), 帧=${frame.grayWidth}x${frame.grayHeight}")
     }
 
     /**
@@ -807,9 +870,9 @@ class MainActivity : AppCompatActivity() {
         val faces: List<FaceDetector.Face>,
         /** 全图灰度（供光线诊断），无人脸时为 null（省一次转换） */
         val gray: IntArray?,
-        /** 灰度图宽 */
+        /** 分析帧宽（= 灰度图宽；即使无人脸也会填，供 M6-05 判定画幅一致性） */
         val grayWidth: Int,
-        /** 灰度图高 */
+        /** 分析帧高（同上） */
         val grayHeight: Int,
         /** 规则引擎识别出的场景（M4-01），模型降级时的兜底 */
         val ruleScene: SceneResult?
@@ -1062,10 +1125,27 @@ class MainActivity : AppCompatActivity() {
      * 在**主线程**一次性读齐所有可变参数，再交给拍照线程使用，
      * 从根上避免"拍照线程读、主线程写"的跨线程竞态（第 3 步收口并发的前置准备）。
      */
+    /**
+     * 取"够新鲜"的面部几何（M6-05 大眼用）；过期或无则返回 null。
+     *
+     * 单独抽出来是为了让"过期"这件事只有一处判断：快照构造点不该再写一遍时间比较。
+     */
+    private fun freshFaceGeometry(): FaceGeometry? {
+        val face = lastFaceGeometry ?: return null
+        val age = SystemClock.elapsedRealtime() - lastFaceGeometryAtMs
+        if (age > FACE_GEOMETRY_MAX_AGE_MS) {
+            Log.d(TAG, "面部几何已过期（${age}ms > ${FACE_GEOMETRY_MAX_AGE_MS}ms），大眼将跳过")
+            return null
+        }
+        Log.v(TAG, "面部几何可用: 年龄=${age}ms")
+        return face
+    }
+
     private fun buildCaptureSnapshot(): CaptureSnapshot {
         return CaptureSnapshot(
             beautyEnabled = isBeautyEnabled,
             beautySettings = beautySettings,
+            face = freshFaceGeometry(),
             filter = currentFilter,
             filterIntensity = currentFilterIntensity,   // M5-03：与预览同一个强度，保证所见即所得
             // M5-04：把该风格的 LUT 带进快照，拍照线程据此把风格烘焙进成片。

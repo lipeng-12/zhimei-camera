@@ -444,6 +444,21 @@
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
+            android:text="@string/beauty_eye"
+            android:textColor="@color/pink_light"
+            android:textSize="10sp" />
+        <SeekBar
+            android:id="@+id/seekEye"
+            android:layout_width="110dp"
+            android:layout_height="wrap_content"
+            android:max="2"
+            android:progress="0"
+            android:progressTint="@color/pink_light"
+            android:thumbTint="@color/pink_light" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
             android:text="@string/beauty_slim"
             android:textColor="@color/pink_light"
             android:textSize="10sp" />
