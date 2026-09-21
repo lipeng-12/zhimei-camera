@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 左转 90°（M6-02）。圆弧开在左上角，箭头在顶端指向左侧 = 逆时针。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="2"
+        android:strokeLineCap="round"
+        android:pathData="M5.5,12 A6.5,6.5 0 1 1 12,5.5" />
+
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M8.5,5.5 L13,2 L13,9 Z" />
+</vector>

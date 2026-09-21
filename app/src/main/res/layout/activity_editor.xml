@@ -1,8 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  拍后编辑页（M6-01 骨架）。
-  M6-02 会在此加裁剪/旋转/翻转工具条，M6-03 加参数与滤镜滑杆 —— 骨架阶段只有
-  「顶栏（返回/保存）+ 图片区 + 提示行」，先把"进得去、存得出来、原片不动"这条链路跑通。
+  拍后编辑页（M6-01 骨架 → M6-02 加几何编辑）。
+  三块区域：
+    ① 顶栏：返回 / 保存副本（保存永远是"另存新图"，不覆盖原片）
+    ② 图片区：图片 + 裁剪遮罩层（默认隐藏，点「裁剪」才出现）
+    ③ 底部：常规态显示工具栏（左转/右转/翻转/裁剪）；裁剪态换成"比例选择 + 取消/完成"
+  M6-03 会再加参数与滤镜滑杆。
 -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
@@ -67,6 +70,14 @@
             android:contentDescription="@string/editor_image_desc"
             android:scaleType="fitCenter" />
 
+        <!-- 裁剪遮罩层：与 imagePreview 同尺寸同位置，靠 fitCenterRect 自己算出图片显示矩形。
+             ★ 必须放在 imagePreview 之后，否则会被图片盖住 -->
+        <com.zhimei.camera.ui.CropOverlayView
+            android:id="@+id/cropOverlay"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:visibility="gone" />
+
         <ProgressBar
             android:id="@+id/progressLoading"
             android:layout_width="wrap_content"
@@ -75,13 +86,192 @@
             android:indeterminateTint="@color/white" />
     </FrameLayout>
 
-    <!-- 提示行（当前阶段说明 / 加载失败提示） -->
+    <!-- 提示行（当前阶段说明 / 处理中 / 加载失败提示） -->
     <TextView
         android:id="@+id/tvEditorHint"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:gravity="center"
-        android:padding="12dp"
+        android:paddingStart="12dp"
+        android:paddingEnd="12dp"
+        android:paddingTop="8dp"
+        android:paddingBottom="4dp"
         android:textColor="@color/white_70"
         android:textSize="12sp" />
+
+    <!-- 工具栏（常规态） -->
+    <LinearLayout
+        android:id="@+id/toolBar"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:paddingStart="8dp"
+        android:paddingEnd="8dp"
+        android:paddingBottom="8dp">
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnRotateLeft"
+            style="@style/Widget.Material3.Button.TextButton"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:text="@string/editor_rotate_left"
+            android:textColor="@color/white"
+            android:textSize="11sp"
+            app:icon="@drawable/ic_rotate_left"
+            app:iconGravity="textTop"
+            app:iconPadding="2dp"
+            app:iconSize="22dp"
+            app:iconTint="@color/white" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnRotateRight"
+            style="@style/Widget.Material3.Button.TextButton"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:text="@string/editor_rotate_right"
+            android:textColor="@color/white"
+            android:textSize="11sp"
+            app:icon="@drawable/ic_rotate_right"
+            app:iconGravity="textTop"
+            app:iconPadding="2dp"
+            app:iconSize="22dp"
+            app:iconTint="@color/white" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnFlipH"
+            style="@style/Widget.Material3.Button.TextButton"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:text="@string/editor_flip_h"
+            android:textColor="@color/white"
+            android:textSize="11sp"
+            app:icon="@drawable/ic_flip_h"
+            app:iconGravity="textTop"
+            app:iconPadding="2dp"
+            app:iconSize="22dp"
+            app:iconTint="@color/white" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnCrop"
+            style="@style/Widget.Material3.Button.TextButton"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:text="@string/editor_crop"
+            android:textColor="@color/white"
+            android:textSize="11sp"
+            app:icon="@drawable/ic_crop"
+            app:iconGravity="textTop"
+            app:iconPadding="2dp"
+            app:iconSize="22dp"
+            app:iconTint="@color/white" />
+    </LinearLayout>
+
+    <!-- 裁剪栏（裁剪态）：比例选择 + 取消/完成 -->
+    <LinearLayout
+        android:id="@+id/cropBar"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:background="@color/white_30"
+        android:padding="8dp"
+        android:visibility="gone">
+
+        <HorizontalScrollView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:scrollbars="none">
+
+            <com.google.android.material.chip.ChipGroup
+                android:id="@+id/ratioChips"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                app:singleLine="true"
+                app:singleSelection="true"
+                app:selectionRequired="true">
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chipRatioFree"
+                    style="@style/Widget.ZhimeiCamera.RatioChip"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:checkable="true"
+                    android:text="@string/editor_ratio_free" />
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chipRatioSquare"
+                    style="@style/Widget.ZhimeiCamera.RatioChip"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:checkable="true"
+                    android:text="@string/editor_ratio_square" />
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chipRatio4x3"
+                    style="@style/Widget.ZhimeiCamera.RatioChip"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:checkable="true"
+                    android:text="@string/editor_ratio_4_3" />
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chipRatio3x4"
+                    style="@style/Widget.ZhimeiCamera.RatioChip"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:checkable="true"
+                    android:text="@string/editor_ratio_3_4" />
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chipRatio16x9"
+                    style="@style/Widget.ZhimeiCamera.RatioChip"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:checkable="true"
+                    android:text="@string/editor_ratio_16_9" />
+            </com.google.android.material.chip.ChipGroup>
+        </HorizontalScrollView>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnCropCancel"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/editor_crop_cancel"
+                android:textColor="@color/white"
+                app:strokeColor="@color/white_50" />
+
+            <View
+                android:layout_width="0dp"
+                android:layout_height="0dp"
+                android:layout_weight="1" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnCropConfirm"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/editor_crop_confirm"
+                android:textColor="@color/black"
+                app:backgroundTint="@color/white" />
+        </LinearLayout>
+    </LinearLayout>
 </LinearLayout>

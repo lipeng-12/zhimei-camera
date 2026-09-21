@@ -33,7 +33,7 @@ import java.util.Locale
  * ## 日志级别
  * - `i`：保存成功（里程碑，含耗时）
  * - `d`：开始保存、解码完成（含尺寸与降采样倍数）
- * - `w`：尺寸读取失败
+ * - `w`：尺寸读取失败、解码时内存不足（已降级返回 null，不崩）
  * - `e`：解码失败、保存失败（含耗时）
  */
 object ImageIo {
@@ -117,8 +117,40 @@ object ImageIo {
                         "降采样=$sample → ${bitmap?.width}x${bitmap?.height}"
             )
             bitmap
+        } catch (e: OutOfMemoryError) {
+            // ★ OutOfMemoryError 属于 Error 而不是 Exception —— 只 catch Exception 会把它漏出去，
+            // 结果是"内存不够"直接崩掉整个应用。必须单独接住，让调用方有机会降级重试。
+            Log.w(TAG, "解码图片内存不足（maxSize=$maxSize）: $uri")
+            null
         } catch (e: Exception) {
             Log.e(TAG, "解码图片失败: $uri", e)
+            null
+        }
+    }
+
+    /**
+     * 只读图片头取**原始像素尺寸**（`inJustDecodeBounds`，不分配像素内存）。
+     *
+     * 编辑页用它把"裁剪后大约多少像素"如实告诉用户 —— 屏幕上展示的是降采样图，
+     * 拿它的尺寸去算会只有成片的一半。
+     *
+     * @return `[宽, 高]`；读不到返回 null
+     */
+    fun readImageSize(context: Context, uri: Uri): IntArray? {
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, bounds)
+            }
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                Log.w(TAG, "读取图片尺寸失败（可能不是图片或已损坏）: $uri")
+                null
+            } else {
+                Log.d(TAG, "原图尺寸: ${bounds.outWidth}x${bounds.outHeight}, uri=$uri")
+                intArrayOf(bounds.outWidth, bounds.outHeight)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "读取图片尺寸异常: $uri", e)
             null
         }
     }

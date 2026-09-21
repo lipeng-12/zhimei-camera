@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 比例 chip 文字色（M6-02）：选中=黑（衬白底），未选中=白（衬半透明底） -->
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_checked="true" android:color="@color/black" />
+    <item android:color="@color/white" />
+</selector>
