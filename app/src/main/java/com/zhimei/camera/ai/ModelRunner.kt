@@ -686,8 +686,11 @@ class ModelRunner private constructor(
                             "输出=${runner.outputSpecs.joinToString()}，耗时=${SystemClock.elapsedRealtime() - startedAt}ms"
                 )
                 runner
-            } catch (e: Exception) {
-                Log.w(TAG, "[$modelFile] 以 $unit 创建失败：${e.message}")
+            } catch (e: Throwable) {
+                // ★ 必须是 Throwable 而非 Exception：GPU 委托可能抛 NoClassDefFoundError /
+                //   UnsatisfiedLinkError 这类 Error（缺 tensorflow-lite-gpu-api 依赖、驱动不兼容），
+                //   Exception 抓不住 → 直接崩。这里的目标是"创建失败就降级"，Error 也应降级而非崩溃。
+                Log.w(TAG, "[$modelFile] 以 $unit 创建失败（${e.javaClass.simpleName}）：${e.message}")
                 // 解释器建成时会连带持有委托，故先关解释器
                 try {
                     interpreter?.close()
