@@ -1,15 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+    备份规则（M7-06 修正）—— 适用于 **Android 11 及以下**（Android 12+ 见 data_extraction_rules.xml）。
+
+    ## 修正了两个真问题（原文件是 Android Studio 模板，且从未被校验过）
+    1. **非法 domain**：原来写了 `<exclude domain="no_backup">` 与 `<exclude domain="cache">` ——
+       这两个 domain 在 `full-backup-content` 里**不合法**（`no_backup`/`cache` 是 Android 12 的
+       `data-extraction-rules` 才有的），开启 release 时被 lint 拦下（`FullBackupContent` 错误）。
+    2. **备份错了地方**：原来只 include 了 `sharedpref`，但本项目**设置是存在 DataStore 里的**
+       （`files/datastore/app_settings.preferences_pb`，属于 `file` domain）——
+       也就是说**用户换机恢复后，所有设置会全部丢失**，而真正该备份的东西一个都没被备份。
+
+    ## 现在的策略
+    只备份设置（DataStore 目录）；照片保存在系统相册（MediaStore），不属于应用私有数据，
+    本来就与备份规则无关。cache 默认不参与备份，无需额外排除。
+-->
 <full-backup-content>
     <include
-        domain="sharedpref"
-        path="." />
-    <exclude
-        domain="no_backup"
-        path="." />
-    <exclude
-        domain="cache"
-        path="." />
-    <exclude
-        domain="external"
-        path="." />
+        domain="file"
+        path="datastore/" />
 </full-backup-content>

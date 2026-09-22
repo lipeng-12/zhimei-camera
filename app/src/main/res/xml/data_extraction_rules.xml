@@ -1,31 +1,24 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+    数据提取规则（M7-06 修正）—— 适用于 **Android 12 及以上**（Android 11 及以下见 backup_rules.xml）。
+
+    与 backup_rules.xml 同样的两个问题都改了：
+    1. 去掉非法/多余的 exclude（`no_backup`、`cache`、`external`）——
+       其中 `path="."` 的 exclude 还会触发 "not in an included path"（排除一个没被包含的东西）；
+    2. 备份目标从 `sharedpref` 改为 **`file` domain 的 `datastore/`** ——
+       本项目设置存在 DataStore（`files/datastore/`），原来那条规则**等于什么都没备份**。
+
+    云端备份与换机迁移用同一套包含规则（都是"只要设置"）。
+-->
 <data-extraction-rules>
     <cloud-backup>
         <include
-            domain="sharedpref"
-            path="." />
-        <exclude
-            domain="no_backup"
-            path="." />
-        <exclude
-            domain="cache"
-            path="." />
-        <exclude
-            domain="external"
-            path="." />
+            domain="file"
+            path="datastore/" />
     </cloud-backup>
     <device-transfer>
         <include
-            domain="sharedpref"
-            path="." />
-        <exclude
-            domain="no_backup"
-            path="." />
-        <exclude
-            domain="cache"
-            path="." />
-        <exclude
-            domain="external"
-            path="." />
+            domain="file"
+            path="datastore/" />
     </device-transfer>
 </data-extraction-rules>

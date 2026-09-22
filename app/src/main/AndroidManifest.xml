@@ -11,9 +11,24 @@
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
 
+    <!--
+        录音权限（M7-06 预留）：供「M8-01 录像带声音」与「M7-04 实况照片」使用。
+        ★ 说明：当前版本还没有这两个功能，先声明是为了让发布包一次到位；
+          若不希望这个版本就带录音权限，删掉下面这一行即可，等 M8-01 时再加。
+    -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
+    <!--
+        ★ 刻意**不申请** READ_MEDIA_IMAGES / READ_MEDIA_VIDEO：
+        M7-03 的相册导入走系统 **Photo Picker**，由用户逐张授权，App 自己无需读媒体库。
+        多申请这类权限只会换来一条"它为什么要读我所有照片"的疑虑，还多一轮弹窗。
+    -->
+
     <!-- 声明需要相机硬件 -->
     <uses-feature android:name="android.hardware.camera" android:required="true" />
     <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
+    <!-- RAW 拍摄能力（M7-04 用）：required=false —— 没有该能力的机型照常安装，功能自动隐藏 -->
+    <uses-feature android:name="android.hardware.camera.capability.raw" android:required="false" />
 
     <!--
         android:largeHeap="true"（M1-04 内存兜底）

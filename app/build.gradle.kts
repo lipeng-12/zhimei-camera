@@ -1,6 +1,20 @@
+// ★ 必须显式 import：在 Kotlin DSL 脚本里写全限定名 `java.util.Properties` 会被解析成
+//   Gradle 的 `java` 扩展（JavaPluginExtension）下的 `util` 属性 → "Unresolved reference: util"
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+}
+
+// 读取发布签名配置（M7-06）。
+// 该文件**刻意不入库**（见 .gitignore 的 *.jks / keystore.properties）：
+// 签名是发布资产 —— 泄露了别人能伪造你的更新包，丢了则**永远无法更新已发布的 App**。
+val keystorePropsFile = rootProject.file("keystore.properties")
+val keystoreProps = Properties().apply {
+    if (keystorePropsFile.exists()) {
+        keystorePropsFile.inputStream().use { load(it) }
+    }
 }
 
 android {
@@ -21,13 +35,41 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    /**
+     * 发布签名（M7-06）。
+     *
+     * 写成"**配置文件存在才创建**"是刻意的：这样换台机器 / 别人 clone 仓库后
+     * 没有 keystore 也能正常 `assembleDebug` 与跑单测（只是打不出**签名版** release），
+     * 不会一上来就构建失败。
+     */
+    signingConfigs {
+        if (keystorePropsFile.exists()) {
+            create("release") {
+                storeFile = rootProject.file(keystoreProps.getProperty("storeFile"))
+                storePassword = keystoreProps.getProperty("storePassword")
+                keyAlias = keystoreProps.getProperty("keyAlias")
+                keyPassword = keystoreProps.getProperty("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // ★ M7-06：开启 R8 压缩 + 混淆。
+            //   在此之前是 false —— 也就是说 app/proguard-rules.pro **从未生效过**（体检发现 9）。
+            //   风险集中在"靠反射加载的库"（TFLite GPU/NNAPI、DataStore、布局里的自定义 View），
+            //   规则见 proguard-rules.pro，且**必须真机点一遍功能**才算验收（编译期看不出这类问题）。
+            isMinifyEnabled = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            if (keystorePropsFile.exists()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+            // 资源压缩（shrinkResources）暂不开：本项目资源都是静态引用、理论上安全，
+            // 但"能省多少"与"会不会误删"都该在真机确认过再开，属下一步的小优化。
+            isShrinkResources = false
         }
     }
 
