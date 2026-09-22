@@ -59,6 +59,9 @@
     改完用脚本把**全部改动点**逐个核对（只核对最后一处正是最容易漏网的方式）。
 34. ★ **改动前先核对代码现状**，别照着计划里的"动作清单"重复劳动：计划写着"改 BeautyProcessor 为滚动行缓冲"，
     但该步早在 M1-04 已完成。动手前读一眼目标函数 + 搜关键改动是否已存在。
+35. ★ **阈值/常量"声明了"不等于"生效了"** —— M6-08 的 `WB_DEADZONE`（2% 死区）写在常量与文档里，
+    但 `clampGain` 实际用的是另一个 0.4% 容差 → 表现是"只偏色 0.8% 的照片也会被动手修"。
+    与"字段声明了但从未赋值"是同一类问题：**关键常量要用临界值卡在两侧的单测证明它真的在起作用**。
 
 ---
 
@@ -73,7 +76,9 @@
   - `scene_model.tflite` = EfficientNet-Lite0（17.7MB，ImageNet 1000 类）
   - 打包必须 `noCompress += "tflite"`。★ 原"单模型 ≤5MB"红线已被突破（老表确认接受 ~80MB APK）。美学打分已降级为规则。
 
-- **设置** `settings/SettingsStore.kt`：新增项改四处 —— Settings 字段 + KEY 常量 + `toSettings()`/`writeFrom()` + setter。
+- **设置** `settings/SettingsStore.kt`：新增一项要动**六处** —— Settings 字段 + KEY 常量 + `toSettings()` + `writeFrom()`
+  + 便利 setter + `diff()`（另在 `loadBlocking()` 的日志里带上一句）。键用常量，改完跑 `node tools/verify-settings-keys.js`
+  验证"读写对称 + 字段数与键数一致"（键是字符串，读写不一致编译器不报错）。
 
 - **相机** `camera/`：CameraController、FrameConverter（唯一图像转换）、DeviceCapability、Camera2ParamApplier、CameraZoomController；
   `debug/PerfMonitor` + `PerfOverlay`。
@@ -114,6 +119,11 @@
     + `ui/EraseOverlayView.kt`（涂抹笔刷层）+ `ImageOps.inpaint`（Bitmap↔IntArray 搬运）。
     渲染链顺序 **消除（全图）→ 裁剪 → 缩放 → 调色**。★ 消除掩码是"要一起变的东西"**第六样**；导出时掩码缩放后按原分辨率重做。
     ★ 简化版 inpainting：均匀背景好、复杂纹理有糊块。
+  - M6-08 一键轻修（B3）：`params/AutoEnhance.kt`（**全纯函数**：`analyze` 统计 / `planFrom` 保守计划 /
+    `mergeLevel` + `mergeBeauty` 合并）+ `params/ImageAdjuster` 的可选 `customGains`（自定义通道增益，
+    优先于枚举白平衡且**不叠加**）。接入在 `CaptureHandler` 拍照链 ⓪ 步（先把成片缩到 160px 统计）。
+    ★ 保守红线：白平衡 ±7% + **2% 死区**、色调 ≤±6 档、美颜只给兜底档且与用户**取较大值**、
+    用户手选白平衡时尊重用户；**取景画面刻意不变**（只作用成片）。开关存 Settings 第 7 项（默认关）。
 
 - **单测**：`app/src/test/java/...`，全过。`isReturnDefaultValues = true` 已开（可测带 Log 的工具类，但默认值可能 null/0 需警惕）。
   用例/套件数一律实测（`app/build/test-results/testDebugUnitTest/TEST-*.xml` 统计）。
