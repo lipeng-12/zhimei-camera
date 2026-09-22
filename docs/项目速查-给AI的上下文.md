@@ -91,6 +91,20 @@
     （`files/datastore/`）⇒ **用户换机恢复后设置全丢**，且完全不会被日常使用发现。
     正确写法：两个文件都只 `<include domain="file" path="datastore/"/>`。
     教训：**"从模板抄来的配置"也要当成代码来验证**（模板默认值往往和你的实现方式不匹配）。
+41. ★ **"构建失败但没有任何报错"优先怀疑进程被外部杀掉（内存）**（M8-01 实测）：
+    `assembleRelease` 连续三次**停在 `minifyReleaseWithR8` 之后、日志里既没有 FAILURE 也没有 OOM**
+    （耗时还固定在 ~2 分钟）—— 这是被杀而不是抛异常的特征。本机 15.7GB 内存但空闲仅 2.7GB，
+    Gradle 又默认按 **16 核**并发 ⇒ lint 跑完内存还没释放，R8 峰值再叠上去就超了。
+    处置：① `org.gradle.jvmargs` 提到 3GB + `MaxMetaspaceSize` 上限 + `org.gradle.workers.max=4`；
+    ② 把**重任务拆开跑**（`assembleRelease -x lintVitalRelease` 与 `lintVitalRelease` 分两次）。
+42. ★ **"到达上限"类的终结码不是失败**（M8-01 录像）：CameraX 的 `ERROR_DURATION_LIMIT_REACHED` /
+    `ERROR_FILE_SIZE_LIMIT_REACHED` 是**正常收尾并写出文件**的信号；当成失败提示 =
+    告诉用户「录满那一段白录了」。判"内容是否有效"要看**产出**（`numBytesRecorded > 0` 且 uri 非空），
+    不要看错误码是否为 NONE；这类"上限码"要单独归类并写单测钉死。
+    同理：**可选权限缺失不该拦死主功能**（无麦克风权限 → 录无声视频 + 提示，而不是不让录）。
+43. ★ **直接使用的 API，即使能靠传递依赖编译过，也要显式声明依赖**：`camera-video` 本是 `camera-view`
+    的传递依赖（不写也能编译），但代码一旦直接引用它，版本就受上游牵制 —— 哪天上游不再传递，
+    编译会毫无征兆地失败。这与易错点 7（依赖能否移除）是同一枚硬币的两面。
 
 ---
 
@@ -122,6 +136,12 @@
   画在**滤镜之后**；`CaptureSnapshot.watermarkText` 传"最终文字"（空串 = 不画，拍照线程零判断）。
 
 - **拍照** `capture/CaptureHandler.kt`：快门→相册编排 + 倒计时；独立单线程 executor。
+- **录像（M8-01）**：`camera/CameraController.kt` 的 `CameraMode`（PHOTO/VIDEO）+ `start(targetMode)`
+  + `bindOnce(...)`（两级降级：带滤镜不行就去掉滤镜重绑）+ `videoCapture` 属性；`Recorder` 实例复用。
+  编排在 `capture/VideoRecordingHandler.kt`（时长取 CameraX 回执、只在整秒变化刷 UI、`isBenignEnd` 区分上限码、
+  无麦克风权限录无声）；UI 在 `MainActivity`（`btnMode` 切模式、快门按模式分流、`recordingIndicator` 显示时长）。
+  ★ 录像模式**不绑 ImageAnalysis**（不需要 AI 取景，少一路流更稳更省电）→ 录像时 AI 引导/AI 面板都停用。
+  ★ 相册入口按类型分流（照片进编辑页、视频交播放器），靠 `lastMediaIsVideo` 记类型。
 
 - **A1 取景引导** `ai/composition/`（GeometryRules / FrameRecommender / AlignmentStateMachine）+ `ai/subject/` + `ui/CompositionOverlay.kt`
   （M5-05 `AutoCaptureTrigger` 帧驱动，勿另起 Handler）。
@@ -198,8 +218,11 @@
 - **混淆验收姿势**（对应易错点 39）：解包复检"必留项仍在 + 内部类已改名"，**两者都要看**。
 - **lint 是朋友**：`lintVitalRelease` 会在 release 构建时拦住致命问题
   （M7-06 就是靠它抓到备份规则的两个真 bug）。
+- ★ **lint 与 R8 在内存在紧张时要拆开跑**（M8-01 实测）：同一次构建里 lint 跑完内存尚未释放，
+  R8 的峰值再叠上去会被系统杀掉 —— 表现为「日志停在 `minifyReleaseWithR8` 且**没有任何报错**」。
+  拆法：`build.js "assembleRelease -x lintVitalRelease"` + `build.js lintVitalRelease`，两步都验证到。
 
 ---
 
 *本文件与 `.workbuddy/memory/MEMORY.md` 配套：记忆文件只留"最高频必守项 + 指路"，完整清单在此。*
-*最后更新：2026年9月22日*
+*最后更新：2026年9月22日（M8-01 视频录制管线）*
