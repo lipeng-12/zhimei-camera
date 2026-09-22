@@ -72,6 +72,12 @@
     水印"按比例缩字号"与"字号不小于 0.6 倍下限"在极端超宽时冲突 —— 正确语义是**下限优先**
     （宁可截断，也不让水印小到看不清）。我自己的测试期望先写错了（按比例算出 45，实际 54）。
     凡是有"两条规则可能在边界打架"的地方，都该有一条专门用例把优先级钉死。
+38. ★ **处理"外部来源"的图片必须读 EXIF 方向**（M7-03）：本 App 自己拍的照片在保存前已经把旋转
+    **烘焙进像素**（所以一直没遇到方向问题），但相册导入的（微信保存 / 其他相机）常常是
+    "**像素躺着 + EXIF 标了 6**"，不读就会竖图横躺 —— 而且用户会以为"是这个 App 把图转坏了"。
+    EXIF 1~8 恰好就是 D4 的 8 个元素 → **查表**成编辑页的方向账本，别自己发明映射；
+    ★ 映射表要用**两套独立手段**验证（另写一套点映射实现 + D4 群恒等式），5/7 两个"转置"最容易写反。
+    另外：**读取外部数据的失败不该让主流程失败**（读 EXIF 失败 = 按正常处理 + 记 `w` 日志）。
 
 ---
 
@@ -119,6 +125,9 @@
 - **B 拍后处理（M6）**：`image/ImageIo.kt` = 图片读写唯一实现（非破坏性 `saveToGallery` / `decodeSampled` 先读尺寸再 2 的幂降采样 /
   `readImageSize` 只读头 / `queryLatestPhoto`），拍照与编辑共用。
   - M6-01 `editor/EditorActivity.kt`：解码与保存独立单线程；退出先断 View 引用再 recycle。
+    M7-03 起也支持**相册导入**（任意 uri，长按主界面相册按钮 → Photo Picker）：
+    初始方向取自 EXIF（`editor/ExifOrientation.kt` 纯函数查表 1~8 → 方向账本）；
+    `ImageIo.readExifOrientation` 只回报**原始取值**，翻译留给编辑页 —— 保持 `image` 包不反向依赖 `editor` 包。
   - M6-02 几何：`editor/CropBox.kt`（`EditorGeometry` 纯几何唯一出处）+ `editor/Orientation.kt`（＝D4 的 8 态）
     + `editor/ImageOps.kt` + `ui/CropOverlayView.kt`。
     ★ 导出按原分辨率重做；翻转＝**r 反号 + 镜像取反**（`F·R=R⁻¹·F`）；`createBitmap(filter=false)`；裁剪框存归一化并随旋转/翻转变换。
