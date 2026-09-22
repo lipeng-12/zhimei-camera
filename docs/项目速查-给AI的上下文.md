@@ -78,6 +78,19 @@
     EXIF 1~8 恰好就是 D4 的 8 个元素 → **查表**成编辑页的方向账本，别自己发明映射；
     ★ 映射表要用**两套独立手段**验证（另写一套点映射实现 + D4 群恒等式），5/7 两个"转置"最容易写反。
     另外：**读取外部数据的失败不该让主流程失败**（读 EXIF 失败 = 按正常处理 + 记 `w` 日志）。
+39. ★ **开了 R8/混淆之后，"打包成功"不等于"安全"——要解包复检两类事实**（M7-06）：
+    ① **必留项仍在**（TFLite GPU/NNAPI、CameraX、Activity、布局里的自定义 View、**枚举成员名**）；
+    ② **纯内部类确实被改名了**（证明 R8 真在干活，而不是"看起来成功其实没跑"）。
+    ★ 特别提醒：**设置项存的是枚举名**，keep `values()/valueOf()` 不够，枚举常量名本身也要保（R8 默认会保，但别依赖默认）。
+    另外三条构建事实：Kotlin DSL 里 `java.util.Properties` 会被解析成 Gradle 的 `java` **扩展**
+    （必须显式 `import java.util.Properties`）；release 会跑 `lintVital`，`lint-gradle` **只在 Google Maven**
+    （首次需 `GRADLE_ONLINE=1`，之后可离线）；签名配置写成"文件存在才启用"，缺 keystore 时仍能 debug 构建。
+40. ★ **lint 的 `FullBackupContent` 检查能抓到"备份规则写错"这类隐形 bug**（M7-06 实测）：
+    模板生成的 `backup_rules.xml` 用了 `no_backup`/`cache` domain（这两个只属于 Android 12 的
+    `data-extraction-rules`），且 include 的是 `sharedpref` —— 而**本项目设置存在 DataStore**
+    （`files/datastore/`）⇒ **用户换机恢复后设置全丢**，且完全不会被日常使用发现。
+    正确写法：两个文件都只 `<include domain="file" path="datastore/"/>`。
+    教训：**"从模板抄来的配置"也要当成代码来验证**（模板默认值往往和你的实现方式不匹配）。
 
 ---
 
@@ -168,6 +181,23 @@
   `adb logcat -c` → `adb shell am start -n com.zhimei.camera/.MainActivity` → `adb logcat -d | grep -E "FATAL|加载成功|降级"`。
 - 抓崩溃：`adb logcat -d -b crash`。
 - ★ 真机首跑暴露的问题，**JVM 单测永远抓不到**（单测不加载真实 dex）——关键能力（模型加载、GPU、native）必须真机验证。
+
+---
+
+## 四、发布与构建（M7-06 起）
+
+- **Debug**：`node …\build.js assembleDebug` / `testDebugUnitTest`（技能 `android-offline-build`）
+- **Release（含 R8 混淆）**：`node …\build.js assembleRelease`
+  - ★ **首次需要 `GRADLE_ONLINE=1`**：`lintVital` 依赖 `com.android.tools.lint:lint-gradle`，
+    它只在 **Google Maven**（`dl.google.com` 直连可达），本地缓存通常没有；拉到一次之后即可离线
+  - 产物：`app/build/outputs/apk/release/app-release.apk`（**68MB**，R8 后比 debug 小约 12MB）
+  - 混淆映射表：`app/build/outputs/mapping/release/mapping.txt` —— 线上还原崩溃堆栈要它
+- **签名**：`zhimei-release.jks` + `keystore.properties`（**都在 .gitignore 里，绝不入库**）；
+  配置读法是"文件存在才启用"，缺了也能 debug 构建。
+  ★ 一旦用于正式发布，**签名文件丢了就再也无法更新已装机的 App**（Android 要求更新包签名一致）。
+- **混淆验收姿势**（对应易错点 39）：解包复检"必留项仍在 + 内部类已改名"，**两者都要看**。
+- **lint 是朋友**：`lintVitalRelease` 会在 release 构建时拦住致命问题
+  （M7-06 就是靠它抓到备份规则的两个真 bug）。
 
 ---
 
