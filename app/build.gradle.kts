@@ -116,6 +116,11 @@ dependencies {
     implementation("androidx.camera:camera-camera2:$cameraxVersion")
     implementation("androidx.camera:camera-lifecycle:$cameraxVersion")
     implementation("androidx.camera:camera-view:$cameraxVersion")
+    // M8-01 录像：VideoCapture / Recorder 直接来自 camera-video。
+    // ★ 它本来是 camera-view 的**传递依赖**（不写这行也能编译），但既然代码里直接使用它，
+    //   就应当显式声明 —— 传递依赖的版本受上游牵制，哪天 camera-view 不再依赖它，
+    //   编译会毫无征兆地失败。这与 M7-06 补 tensorflow-lite-gpu-api 是同一类问题，只是方向相反。
+    implementation("androidx.camera:camera-video:$cameraxVersion")
 
     // TensorFlow Lite —— 全部走**原生 Interpreter API**（统一封装在 ai/ModelRunner.kt）。
     // tensorflow-lite-support 全程未被使用，已于 M1-01 移除。

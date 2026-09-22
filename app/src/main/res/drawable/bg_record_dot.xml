@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  录像中的红点（M8-01）：与时长文字一起构成"正在录制"的指示条。
+  用纯色圆点而不是图片 —— 任意屏幕密度下都是清晰的正圆。
+-->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="oval">
+    <solid android:color="@color/error" />
+    <size
+        android:width="10dp"
+        android:height="10dp" />
+</shape>

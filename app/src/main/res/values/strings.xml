@@ -155,4 +155,16 @@
     <string name="guide_place_subject">将主体放在%s</string>
     <string name="guide_golden_point">黄金分割点</string>
     <string name="guide_third_line">三分线交叉点</string>
+
+    <!-- 录像（M8-01） -->
+    <string name="mode_photo">切换到拍照</string>
+    <string name="mode_video">切换到录像</string>
+    <string name="video_time_placeholder">00:00</string>
+    <string name="take_video">开始录像</string>
+    <string name="stop_video">停止录像</string>
+    <string name="video_switching">正在切换相机模式…</string>
+    <string name="video_mode_hint">录像模式 · 点圆点开始录制（最长 %d 分钟）</string>
+    <string name="video_recording_hint">正在录制 · 点方块停止并保存</string>
+    <string name="video_play_failed">无法播放这段视频</string>
+    <string name="video_switch_failed">切换模式失败，请重试</string>
 </resources>

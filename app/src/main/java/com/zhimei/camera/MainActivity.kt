@@ -1,6 +1,7 @@
 package com.zhimei.camera
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.os.Build
@@ -16,6 +17,7 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
+import android.content.res.ColorStateList
 import androidx.core.content.ContextCompat
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.slider.Slider
@@ -48,6 +50,7 @@ import com.zhimei.camera.camera.DeviceCapability
 import com.zhimei.camera.camera.FrameConverter
 import com.zhimei.camera.capture.CaptureHandler
 import com.zhimei.camera.capture.CaptureSnapshot
+import com.zhimei.camera.capture.VideoRecordingHandler
 import com.zhimei.camera.capture.WatermarkRenderer
 import com.zhimei.camera.databinding.ActivityMainBinding
 import com.zhimei.camera.debug.PerfMonitor
@@ -291,6 +294,21 @@ class MainActivity : AppCompatActivity() {
      */
     private lateinit var captureHandler: CaptureHandler
 
+    /**
+     * 录像编排（M8-01）。与 [captureHandler] 并列：一个管“按下快门→成片”，一个管“这一段视频”。
+     *
+     * 不并入 CaptureHandler 的理由：两者产出物（JPEG 位图 vs MP4 文件）、依赖的用例
+     * （ImageCapture vs VideoCapture）、失败面（内存不足 vs 编码器/存储）完全不同，
+     * 混在一起只会让那个类长成“什么都管”的上帝类。
+     */
+    private lateinit var videoRecordingHandler: VideoRecordingHandler
+
+    /** 当前是否录像模式（★ 主线程独占）。 */
+    private var isVideoMode = false
+
+    /** 是否正在录制（★ 主线程独占）。快门行为、按钮禁用、模式切换拦截都以它为准。 */
+    private var isRecording = false
+
     // 滤镜
     private val filterProcessor = FilterProcessor()
     private var currentFilter = FilterProcessor.FilterType.NONE
@@ -303,8 +321,15 @@ class MainActivity : AppCompatActivity() {
      */
     private var currentFilterIntensity = 1f
 
-    // 最后一张照片URI
-    private var lastPhotoUri: android.net.Uri? = null
+    /**
+     * 最近一次产出的媒体（照片或视频）+ 它是不是视频。
+     *
+     * ★ 为什么要连“类型”一起记（M8-01）：相册按钮的行为要跟着变 ——
+     *   照片进编辑页、视频交系统播放器。只记 URI 不记类型的话，
+     *   录完视频再点相册会把 mp4 塞给图片解码器，用户只会得到一个“打不开”。
+     */
+    private var lastMediaUri: android.net.Uri? = null
+    private var lastMediaIsVideo = false
 
     // 构图 - 默认只显示九宫格
     private val compositionTypes = listOf(
@@ -404,12 +429,31 @@ class MainActivity : AppCompatActivity() {
             beautyProcessor = beautyProcessor,
             filterProcessor = filterProcessor,
             onCaptureButtonEnabled = { enabled -> binding.btnCapture.isEnabled = enabled },
-            onPhotoSaved = { uri -> lastPhotoUri = uri },
+            onPhotoSaved = { uri -> lastMediaUri = uri },
             onToast = { msg -> Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() },
             onCountdownTick = { seconds -> binding.tvTimer.text = seconds.toString() },
             onCountdownVisibility = { visible ->
                 binding.tvTimer.visibility = if (visible) View.VISIBLE else View.GONE
             },
+        )
+
+        // 录像编排（M8-01）：与拍照管线并列，各管各的产出物。
+        // ★ 录音权限是“可选能力”：没有就录无声视频，而不是不让录（见 VideoRecordingHandler 类注释）。
+        videoRecordingHandler = VideoRecordingHandler(
+            context = this,
+            getVideoCapture = { cameraController.videoCapture },
+            hasAudioPermission = {
+                ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+                        PackageManager.PERMISSION_GRANTED
+            },
+            onRecordingStarted = { updateRecordingUi(true) },
+            onRecordingFinished = { updateRecordingUi(false) },
+            onDurationChanged = { text -> binding.tvRecordingTime.text = text },
+            onSaved = { uri ->
+                lastMediaUri = uri
+                lastMediaIsVideo = true
+            },
+            onToast = { msg -> Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() },
         )
 
         setupUI()
@@ -439,13 +483,19 @@ class MainActivity : AppCompatActivity() {
             true
         }
 
-        // 拍照（M1-07 第 2 步：快门与倒计时编排已收进 CaptureHandler）
+        // 快门（M8-01）：拍照模式走 CaptureHandler，录像模式在「开始/停止」之间切换。
+        // 差异集中在 onShutterClicked 里，监听器本身保持一行。
         binding.btnCapture.setOnClickListener {
-            captureHandler.capture()
+            onShutterClicked()
         }
         // 确保按钮可用
         binding.btnCapture.isEnabled = true
         binding.btnCapture.isClickable = true
+
+        // 模式切换（M8-01）：拍照 ⇄ 录像。切换会重新绑定相机，几百毫秒，期间按钮禁用
+        binding.btnMode.setOnClickListener {
+            switchCameraMode()
+        }
 
         // 切换摄像头
         binding.btnSwitchCamera.setOnClickListener {
@@ -595,10 +645,10 @@ class MainActivity : AppCompatActivity() {
             Log.d(TAG, "瘦脸档位设为 $it → 当前美颜: ${beautyProcessor.getSettingsDescription(beautySettings)}")
         })
 
-        // 相册入口（M6-01 / M7-03）：
-        // 点击 = 编辑最近拍摄的照片；**长按 = 从系统相册导入任意旧照片**（规格 D1）
+        // 相册入口（M6-01 / M7-03 / M8-01）：
+        // 点击 = 看最近一次产出（照片进编辑页、视频交播放器）；**长按 = 从系统相册导入旧照片**（规格 D1）
         binding.btnGallery.setOnClickListener {
-            openLastPhoto()
+            openLastMedia()
         }
         binding.btnGallery.setOnLongClickListener {
             pickFromGallery()
@@ -1592,32 +1642,204 @@ class MainActivity : AppCompatActivity() {
     // 2026-09-20（M1-07 第 2 步）：Bitmap.transform 随拍照管线一并搬进 CaptureHandler。
     // 本类不再持有任何图像转换 / 位图处理的实现。
 
+    // ===== 录像（M8-01） =====
+
     /**
-     * 相册入口 → 进入**拍后编辑页**（M6-01）。
+     * 快门按下：拍照模式走拍照链路，录像模式在「开始 / 停止」之间切换。
      *
-     * 之前是交给系统看图器打开（`ACTION_VIEW`）；M6 起改为进自己的编辑页，
-     * 用户能直接对刚拍的照片做轻修，且保存时**另存为新图、原片不动**。
-     *
-     * 取图优先级：本次会话刚拍的 → 相册里最新的一张。
+     * 抽成一个方法而不是在监听器里写 if —— 监听器保持一行，行为差异集中在此处，
+     * 日志口径也统一。
      */
-    private fun openLastPhoto() {
-        Log.d(TAG, "打开编辑页: lastPhotoUri=$lastPhotoUri")
+    private fun onShutterClicked() {
+        if (!isVideoMode) {
+            captureHandler.capture()
+            return
+        }
+        if (isRecording) {
+            videoRecordingHandler.stop()
+        } else {
+            videoRecordingHandler.start()
+        }
+    }
+
+    /**
+     * 切换拍照 / 录像模式（M8-01）。
+     *
+     * ★ 切换会**重新绑定相机**（理由见 `CameraController.CameraMode`）：四路流并发多数机型不支持，
+     *   所以按用途分别绑定。重绑有几百毫秒停顿，期间禁用相关按钮并给出提示，避免连点触发多次重绑。
+     *
+     * ★ 录制中直接拒绝：重绑会打断录制（CameraX 报「源失效」），用户会白录一段。
+     */
+    private fun switchCameraMode() {
+        if (isRecording) {
+            Log.d(TAG, "模式切换被忽略：正在录制")
+            return
+        }
+        val target = if (isVideoMode) {
+            CameraController.CameraMode.PHOTO
+        } else {
+            CameraController.CameraMode.VIDEO
+        }
+        Log.i(TAG, "切换相机模式 → ${target.desc}")
+        setModeSwitchBusy(true)
+        cameraController.start(target) { success ->
+            setModeSwitchBusy(false)
+            if (!success) {
+                // 切失败就保持原模式：UI 与实际绑定的用例必须一致，
+                // 否则界面显示"录像模式"但相机其实还绑着拍照用例，按下快门什么也不会发生
+                Log.e(TAG, "切换相机模式失败，保持当前模式（录像=${isVideoMode}）")
+                Toast.makeText(this, getString(R.string.video_switch_failed), Toast.LENGTH_SHORT).show()
+                return@start
+            }
+            isVideoMode = target == CameraController.CameraMode.VIDEO
+            Log.i(TAG, "已进入${target.desc}模式: ${cameraController.summary()}")
+            updateModeUi()
+        }
+    }
+
+    /** 模式切换进行中：暂时关掉会触发重绑的入口，并给出提示（重绑有可见停顿）。 */
+    private fun setModeSwitchBusy(busy: Boolean) {
+        binding.btnMode.isEnabled = !busy
+        binding.btnCapture.isEnabled = !busy
+        binding.btnSwitchCamera.isEnabled = !busy
+        if (busy) {
+            binding.tvGuide.text = getString(R.string.video_switching)
+            binding.tvGuide.visibility = View.VISIBLE
+        }
+    }
+
+    /**
+     * 把当前模式落到界面：快门外观、模式按钮、以及「拍照专属能力」的可用性。
+     *
+     * ★ 切回拍照时**不主动恢复**取景提示行 —— 帧分析会立刻恢复投递，
+     *   AI 引导文案自己就会刷新（这里写死一句反而会和它抢着显示）。
+     */
+    private fun updateModeUi() {
+        val video = isVideoMode
+
+        // 模式按钮的图标表示「点它会切到什么」：拍照模式下显示摄像机（点了进录像）
+        binding.btnMode.setImageResource(if (video) R.drawable.ic_camera else R.drawable.ic_video)
+        binding.btnMode.contentDescription =
+            getString(if (video) R.string.mode_photo else R.string.mode_video)
+
+        // 快门外观：拍照 = 白底相机图标；录像待录 = 红底圆点；录制中 = 红底方块
+        binding.btnCapture.setImageResource(
+            when {
+                !video -> R.drawable.ic_camera
+                isRecording -> R.drawable.ic_stop
+                else -> R.drawable.ic_record
+            }
+        )
+        binding.btnCapture.backgroundTintList = ColorStateList.valueOf(
+            ContextCompat.getColor(this, if (video) R.color.error else R.color.white)
+        )
+        binding.btnCapture.contentDescription = getString(
+            when {
+                !video -> R.string.take_photo
+                isRecording -> R.string.stop_video
+                else -> R.string.take_video
+            }
+        )
+
+        // 拍照专属能力在录像模式下没有意义：它们都挂在 ImageCapture 或帧分析上，
+        // 留着可点只会让用户疑惑「为什么点了没反应」
+        val photoOnly = listOf(
+            binding.btnFilter, binding.btnComposition, binding.btnTimer,
+            binding.btnAutoCapture, binding.btnAutoEnhance, binding.btnWatermark
+        )
+        for (button in photoOnly) button.isEnabled = !video && !isRecording
+
+        // 取景遮罩与面板：录像时不绑帧分析（没有新数据），留着旧框只会误导
+        binding.compositionOverlay.visibility = if (video) View.GONE else View.VISIBLE
+        if (video) {
+            binding.filterPanel.visibility = View.GONE
+            binding.paramsPanel.visibility = View.GONE
+            binding.beautyDialog.visibility = View.GONE
+            binding.beautyControls.visibility = View.GONE
+        }
+
+        // 提示行：录像模式给专用文案；拍照模式交还给 AI 引导
+        when {
+            isRecording -> {
+                binding.tvGuide.text = getString(R.string.video_recording_hint)
+                binding.tvGuide.visibility = View.VISIBLE
+            }
+            video -> {
+                binding.tvGuide.text = getString(
+                    R.string.video_mode_hint,
+                    VideoRecordingHandler.MAX_DURATION_MS / 60_000L
+                )
+                binding.tvGuide.visibility = View.VISIBLE
+            }
+            else -> Log.v(TAG, "已切回拍照模式：取景提示交还 AI 引导")
+        }
+    }
+
+    /**
+     * 录制状态变化（M8-01）。
+     *
+     * ★ 录制中为什么把其它入口全关掉：切模式 / 切镜头都会**重新绑定相机**（重绑直接打断录制），
+     *   打开相册会让页面进入后台（同样中断）。与其让用户误触后丢掉一整段录像，
+     *   不如录制期间就把这些入口关上 —— 快门本身保持可用，它就是「停止」。
+     */
+    private fun updateRecordingUi(recording: Boolean) {
+        isRecording = recording
+        binding.recordingIndicator.visibility = if (recording) View.VISIBLE else View.GONE
+        if (!recording) {
+            binding.tvRecordingTime.text = getString(R.string.video_time_placeholder)
+        }
+        Log.i(TAG, if (recording) "录制状态：进行中（已禁用其它入口）" else "录制状态：已结束")
+
+        val others = listOf(
+            binding.btnMode, binding.btnSwitchCamera, binding.btnGallery,
+            binding.btnFilter, binding.btnComposition, binding.btnTimer,
+            binding.btnAutoCapture, binding.btnAutoEnhance, binding.btnWatermark
+        )
+        for (button in others) button.isEnabled = !recording
+
+        updateModeUi()
+    }
+
+    /**
+     * 相册入口 → 打开**最近一次产出**（M8-01 起照片与视频都走这里）。
+     *
+     * 分流规则：
+     * - **照片** → 进自己的拍后编辑页（M6 起）：可裁剪 / 调色 / 消除，保存时另存为新图、原片不动；
+     * - **视频** → 交系统播放器。★ 编辑页是**位图**编辑器，把 mp4 塞进去只会得到一个「打不开」，
+     *   所以按类型分流是必须的，不能一律进编辑页。
+     *
+     * 取图优先级：本次会话刚产出的 → 相册里最新的一张照片。
+     */
+    private fun openLastMedia() {
+        Log.d(TAG, "打开最近媒体: uri=$lastMediaUri, isVideo=$lastMediaIsVideo")
         try {
-            val uri = lastPhotoUri ?: ImageIo.queryLatestPhoto(this)?.also {
-                lastPhotoUri = it
+            val uri = lastMediaUri ?: ImageIo.queryLatestPhoto(this)?.also {
+                lastMediaUri = it
+                lastMediaIsVideo = false
                 Log.d(TAG, "从 MediaStore 找回最近一张照片: $it")
             }
             if (uri == null) {
-                Log.i(TAG, "相册无照片可编辑（${ImageIo.ALBUM_SUBDIR} 目录为空）")
-                // 顺带把"从相册导入"的入口告诉用户 —— 长按这种交互光看界面发现不了
+                Log.i(TAG, "相册无内容可打开（${ImageIo.ALBUM_SUBDIR} 目录为空）")
+                // 顺带把「从相册导入」的入口告诉用户 —— 长按这种交互光看界面发现不了
                 Toast.makeText(this, getString(R.string.import_hint_no_photo), Toast.LENGTH_LONG).show()
                 return
             }
-            startActivity(EditorActivity.intent(this, uri))
-            Log.d(TAG, "已进入编辑页: $uri")
+            if (lastMediaIsVideo) {
+                val intent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, "video/mp4")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                startActivity(intent)
+                Log.d(TAG, "已交给系统播放器: $uri")
+            } else {
+                startActivity(EditorActivity.intent(this, uri))
+                Log.d(TAG, "已进入编辑页: $uri")
+            }
         } catch (e: Exception) {
-            Log.e(TAG, "打开编辑页失败 (目标=$lastPhotoUri)", e)
-            Toast.makeText(this, "无法打开照片", Toast.LENGTH_SHORT).show()
+            // 视频没有可用的播放器也会走到这里（ActivityNotFoundException），提示要按类型区分
+            Log.e(TAG, "打开最近媒体失败 (目标=$lastMediaUri, isVideo=$lastMediaIsVideo)", e)
+            val msg = if (lastMediaIsVideo) getString(R.string.video_play_failed) else "无法打开照片"
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -1642,6 +1864,12 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
         Log.i(TAG, "onDestroy: 开始释放资源（分析线程池 / 拍照线程池 / 场景分类器 / 倒计时）")
         val releaseStartedAt = SystemClock.elapsedRealtime()
+
+        // ★ 录像控制器必须在解绑相机**之前**释放：它内部会先请求停止录制，
+        //   让 CameraX 把已录内容正常收尾写盘；反过来先解绑只会得到一次“源失效”中断。
+        if (::videoRecordingHandler.isInitialized) {
+            videoRecordingHandler.release()
+        }
 
         // 先解绑相机用例（M1-07 第一步拆出后交由 CameraController 负责）：
         // 停止向分析器投递新帧，再做下面「停线程 → 释放分类器」的收尾。

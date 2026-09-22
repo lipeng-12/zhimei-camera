@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  开始录制图标（M8-01）：实心圆点。
+  语义与系统相机一致 —— 红底 + 圆点 = "按这里开始录"。
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M12,12m-7,0a7,7 0 1,1 14,0a7,7 0 1,1 -14,0" />
+</vector>

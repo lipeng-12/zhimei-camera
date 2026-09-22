@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  停止录制图标（M8-01）：圆角方块。
+  录制中快门按钮由「圆点」变「方块」，这是相机类 App 的通用语义（方块 = 停止并保存）。
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M9,7h6c1.1,0 2,0.9 2,2v6c0,1.1 -0.9,2 -2,2H9c-1.1,0 -2,-0.9 -2,-2V9c0,-1.1 0.9,-2 2,-2z" />
+</vector>
