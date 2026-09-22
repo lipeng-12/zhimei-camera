@@ -69,7 +69,15 @@ data class Settings(
      * ★ 默认**关闭**：这是"机器替用户按快门"的侵入性行为，默认开启会让不明所以的用户
      * 被"自己拍照了"吓到。需要的人自己去开。
      */
-    val autoCaptureEnabled: Boolean = false
+    val autoCaptureEnabled: Boolean = false,
+
+    /**
+     * 一键轻修开关（M6-08，规格 B3）。
+     *
+     * ★ 默认**关闭**：规格明确「手动为主 + 可选轻修，绝不强制自动修图」。
+     * 打开后拍照时会自动做一次保守的白平衡/对比度微调与美颜兜底（详见 `params/AutoEnhance.kt`）。
+     */
+    val autoEnhanceEnabled: Boolean = false
 )
 
 /**
@@ -110,6 +118,7 @@ class SettingsStore private constructor(private val appContext: Context) {
         private val KEY_TIMER_SECONDS = intPreferencesKey("timer_seconds")
         private val KEY_FILTER_INTENSITY = intPreferencesKey("filter_intensity")
         private val KEY_AUTO_CAPTURE = booleanPreferencesKey("auto_capture_enabled")
+        private val KEY_AUTO_ENHANCE = booleanPreferencesKey("auto_enhance_enabled")
 
         /** 首次启动（或某个键缺失）时使用的默认值，与 [Settings] 默认构造保持同一份来源。 */
         private val DEFAULT = Settings()
@@ -161,7 +170,8 @@ class SettingsStore private constructor(private val appContext: Context) {
                         "美颜=${if (loaded.beautyEnabled) "开" else "关"}, " +
                         "滤镜=${loaded.filterName}, 辅助线=${loaded.compositionType}, " +
                         "倒计时=${loaded.timerSeconds}s, 滤镜强度=${loaded.filterIntensity}%, " +
-                        "自动拍摄=${if (loaded.autoCaptureEnabled) "开" else "关"}"
+                        "自动拍摄=${if (loaded.autoCaptureEnabled) "开" else "关"}, " +
+                        "一键轻修=${if (loaded.autoEnhanceEnabled) "开" else "关"}"
             )
             loaded
         } catch (e: Exception) {
@@ -219,6 +229,9 @@ class SettingsStore private constructor(private val appContext: Context) {
     /** 开/关构图就绪自动拍摄（M5-05）。 */
     fun setAutoCaptureEnabled(enabled: Boolean) = update { it.copy(autoCaptureEnabled = enabled) }
 
+    /** 开/关一键轻修（M6-08）。 */
+    fun setAutoEnhanceEnabled(enabled: Boolean) = update { it.copy(autoEnhanceEnabled = enabled) }
+
     // ===== 序列化 =====
 
     /** 比较前后差异，用于日志（只列出真正变化的字段）。 */
@@ -242,6 +255,9 @@ class SettingsStore private constructor(private val appContext: Context) {
         if (before.autoCaptureEnabled != after.autoCaptureEnabled) {
             changes += "自动拍摄 ${before.autoCaptureEnabled} → ${after.autoCaptureEnabled}"
         }
+        if (before.autoEnhanceEnabled != after.autoEnhanceEnabled) {
+            changes += "一键轻修 ${before.autoEnhanceEnabled} → ${after.autoEnhanceEnabled}"
+        }
         return if (changes.isEmpty()) "(无字段变化)" else changes.joinToString("，")
     }
 
@@ -251,7 +267,8 @@ class SettingsStore private constructor(private val appContext: Context) {
         compositionType = this[KEY_COMPOSITION_TYPE] ?: DEFAULT.compositionType,
         timerSeconds = this[KEY_TIMER_SECONDS] ?: DEFAULT.timerSeconds,
         filterIntensity = this[KEY_FILTER_INTENSITY] ?: DEFAULT.filterIntensity,
-        autoCaptureEnabled = this[KEY_AUTO_CAPTURE] ?: DEFAULT.autoCaptureEnabled
+        autoCaptureEnabled = this[KEY_AUTO_CAPTURE] ?: DEFAULT.autoCaptureEnabled,
+        autoEnhanceEnabled = this[KEY_AUTO_ENHANCE] ?: DEFAULT.autoEnhanceEnabled
     )
 
     private fun MutablePreferences.writeFrom(settings: Settings) {
@@ -261,5 +278,6 @@ class SettingsStore private constructor(private val appContext: Context) {
         this[KEY_TIMER_SECONDS] = settings.timerSeconds
         this[KEY_FILTER_INTENSITY] = settings.filterIntensity
         this[KEY_AUTO_CAPTURE] = settings.autoCaptureEnabled
+        this[KEY_AUTO_ENHANCE] = settings.autoEnhanceEnabled
     }
 }

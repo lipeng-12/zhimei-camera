@@ -170,6 +170,13 @@ class MainActivity : AppCompatActivity() {
     /** 自动拍摄开关（★ 主线程独占；默认关，见 Settings 的说明） */
     private var autoCaptureEnabled = false
 
+    // ===== M6-08：一键轻修（规格 B3）=====
+    // 拍照时按画面统计自动做一次**保守**的白平衡/对比度微调 + 美颜兜底。
+    // 推导逻辑全在纯函数 AutoEnhance 里，本类只持有开关状态（并在按快门时把开关交给拍照线程）。
+
+    /** 一键轻修开关（★ 主线程独占；默认关 —— 规格要求「绝不强制自动修图」） */
+    private var autoEnhanceEnabled = false
+
     // ===== M4-04：智能焦段推荐（主体占比 → 焦段档位）=====
     // 线程分工：占比计算与档位决策（纯函数）+ 变焦下发都收口到主线程。
 
@@ -453,6 +460,18 @@ class MainActivity : AppCompatActivity() {
             ).show()
         }
         updateAutoCaptureButton()
+
+        // 一键轻修开关（M6-08）：拍照时自动做一次保守的提亮与校正
+        binding.btnAutoEnhance.setOnClickListener {
+            setAutoEnhanceEnabled(!autoEnhanceEnabled)
+            Toast.makeText(
+                this,
+                if (autoEnhanceEnabled) getString(R.string.auto_enhance_tip_on)
+                else getString(R.string.auto_enhance_tip_off),
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+        updateAutoEnhanceButton()
 
         // 滤镜按钮
         binding.btnFilter.setOnClickListener { toggleFilterPanel() }
@@ -989,6 +1008,29 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    // ===== M6-08：一键轻修（规格 B3）=====
+
+    /**
+     * 开关一键轻修（★ 主线程）。
+     *
+     * 这里只记状态 + 落盘，**取景画面不做任何变化** —— 轻修作用在成片（按快门那一刻的原始数据），
+     * 取景保持真实。否则用户会看到"预览和拍出来的不一样"，那是最难解释的一类问题。
+     */
+    private fun setAutoEnhanceEnabled(enabled: Boolean) {
+        autoEnhanceEnabled = enabled
+        settingsStore.setAutoEnhanceEnabled(enabled)   // 持久化（第 7 项）
+        updateAutoEnhanceButton()
+        Log.i(TAG, "一键轻修 → ${if (enabled) "开" else "关"}")
+    }
+
+    /** 刷新一键轻修按钮的视觉状态（开启全亮、关闭半透明）。 */
+    private fun updateAutoEnhanceButton() {
+        binding.btnAutoEnhance.alpha = if (autoEnhanceEnabled) 1f else 0.45f
+        binding.btnAutoEnhance.contentDescription = getString(
+            if (autoEnhanceEnabled) R.string.auto_enhance_on else R.string.auto_enhance_off
+        )
+    }
+
     /**
      * 按帧驱动自动拍摄判定（★ **只在主线程调用**，M5-05）。
      *
@@ -1155,6 +1197,8 @@ class MainActivity : AppCompatActivity() {
             contrast = parameterManager.getCurrentContrast(),
             whiteBalance = parameterManager.getCurrentWhiteBalance(),
             sharpness = parameterManager.getCurrentSharpness(),
+            // M6-08：一键轻修开关。参数本身要等照片拍出来才能统计推导，所以这里只带"要不要做"。
+            autoEnhanceEnabled = autoEnhanceEnabled
         )
     }
 
@@ -1188,12 +1232,16 @@ class MainActivity : AppCompatActivity() {
         // ⑤ 美颜开关
         isBeautyEnabled = saved.beautyEnabled
 
+        // ⑥ 一键轻修开关（M6-08）：这里只恢复状态，按钮视觉在 setupUI 里统一刷新
+        autoEnhanceEnabled = saved.autoEnhanceEnabled
+
         Log.i(
             TAG,
             "已恢复上次设置：滤镜=${currentFilter.displayName}，" +
                     "构图=${compositionTypes[currentCompositionIndex].displayName}，" +
                     "倒计时=${timerManager.getDisplayText()}，" +
-                    "美颜=${if (isBeautyEnabled) "开" else "关"}"
+                    "美颜=${if (isBeautyEnabled) "开" else "关"}，" +
+                    "一键轻修=${if (autoEnhanceEnabled) "开" else "关"}"
         )
     }
 

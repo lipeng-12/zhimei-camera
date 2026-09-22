@@ -7,6 +7,7 @@ import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
 import android.os.SystemClock
 import android.util.Log
+import kotlin.math.abs
 
 /**
  * 图像调节器
@@ -21,8 +22,10 @@ import android.util.Log
  *  - saturation 饱和度：-20 ~ +20
  *  - contrast   对比度：-20 ~ +20
  *  - sharpness  锐度  ：-20 ~ +20
- *  - brightness 亮度  ：-20 ~ +20（M6-03 新增；拍照链路暂未接入，编辑页在用）
+ *  - brightness 亮度  ：-20 ~ +20（M6-03 新增；拍照链路仅「一键轻修」会用到）
  *  - whiteBalance 白平衡：WhiteBalance 枚举 → 通道增益
+ *  - customGains 自定义通道增益：长度 3（单位增益为 1），**优先于枚举白平衡**
+ *    （一键轻修 M6-08 的自动白平衡用它；两者同时给出时不会叠加，避免双重校正）
  *
  * 实现说明：
  *  - 亮度/饱和度/对比度/白平衡都是逐像素线性变换，用 ColorMatrix 一次性合成后绘制，开销极低
@@ -40,6 +43,9 @@ object ImageAdjuster {
     /** 亮度偏移上限（brightness = ±20 时对应 ±51 灰阶，约 ±20%） */
     private const val MAX_BRIGHTNESS_OFFSET = 51f
 
+    /** 通道增益视为"中性（= 1）"的容差：小于它就不做任何处理 */
+    private const val NEUTRAL_GAIN_EPS = 0.004f
+
     /**
      * 判断这组参数是否会产生可见变化。
      * 全部为默认值时直接跳过处理，省掉一次整图拷贝。
@@ -49,15 +55,20 @@ object ImageAdjuster {
         contrast: Int,
         whiteBalance: ParameterManager.WhiteBalance,
         sharpness: Int,
-        brightness: Int = 0
+        brightness: Int = 0,
+        customGains: FloatArray? = null
     ): Boolean {
+        val customWbActive = customGains != null && customGains.size == 3 && !isNeutralGains(customGains)
         val visible = saturation != 0 ||
                 contrast != 0 ||
                 sharpness != 0 ||
                 brightness != 0 ||
+                customWbActive ||
                 whiteBalance != ParameterManager.WhiteBalance.AUTO
         Log.v(TAG, "参数可见性判定: 亮度=$brightness 饱和度=$saturation 对比度=$contrast " +
-                "白平衡=${whiteBalance.displayName} 锐度=$sharpness → ${if (visible) "需要处理" else "全部默认，跳过"}")
+                "白平衡=${whiteBalance.displayName} 锐度=$sharpness " +
+                "自动白平衡=${if (customWbActive) "有" else "无"} → " +
+                "${if (visible) "需要处理" else "全部默认，跳过"}")
         return visible
     }
 
@@ -73,20 +84,25 @@ object ImageAdjuster {
         contrast: Int,
         whiteBalance: ParameterManager.WhiteBalance,
         sharpness: Int,
-        brightness: Int = 0
+        brightness: Int = 0,
+        customGains: FloatArray? = null
     ): Bitmap {
         val startedAt = SystemClock.elapsedRealtime()
+        val gainsText =
+            if (customGains != null) ", 自定义增益=${customGains.contentToString()}" else ""
         Log.d(TAG, "开始图像调节: 输入 ${source.width}x${source.height}, 亮度=$brightness, " +
-                "饱和度=$saturation, 对比度=$contrast, 白平衡=${whiteBalance.displayName}, 锐度=$sharpness")
+                "饱和度=$saturation, 对比度=$contrast, 白平衡=${whiteBalance.displayName}, " +
+                "锐度=$sharpness$gainsText")
 
         // 白平衡 / 亮度 / 饱和度 / 对比度 合成一个 ColorMatrix，一次绘制完成
+        val customWbActive = customGains != null && customGains.size == 3 && !isNeutralGains(customGains)
         val toneNeeded = saturation != 0 || contrast != 0 || brightness != 0 ||
-                whiteBalance != ParameterManager.WhiteBalance.AUTO
+                whiteBalance != ParameterManager.WhiteBalance.AUTO || customWbActive
         var bitmap = if (toneNeeded) {
             val matrixStartedAt = SystemClock.elapsedRealtime()
             val result = applyColorMatrix(
                 source,
-                buildColorMatrix(saturation, contrast, whiteBalance, brightness)
+                buildColorMatrix(saturation, contrast, whiteBalance, brightness, customGains)
             )
             Log.d(TAG, "色彩矩阵应用完成: ${result.width}x${result.height}, " +
                     "耗时=${SystemClock.elapsedRealtime() - matrixStartedAt}ms")
@@ -123,15 +139,25 @@ object ImageAdjuster {
         saturation: Int,
         contrast: Int,
         whiteBalance: ParameterManager.WhiteBalance,
-        brightness: Int = 0
+        brightness: Int = 0,
+        customGains: FloatArray? = null
     ): ColorMatrix {
         val result = ColorMatrix() // 单位阵
         val applied = mutableListOf<String>()
 
-        val wb = whiteBalanceMatrix(whiteBalance)
+        // ★ 自定义通道增益（一键轻修 M6-08 的自动白平衡）优先于枚举白平衡：
+        //   两者同时存在时以自定义为准，避免"自动算出的校正"与"用户手选的校正"叠加成双重校正。
+        val wb = channelGainsMatrix(customGains) ?: whiteBalanceMatrix(whiteBalance)
         if (wb != null) {
             result.postConcat(wb)
-            applied.add("白平衡(${whiteBalance.displayName})")
+            applied.add(
+                if (customGains != null && !isNeutralGains(customGains)) {
+                    "自动白平衡(${"%.3f".format(customGains[0])}/" +
+                            "${"%.3f".format(customGains[1])}/${"%.3f".format(customGains[2])})"
+                } else {
+                    "白平衡(${whiteBalance.displayName})"
+                }
+            )
         }
 
         if (brightness != 0) {
@@ -219,6 +245,36 @@ object ImageAdjuster {
             )
         )
     }
+
+    /**
+     * 通道增益矩阵（自定义 R/G/B 增益）。
+     *
+     * 与 [whiteBalanceMatrix] 的区别**只在来源**：那边是用户从固定选项里选的色温预设，
+     * 这边是一键轻修（M6-08）**从画面统计里算出来的**增益。矩阵构造完全一样，
+     * 所以共用同一个类 —— 全项目只允许存在一处"白平衡怎么变成矩阵"的实现。
+     *
+     * @param gains 长度 3、单位增益为 1；传入 null 或全为中性时返回 null，表示"不动手"
+     */
+    private fun channelGainsMatrix(gains: FloatArray?): ColorMatrix? {
+        if (gains == null) return null
+        if (gains.size != 3) {
+            Log.w(TAG, "通道增益长度非法（${gains.size}），忽略这次白平衡")
+            return null
+        }
+        if (isNeutralGains(gains)) return null
+        return ColorMatrix(
+            floatArrayOf(
+                gains[0], 0f, 0f, 0f, 0f,
+                0f, gains[1], 0f, 0f, 0f,
+                0f, 0f, gains[2], 0f, 0f,
+                0f, 0f, 0f, 1f, 0f
+            )
+        )
+    }
+
+    /** 三个通道增益是否都等于 1（容差 [NEUTRAL_GAIN_EPS]，避免浮点噪声触发整图处理）。 */
+    private fun isNeutralGains(gains: FloatArray): Boolean =
+        gains.size == 3 && gains.all { abs(it - 1f) <= NEUTRAL_GAIN_EPS }
 
     private fun applyColorMatrix(source: Bitmap, matrix: ColorMatrix): Bitmap {
         val result = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)

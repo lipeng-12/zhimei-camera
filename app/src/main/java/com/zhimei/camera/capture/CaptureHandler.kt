@@ -12,10 +12,12 @@ import androidx.core.content.ContextCompat
 import com.zhimei.camera.beauty.BeautyProcessor
 import com.zhimei.camera.beauty.FaceGeometry
 import com.zhimei.camera.camera.FrameConverter
+import com.zhimei.camera.editor.ImageOps
 import com.zhimei.camera.filter.FilterProcessor
 import com.zhimei.camera.filter.LutApplier
 import com.zhimei.camera.filter.LutSampler
 import com.zhimei.camera.image.ImageIo
+import com.zhimei.camera.params.AutoEnhance
 import com.zhimei.camera.params.ImageAdjuster
 import com.zhimei.camera.params.ParameterManager
 import com.zhimei.camera.timer.TimerManager
@@ -74,6 +76,13 @@ class CaptureHandler(
 
         /** 等待拍照线程池终止的最长时间（毫秒） */
         private const val EXECUTOR_SHUTDOWN_TIMEOUT_MS = 500L
+
+        /**
+         * 一键轻修做画面统计时，先把成片缩到的最长边（M6-08）。
+         *
+         * 160 足够看清"整体偏不偏色、亮不亮、灰不灰"；再大只是白费时间与内存。
+         */
+        private const val ENHANCE_SAMPLE_SIZE = 160
     }
 
     /** 拍照专用线程池，与分析帧线程（[com.zhimei.camera.camera.CameraController] 的 analysisExecutor）隔离。 */
@@ -193,16 +202,38 @@ class CaptureHandler(
 
                         var bitmap = source
                         try {
-                            // ① 应用美颜
-                            if (snapshot.beautyEnabled && snapshot.beautySettings.isEnabled) {
+                            // ⓪ 一键轻修（M6-08）：按画面统计推导一套**保守**参数，供 ①② 两步使用。
+                            //    放在最前面是因为它只"决定参数"、不碰像素；真正生效在下面两步。
+                            val enhance = if (snapshot.autoEnhanceEnabled) {
+                                deriveEnhancePlan(source)
+                            } else {
+                                null
+                            }
+
+                            // ① 应用美颜（轻修开启时用"用户档位 ⊔ 轻修兜底档"的结果）
+                            val beautyToApply = if (enhance != null) {
+                                AutoEnhance.mergeBeauty(snapshot.beautySettings, enhance)
+                            } else {
+                                snapshot.beautySettings
+                            }
+                            // ★ 轻修开启时**即使美颜开关没开也做** —— 它就是"懒人直出"的入口，
+                            //   否则用户开了轻修却发现"美颜没生效"，会以为功能坏了
+                            val beautyOn =
+                                (snapshot.beautyEnabled || enhance != null) && beautyToApply.isEnabled
+                            if (beautyOn) {
                                 val beautyStartedAt = SystemClock.elapsedRealtime()
                                 bitmap = bitmap.transform {
-                                    beautyProcessor.applyBeauty(it, snapshot.beautySettings, snapshot.face)
+                                    beautyProcessor.applyBeauty(it, beautyToApply, snapshot.face)
                                 }
                                 Log.d(
                                     TAG,
-                                    "① 美颜完成: ${beautyProcessor.getSettingsDescription(snapshot.beautySettings)}, " +
-                                            "耗时=${SystemClock.elapsedRealtime() - beautyStartedAt}ms"
+                                    "① 美颜完成: ${beautyProcessor.getSettingsDescription(beautyToApply)}" +
+                                            if (enhance != null && !snapshot.beautyEnabled) {
+                                                "（一键轻修兜底档）"
+                                            } else {
+                                                ""
+                                            } +
+                                            ", 耗时=${SystemClock.elapsedRealtime() - beautyStartedAt}ms"
                                 )
                             } else {
                                 Log.d(
@@ -213,26 +244,56 @@ class CaptureHandler(
                                 )
                             }
 
-                            // ② 应用饱和度/对比度/白平衡/锐度
+                            // ② 应用亮度/饱和度/对比度/白平衡/锐度
+                            //    轻修开启时：档位 = 用户值 + 轻修增量（收敛到 ±20）；
+                            //    白平衡改用**从画面算出来的通道增益**（ImageAdjuster 会优先用它）
+                            val effSaturation =
+                                enhance?.let { AutoEnhance.mergeLevel(snapshot.saturation, it.saturation) }
+                                    ?: snapshot.saturation
+                            val effContrast =
+                                enhance?.let { AutoEnhance.mergeLevel(snapshot.contrast, it.contrast) }
+                                    ?: snapshot.contrast
+                            val effBrightness = enhance?.brightness ?: 0
+                            val effSharpness =
+                                enhance?.let { AutoEnhance.mergeLevel(snapshot.sharpness, it.sharpness) }
+                                    ?: snapshot.sharpness
+                            // ★ 用户手动选过白平衡（非 AUTO）时**尊重用户**，不用自动增益 —— 手动意图优先于自动判断
+                            val customGains =
+                                if (enhance != null && enhance.whiteBalanceActive &&
+                                    snapshot.whiteBalance == ParameterManager.WhiteBalance.AUTO
+                                ) {
+                                    enhance.gains()
+                                } else {
+                                    null
+                                }
+
                             if (ImageAdjuster.hasVisibleEffect(
-                                    snapshot.saturation, snapshot.contrast, snapshot.whiteBalance, snapshot.sharpness
+                                    effSaturation, effContrast, snapshot.whiteBalance, effSharpness,
+                                    effBrightness, customGains
                                 )
                             ) {
                                 val adjustStartedAt = SystemClock.elapsedRealtime()
                                 bitmap = bitmap.transform {
                                     ImageAdjuster.apply(
-                                        it, snapshot.saturation, snapshot.contrast,
-                                        snapshot.whiteBalance, snapshot.sharpness
+                                        it, effSaturation, effContrast,
+                                        snapshot.whiteBalance, effSharpness,
+                                        effBrightness, customGains
                                     )
                                 }
                                 Log.d(
                                     TAG,
-                                    "② 参数调节完成: 饱和度=${snapshot.saturation} 对比度=${snapshot.contrast} " +
-                                            "白平衡=${snapshot.whiteBalance.displayName} 锐度=${snapshot.sharpness}, " +
+                                    "② 参数调节完成: 亮度=$effBrightness 饱和度=$effSaturation " +
+                                            "对比度=$effContrast 白平衡=${snapshot.whiteBalance.displayName}" +
+                                            if (customGains != null) {
+                                                "(自动增益)"
+                                            } else {
+                                                ""
+                                            } +
+                                            " 锐度=$effSharpness, " +
                                             "耗时=${SystemClock.elapsedRealtime() - adjustStartedAt}ms"
                                 )
                             } else {
-                                Log.d(TAG, "② 参数调节跳过: 四项均为默认值")
+                                Log.d(TAG, "② 参数调节跳过: 全部为默认值")
                             }
 
                             // ③ 应用滤镜：色彩矩阵（强度与预览一致）+ LUT 烘焙，保证"所见即所得"
@@ -295,6 +356,48 @@ class CaptureHandler(
                 }
             }
         )
+    }
+
+    /**
+     * 为一键轻修推导执行计划（M6-08）：把成片缩成小图做统计，交给纯函数 [AutoEnhance.planFrom]。
+     *
+     * ## 为什么要先缩图
+     * 统计只关心"整体偏不偏色、亮不亮、灰不灰"，用 12MP 原图逐像素扫一遍纯属浪费
+     * （还要多占一份整图 IntArray）。缩到 [ENHANCE_SAMPLE_SIZE] 后成本可忽略。
+     *
+     * ## 失败一律降级
+     * 轻修是**锦上添花**：统计失败、内存不足都只记一条 `w` 日志并"不做轻修"，
+     * 照片照常保存。★ 兜底用 `Throwable` —— `OutOfMemoryError` 这类 `Error` 不在 `Exception` 体系里。
+     */
+    private fun deriveEnhancePlan(source: Bitmap): AutoEnhance.Plan? {
+        val startedAt = SystemClock.elapsedRealtime()
+        var thumb: Bitmap? = null
+        return try {
+            thumb = ImageOps.scaleTo(source, ENHANCE_SAMPLE_SIZE)
+            val w = thumb.width
+            val h = thumb.height
+            val pixels = IntArray(w * h)
+            thumb.getPixels(pixels, 0, w, 0, 0, w, h)
+            val stats = AutoEnhance.analyze(pixels, w, h)
+            val plan = AutoEnhance.planFrom(stats)
+            Log.i(
+                TAG,
+                "⓪ 一键轻修: 采样 ${w}x$h, 均值 RGB=${"%.0f".format(stats.avgR)}/" +
+                        "${"%.0f".format(stats.avgG)}/${"%.0f".format(stats.avgB)}, " +
+                        "亮度=${"%.0f".format(stats.avgLuma)}, " +
+                        "动态范围=${"%.2f".format(stats.dynamicRange)}, " +
+                        "饱和度=${"%.3f".format(stats.avgSaturation)} → ${plan.describe()}, " +
+                        "耗时=${SystemClock.elapsedRealtime() - startedAt}ms"
+            )
+            plan
+        } catch (e: Throwable) {
+            Log.w(TAG, "⓪ 一键轻修统计失败，本次不做轻修: ${e.message}")
+            null
+        } finally {
+            // 缩略图是"我们新建的"才回收：图本来就小的时候 scaleTo 会原样返回入参
+            val t = thumb
+            if (t != null && t !== source && !t.isRecycled) t.recycle()
+        }
     }
 
     /**
@@ -387,4 +490,11 @@ data class CaptureSnapshot(
     val contrast: Int,
     val whiteBalance: ParameterManager.WhiteBalance,
     val sharpness: Int,
+    /**
+     * 一键轻修开关（M6-08，规格 B3）。
+     *
+     * 这里只带"要不要做"——**具体参数必须等照片拍出来才能统计推导**（要看画面的
+     * 亮度/偏色/饱和度分布），所以推导发生在拍照线程拿到位图之后，见 [AutoEnhance]。
+     */
+    val autoEnhanceEnabled: Boolean = false
 )

@@ -1,0 +1,137 @@
+# 项目速查：易错点与组件索引
+
+> 本文件是「智美相机」项目的**开发上下文手册**，从长期记忆（MEMORY.md）迁出，避免记忆文件超限。
+> **改动代码前先读本文件**，尤其是易错点清单（全部为实测踩坑，不是理论建议）。
+
+---
+
+## 一、易错点（★ 为实测付出过代价的）
+
+1. **回收位图前判是否新对象** —— 同尺寸/角度的 `createBitmap` 可能返回原对象 → 一律 `ImageOps.recycleIfNot`。
+2. 删 import 用"符号名"全文搜索确认，只搜调用写法会漏。
+3. 测帧率别用窗口 `FrameMetrics`（PreviewView 走 SurfaceView 不经 App 绘制）→ 用 `Choreographer`。原则：指标必须覆盖目标链路。
+4. ★ 索引/步长类算法改造必须"移植成脚本逐像素比对"验证（`tools/verify-*.js`），"读代码觉得对"不可靠。
+5. TFLite `DataType` 枚举随版本变（2.14 无 `FLOAT16`）→ 用 `type.name.lowercase()`。
+6. `assembleDebug` 报 UP-TO-DATE 不代表改动生效 —— 看产物（解 APK 搜 `classes*.dex`）。
+7. ★ 依赖能否移除不能只看代码引用 → **唯一验证：删掉后真编译一次**。
+8. ★ 设置持久化键是字符串，读写不一致编译器不报错 → 键用常量 + `node tools/verify-settings-keys.js`。
+9. 枚举类设置存「名字」不存「下标」。
+10. ★ Kotlin `$变量` 后紧跟中文会编译失败（汉字并入标识符）→ 必须 `${变量}中文`。
+11. 复核"赋值即已使用"的假象（算了耗时却从未上报）。
+12. 重构 = 搬家，功能一行不能变；分步走，每步编译 + 静态复验（括号平衡/旧符号清空/接线点齐全）。
+13. ★ 单测纯函数不能碰 Android 类（`Rect`/`Bitmap`/`Context` 是 stub → "not mocked"）→ 用自有数据类或 `FloatArray`/`IntArray`。
+14. 纯函数若需实例状态 → 抽 companion 静态函数，单测免 new。
+15. ★ 平台常量/API 签名/可见性不凭记忆写 → `javap` 读本地 `android.jar`，或先编译一次让编译器说
+    （M6-03：Material 1.11 的 `BaseSlider` 是**包内可见**，监听器要用 `Slider.OnChangeListener`）。
+16. ★ 不可编译期验证的公式（GPU）→ CPU 镜像实现 + 单测锁死。
+17. ★ 时间戳/外部输入值不能兼任"状态哨兵"（M5-05 用"时间戳==0"表示未计时，与合法 0 冲突）→ 用独立布尔/枚举。
+18. ★ **浮点不变量断言必须带容差** —— `0.5f+0.08f` 减回 `0.5f` 比 `0.08f` 小 1.5e-8；失败只报 `AssertionError` + 差值 1e-8，几乎看不出原因。
+19. ★ **`catch (Exception)` 抓不到 `Error` 及其子类** —— `OutOfMemoryError`、`NoClassDefFoundError`、`UnsatisfiedLinkError`
+    都会让"本该降级"的路径直接崩。**可选能力/可选加速**（GPU 委托、大图解码、模型加载）的失败降级处，catch 一律用 `Throwable`。
+    真机实测：GPU 缺 `tensorflow-lite-gpu-api` 依赖抛 NoClassDefFoundError，原 `catch(Exception)` 没接住 → 启动即崩。
+20. ★ **导出/落盘要用原始数据重做，不能存屏幕上的降采样版** → 操作参数存成**与分辨率无关**的形式（归一化）才做得到。
+21. ★ 几何/选区/修图类功能：**"操作参数（账本）"与"结果位图（展示）"分开存**；旋转/翻转时**要一起变的东西**包括
+    **位图 + 方向账本 + 裁剪框 + 主体框 + 消除掩码** —— 漏一样不会报错，只会"框错位置/修图错位"且画面看着正常。
+    掩码类（消除/选区）的旋转/翻转/缩放都要有纯函数 + 单测（`Inpaint.rotateMaskCw/Ccw/flipMaskHorizontal/scaleMask`）。
+22. ★ **"跳过无用步骤"这类优化必须回头重审后续 `recycle`** —— 跳过意味着变量**仍指向调用方的位图**（M6-03 实测）→ 用 `owned` 标记。
+23. ★ **多入口渲染必须共用一份"执行计划"**（纯函数 + 单测）—— 预览与导出各写一套判断必分叉（"屏幕所见 ≠ 存下来的"）；执行方**逐条照做、不写自己的 if**。
+24. ★ 高频交互（拖滑杆）：**低分辨率实时反馈 + 松手按全尺寸重渲**；请求带**序号去重**，过期请求在进入线程时就丢弃；
+    拿"中间质量结果"缓存时必须**只在最终质量时置干净**（dirty 语义）。
+25. ★ **软阈值/权重优先于硬判定**（美颜/抠图/选区/滤镜通用）：硬阈值在交界处留**肉眼可见的处理边** → 用梯形斜坡；
+    判据可量化：扫一遍输入，断言**相邻步进最大权重跳变**足够小（M6-04 用 < 0.1）。
+26. ★ **"声明了但从未被赋值"的字段就是死路径** —— M6-04 的 `lastFaceBounds` 只有声明与读取、从无赋值，
+    "人脸局部美颜"从未生效。排查要搜**赋值点**，不是搜引用。
+27. **输入已量化 + 需要 pow/查表 → 预计算 256 项查表**（LUT、提亮曲线同套路）。曲线"自然性"的三条断言：
+    **两端不动**（`lut[0]==0`、`lut[255]==255`）+ **亮部增量随亮度递减**。
+28. ★ **图像变形一律"逆映射"**（遍历目标像素反查源），绝不正向推（留空洞 ⇒ 雪花噪点）；**必须读原缓冲、写另一个数组**；
+    热循环**零分配**（采样点用复用的 `FloatArray(2)` 出参）。双线性要守**纹素中心约定**：`x0 = floor(fx - 0.5)`，
+    少这一步是半像素偏移（肉眼看不出，但"圆心精确不动"失效、边界多吸进 1px）。
+29. ★ **变形的正确性用"可量化现象"锁死，不靠肉眼**：`s=0` 恒等 / 区域外不变 / 圆心不动 / **环半径向外移（放大方向）** /
+    盘内不吸进盘外内容（"内黑外白"零染色）/ 折叠单调性用单测。索引相关部分必须脚本逐像素比对（`tools/verify-eye-warp.js`）。
+30. ★ **验证脚本本身要经得起推敲，且必须有阳性对照**：M6-05 第一版用"对称圆环重心到圆心距离"当环半径 ——
+    **对称图形重心恒在圆心** ⇒ 全测成 0，误报"方向反了"；正确量是**能量加权平均距离**。`--buggy` 必须**真的失败**才算数。
+31. ★ **"结果比操作晚到"的竞态用序号作废，不要加锁等待**（M6-06）：底图一旋转就作废在途识别/渲染
+    （`ticket.incrementAndGet()`），否则旧坐标系的结果回来会把刚同步好的状态覆盖成错的。同套路见 `renderTicket`/`detectTicket`。
+32. ★ **给不出靠谱结果时"什么都不做"优于"给个错的"**（M6-06）：建议类功能（取框/推荐/自动参数）宁可保持原状态 + 提示，
+    也不要输出一个用户得先发现不对、再手动撤销的结果。判据写进纯函数的"拒绝条件"里，并用单测覆盖每条拒绝路径。
+33. ★ **禁止并行编辑同一文件**（含"同一条消息里对同一文件发多个 Edit"）—— M6-06 一轮内静默丢 5 处改动
+    （import 丢失直接编译失败、布局插入丢失）。**串行改，一次消息只碰同一文件的一处**，
+    改完用脚本把**全部改动点**逐个核对（只核对最后一处正是最容易漏网的方式）。
+34. ★ **改动前先核对代码现状**，别照着计划里的"动作清单"重复劳动：计划写着"改 BeautyProcessor 为滚动行缓冲"，
+    但该步早在 M1-04 已完成。动手前读一眼目标函数 + 搜关键改动是否已存在。
+
+---
+
+## 二、关键组件索引
+
+- **推理** `ai/ModelRunner.kt` = 全项目唯一推理通路（一模型一实例 + synchronized；GPU 双兜底；输入规格读模型；`close()` 幂等）；
+  多输出用 `runImageAll()`。**`load()` 每次新实例、无缓存** → 用完必须 `close()`（编辑页懒创建 + onDestroy 释放）。
+
+- **模型** `assets/models/`（登记 `docs/模型清单.md`）：
+  - `selfie_segmenter.tflite` = 显著性/主体检测，现为 **selfie_multiclass_256x256 标准算子版 15.6MB**（6 类输出，前景 = 1 − 背景通道）
+  - `blaze_face_short_range.tflite`（224KB）
+  - `scene_model.tflite` = EfficientNet-Lite0（17.7MB，ImageNet 1000 类）
+  - 打包必须 `noCompress += "tflite"`。★ 原"单模型 ≤5MB"红线已被突破（老表确认接受 ~80MB APK）。美学打分已降级为规则。
+
+- **设置** `settings/SettingsStore.kt`：新增项改四处 —— Settings 字段 + KEY 常量 + `toSettings()`/`writeFrom()` + setter。
+
+- **相机** `camera/`：CameraController、FrameConverter（唯一图像转换）、DeviceCapability、Camera2ParamApplier、CameraZoomController；
+  `debug/PerfMonitor` + `PerfOverlay`。
+
+- **拍照** `capture/CaptureHandler.kt`：快门→相册编排 + 倒计时；独立单线程 executor。
+
+- **A1 取景引导** `ai/composition/`（GeometryRules / FrameRecommender / AlignmentStateMachine）+ `ai/subject/` + `ui/CompositionOverlay.kt`
+  （M5-05 `AutoCaptureTrigger` 帧驱动，勿另起 Handler）。
+
+- **A2 拍人指导** `ai/face/FaceDetector.kt`（输出**归一化**框 + 6 关键点：0右眼/1左眼/2鼻/3嘴/4右耳/5左耳）
+  + `ai/guidance/`（优先级 构图0 > 光线10 > 姿势20）。
+
+- **A3 自动参数** `ai/rules/SceneRuleEngine.kt` + `params/ParameterManager.kt` + `ai/zoom/FocalRecommender.kt`。
+
+- **A4 调色盘** `filter/`：FilterMatrices（色彩矩阵唯一出处，CPU/GPU 共用）/ gl/（自建 GL 管线，无新依赖）/
+  LutPresets（参数化生成，不引外部 LUT）/ LutApplier（成片 CPU 烘焙，按行条带）。
+  ★ 滤镜强度"朝恒等插值"且**必须同步到拍照路径**；拖动只改 uniform、松手才落盘。
+
+- **B 拍后处理（M6）**：`image/ImageIo.kt` = 图片读写唯一实现（非破坏性 `saveToGallery` / `decodeSampled` 先读尺寸再 2 的幂降采样 /
+  `readImageSize` 只读头 / `queryLatestPhoto`），拍照与编辑共用。
+  - M6-01 `editor/EditorActivity.kt`：解码与保存独立单线程；退出先断 View 引用再 recycle。
+  - M6-02 几何：`editor/CropBox.kt`（`EditorGeometry` 纯几何唯一出处）+ `editor/Orientation.kt`（＝D4 的 8 态）
+    + `editor/ImageOps.kt` + `ui/CropOverlayView.kt`。
+    ★ 导出按原分辨率重做；翻转＝**r 反号 + 镜像取反**（`F·R=R⁻¹·F`）；`createBitmap(filter=false)`；裁剪框存归一化并随旋转/翻转变换。
+  - M6-03 调色：`editor/EditAdjustments.kt`（账本 + `EditStep` + **`EditPlan.of` 纯计划**）+ `editor/EditPipeline.kt`
+    （**唯一**调色链，逐条照做、不写 if）。复用 `params/ImageAdjuster` + `filter/FilterProcessor` + `filter/LutApplier`。
+    ★ 铁律：**预览与导出共用同一条链**；拖动用 720 低分辨率 + 松手全尺寸重渲；渲染请求带序号去重；`beginBusy` 作废在途渲染。
+  - M6-04 美颜质量：`beauty/BeautyMask.kt`（`rangeWeight` 梯形软阈值 / `skinWeight` CbCr 肤色软权重 / `edgeGuard` 边缘保护）
+    + `beauty/BeautyTone.kt`（档位→强度、`whitenLut` 256 项幂律提亮曲线）+ `BeautyProcessor`（磨皮 = 滚动窗口 × 肤色 × 边缘；
+    美白 = 条带逐像素，**不建全尺寸临时位图**）。★ 效果必须**乘权重**而非全图同强度（否则背景一起糊 = 塑料感）；
+    提亮用曲线而非铺白（否则高光撞 255 = 假白）。
+  - M6-05 大眼：`beauty/BigEyeWarp.kt`（径向收缩、圆盘采样、眼位可信度、画幅一致性；`FaceGeometry` 存**归一化**眼位）
+    + `tools/verify-eye-warp.js`（逐像素比对 + `--buggy` 阳性对照）。★ 眼位来自分析帧关键点，归一化跨分辨率 + 1.5s 时效
+    + 三重守卫（画幅一致 / 眼位可信 / 半径下限）。`BeautyProcessor` 顺序 **大眼 → 磨皮 → 美白**。
+  - M6-06 智能裁剪：`editor/SmartCrop.kt`（纯函数：主体框 + 比例 → 建议框；四条拒绝条件）+ `EditorActivity` 里懒创建 `SubjectDetector`。
+    ★ 主体框是"第四样要一起变的东西"；识别结果带 `detectTicket` 序号；**识别不设 busy**；用户拖过框后自动建议不覆盖。
+  - M6-07 消除去物：`editor/Inpaint.kt`（纯函数：距离加权扩散 inpainting + `scaleMask` 最近邻缩放 + `rotateMaskCw/Ccw/flipMaskHorizontal`）
+    + `ui/EraseOverlayView.kt`（涂抹笔刷层）+ `ImageOps.inpaint`（Bitmap↔IntArray 搬运）。
+    渲染链顺序 **消除（全图）→ 裁剪 → 缩放 → 调色**。★ 消除掩码是"要一起变的东西"**第六样**；导出时掩码缩放后按原分辨率重做。
+    ★ 简化版 inpainting：均匀背景好、复杂纹理有糊块。
+
+- **单测**：`app/src/test/java/...`，全过。`isReturnDefaultValues = true` 已开（可测带 Log 的工具类，但默认值可能 null/0 需警惕）。
+  用例/套件数一律实测（`app/build/test-results/testDebugUnitTest/TEST-*.xml` 统计）。
+
+- **验证脚本** `tools/`：`verify-settings-keys.js`（设置键契约）、`verify-eye-warp.js`（大眼变形逐像素）、
+  `verify-smoothing.js`（磨皮像素对比）等。改索引/步长类算法必须同步更新并跑通。
+
+---
+
+## 三、真机调试
+
+- 设备（2026-09-21 起）：`IVMBDUKNORAUAIC6`，Redmi 22041211AC / Android 14 / arm64。adb 在 `C:/android/sdk/platform-tools/adb.exe`。
+- 常用：`adb devices` →（offline 时 `adb reconnect offline`）→ `adb install -r app-debug.apk` →
+  `adb logcat -c` → `adb shell am start -n com.zhimei.camera/.MainActivity` → `adb logcat -d | grep -E "FATAL|加载成功|降级"`。
+- 抓崩溃：`adb logcat -d -b crash`。
+- ★ 真机首跑暴露的问题，**JVM 单测永远抓不到**（单测不加载真实 dex）——关键能力（模型加载、GPU、native）必须真机验证。
+
+---
+
+*本文件与 `.workbuddy/memory/MEMORY.md` 配套：记忆文件只留"最高频必守项 + 指路"，完整清单在此。*
+*最后更新：2026年9月22日*

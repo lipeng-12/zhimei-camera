@@ -66,6 +66,13 @@
     <string name="auto_capture_on">自动拍摄：开</string>
     <string name="auto_capture_counting">构图就绪 · %d 秒后自动拍</string>
 
+    <!-- 一键轻修（M6-08，规格 B3） -->
+    <string name="auto_enhance_off">一键轻修：关</string>
+    <string name="auto_enhance_on">一键轻修：开</string>
+    <string name="auto_enhance_tip_on">一键轻修已开启：拍照自动微调白平衡与对比度，参数很保守</string>
+    <string name="auto_enhance_tip_off">一键轻修已关闭</string>
+    <string name="auto_enhance_skipped">一键轻修已开启，但这张照片已经很不错，未做处理</string>
+
     <!-- 拍后编辑页（M6） -->
     <string name="editor_title">编辑</string>
     <string name="editor_back">返回</string>
