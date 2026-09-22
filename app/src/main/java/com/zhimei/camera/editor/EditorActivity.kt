@@ -274,6 +274,10 @@ class EditorActivity : AppCompatActivity() {
         ioExecutor.execute {
             val sourceSize = ImageIo.readImageSize(this, uri)
             val bitmap = ImageIo.decodeSampled(this, uri, MAX_DECODE_SIZE)
+            // ★ M7-03：相册导入的照片可能"像素躺着 + EXIF 标了方向"（本 App 拍的照片不会），
+            //    这里把 EXIF 翻译成编辑页的方向账本，作为**初始方向**
+            val exifValue = ImageIo.readExifOrientation(this, uri)
+            val exifOrientation = ExifOrientation.fromExif(exifValue)
             runOnUiThread {
                 binding.progressLoading.visibility = View.GONE
                 if (isFinishing || isDestroyed) {
@@ -286,7 +290,8 @@ class EditorActivity : AppCompatActivity() {
                 }
                 sourceWidth = sourceSize?.get(0) ?: bitmap.width
                 sourceHeight = sourceSize?.get(1) ?: bitmap.height
-                orientation = Orientation.IDENTITY
+                // EXIF 方向就是这个图片的"初始账本"：显示与导出都走同一套 applyOrientation
+                orientation = exifOrientation
                 cropBox = CropBox.FULL
                 adjustments = EditAdjustments()
                 editFilter = EditFilter.NONE
@@ -298,17 +303,24 @@ class EditorActivity : AppCompatActivity() {
                 eraseMask = null
                 eraseMode = false
                 clearBitmaps()
-                orientedBitmap = bitmap
+                // 底图 = 原图按 EXIF 方向摆正一次（无方向要求时 applyOrientation 原样返回入参，不额外分配）
+                val base = ImageOps.applyOrientation(bitmap, exifOrientation)
+                if (base !== bitmap) {
+                    // 转出了新位图 ⇒ 原图已无人引用，回收掉（12MP 的 ARGB 一份就是 48MB）
+                    bitmap.recycle()
+                }
+                orientedBitmap = base
                 displayDirty = true
                 cropViewDirty = true
-                // 先给个即时反馈（此刻还没有任何调色，画面就是原图）
-                binding.imagePreview.setImageBitmap(bitmap)
+                // 先给个即时反馈（此刻还没有任何调色，画面就是原图摆正后的样子）
+                binding.imagePreview.setImageBitmap(base)
                 syncAdjustUi()
                 syncFilterUi()
                 Log.i(
                     TAG,
                     "图片载入完成: 原图 ${sourceWidth}x${sourceHeight}, " +
-                            "展示用 ${bitmap.width}x${bitmap.height}, " +
+                            "展示用 ${base.width}x${base.height}, " +
+                            "EXIF=$exifValue（${ExifOrientation.name(exifValue)}）→ 初始方向=$exifOrientation, " +
                             "耗时=${SystemClock.elapsedRealtime() - startedAt}ms"
                 )
                 // 首屏也走同一套渲染流程：避免"首屏"与"后续"变成两条不同的代码路径

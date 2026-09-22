@@ -81,6 +81,10 @@
     <string name="watermark_custom_title">自定义水印文字（留空用机型）</string>
     <string name="watermark_saved">水印文字：%1$s</string>
 
+    <!-- 相册导入（M7-03，规格 D1） -->
+    <string name="import_failed">无法打开这张照片</string>
+    <string name="import_hint_no_photo">还没有拍摄照片 · 长按相册按钮可从相册导入</string>
+
     <!-- 拍后编辑页（M6） -->
     <string name="editor_title">编辑</string>
     <string name="editor_back">返回</string>

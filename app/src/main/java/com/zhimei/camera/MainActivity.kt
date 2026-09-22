@@ -10,6 +10,7 @@ import android.util.Log
 import android.view.View
 import android.widget.SeekBar
 import android.widget.Toast
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
@@ -102,6 +103,34 @@ class MainActivity : AppCompatActivity() {
             // 没有相机遇不到"相机就绪"回调，延后初始化要在这里兜底触发
             // （模型加载与预览无关；没有它的日志，后续排查会缺一大块信息）
             scheduleDeferredInit()
+        }
+    }
+
+    /**
+     * 从系统相册选图（M7-03，规格 D1）。
+     *
+     * ## 为什么用 Photo Picker 而不是 `ACTION_GET_CONTENT`
+     * - 它是**系统级**选择器，**不需要任何存储权限**（连 Android 13 的 `READ_MEDIA_IMAGES` 都不要）——
+     *   用户只把"这一张"授权给本 App，隐私上最干净，也省掉一轮权限申请；
+     * - AndroidX Activity 对旧版本做了兼容，minSdk 29 上同样是系统风格的界面。
+     *
+     * ## 选完之后
+     * 直接交给编辑页（M6 那套：裁剪 / 调色 / 滤镜都在），保存时**另存为新图**（前缀 `ZM_edit`），
+     * 原照片一个字节都不动 —— 与"拍后编辑"共用同一条非破坏性保存路径。
+     */
+    private val pickImageLauncher = registerForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri == null) {
+            Log.d(TAG, "相册导入：用户未选择图片（取消或返回）")
+            return@registerForActivityResult
+        }
+        Log.i(TAG, "相册导入：选中 $uri → 进入编辑页（保存时另存为新图，原图不动）")
+        try {
+            startActivity(EditorActivity.intent(this, uri))
+        } catch (e: Throwable) {
+            Log.e(TAG, "相册导入失败（无法打开编辑页）: $uri", e)
+            Toast.makeText(this, R.string.import_failed, Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -566,9 +595,14 @@ class MainActivity : AppCompatActivity() {
             Log.d(TAG, "瘦脸档位设为 $it → 当前美颜: ${beautyProcessor.getSettingsDescription(beautySettings)}")
         })
 
-        // 相册 - 查看最近拍摄的照片
+        // 相册入口（M6-01 / M7-03）：
+        // 点击 = 编辑最近拍摄的照片；**长按 = 从系统相册导入任意旧照片**（规格 D1）
         binding.btnGallery.setOnClickListener {
             openLastPhoto()
+        }
+        binding.btnGallery.setOnLongClickListener {
+            pickFromGallery()
+            true
         }
 
         // 初始化滤镜选择面板
@@ -1575,7 +1609,8 @@ class MainActivity : AppCompatActivity() {
             }
             if (uri == null) {
                 Log.i(TAG, "相册无照片可编辑（${ImageIo.ALBUM_SUBDIR} 目录为空）")
-                Toast.makeText(this, "还没有拍摄照片", Toast.LENGTH_SHORT).show()
+                // 顺带把"从相册导入"的入口告诉用户 —— 长按这种交互光看界面发现不了
+                Toast.makeText(this, getString(R.string.import_hint_no_photo), Toast.LENGTH_LONG).show()
                 return
             }
             startActivity(EditorActivity.intent(this, uri))
@@ -1584,6 +1619,19 @@ class MainActivity : AppCompatActivity() {
             Log.e(TAG, "打开编辑页失败 (目标=$lastPhotoUri)", e)
             Toast.makeText(this, "无法打开照片", Toast.LENGTH_SHORT).show()
         }
+    }
+
+    /**
+     * 打开系统相册选图（★ 主线程）。
+     *
+     * 只负责拉起选择器；选中之后的事都在 [pickImageLauncher] 的回调里。
+     * 单独抽一个方法是为了让"长按按钮"这处接线保持一行，读起来更清楚。
+     */
+    private fun pickFromGallery() {
+        Log.d(TAG, "相册导入：拉起系统图片选择器")
+        pickImageLauncher.launch(
+            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+        )
     }
 
     private fun allPermissionsGranted() = REQUIRED_PERMISSIONS.all {

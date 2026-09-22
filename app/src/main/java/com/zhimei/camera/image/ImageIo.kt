@@ -4,6 +4,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -125,6 +126,39 @@ object ImageIo {
         } catch (e: Exception) {
             Log.e(TAG, "解码图片失败: $uri", e)
             null
+        }
+    }
+
+    /**
+     * 读取图片的 EXIF 方向标记（M7-03，相册导入用）。
+     *
+     * ## 为什么相册导入必须读它
+     * 本 App 拍摄的照片在保存前**已把旋转烘焙进像素**，不存在 EXIF 方向问题；
+     * 但用户从系统相册选来的照片（微信保存的、其他相机拍的）很可能只是
+     * "**像素躺着 + EXIF 标了 6（需顺时针 90°）**"。
+     * 不读这个标记，竖拍照片在编辑页里就是横躺的 —— 而且用户会以为是这个 App 把图转坏了。
+     *
+     * ## 为什么用 `android.media.ExifInterface`
+     * 它从 API 24 起支持直接吃 `InputStream`，而本项目的图源都是 `content://` 类型的 Uri，
+     * 拿不到文件路径。用它就不必为了读个方向标记去引入新依赖。
+     *
+     * @return EXIF 方向值 1~8；读不到/不支持时返回 1（正常，等价于"不动手"）
+     */
+    fun readExifOrientation(context: Context, uri: Uri): Int {
+        return try {
+            val value = context.contentResolver.openInputStream(uri)?.use { input ->
+                ExifInterface(input).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL
+                )
+            } ?: ExifInterface.ORIENTATION_NORMAL
+            // 只回报原始取值；"值 → 方向账本"的翻译属于编辑页的事（见 editor/ExifOrientation）
+            Log.d(TAG, "EXIF 方向标记: 值=$value, uri=$uri")
+            value
+        } catch (e: Throwable) {
+            // ★ 读方向失败绝不能让导入失败：按"正常"处理，最多是图躺一下，用户手动转一下即可
+            Log.w(TAG, "读取 EXIF 方向失败（按正常方向处理）: $uri, ${e.message}")
+            ExifInterface.ORIENTATION_NORMAL
         }
     }
 
