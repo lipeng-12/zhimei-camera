@@ -138,6 +138,25 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
+     * 录音权限（M8-01，录像带声音用）。
+     *
+     * ★ 刻意**不放进** [REQUIRED_PERMISSIONS]：那样用户拒绝麦克风就连相机都不给用（太粗暴）。
+     *   相机是必需能力，麦克风是**可选**的 —— 拒绝就录无声视频（见 `VideoRecordingHandler`），
+     *   想开声音随时可以去系统设置里授权。
+     *
+     * ★ 申请时机 = 首次进入录像模式：这是用户唯一会预期"这里需要麦克风"的时刻，
+     *   比一开机就弹窗更能让人理解为什么要它。
+     */
+    private val requestAudioPermission = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        Log.i(TAG, "录音权限申请结果: ${if (granted) "已授权（录像将带声音）" else "被拒绝（录像将无声）"}")
+        if (!granted) {
+            Toast.makeText(this, getString(R.string.video_no_audio_hint), Toast.LENGTH_LONG).show()
+        }
+    }
+
+    /**
      * 本机相机硬件能力快照（启动时探测一次）。
      *
      * 供后续「M4-04 智能焦段推荐」「M7-04 长焦 / 长曝光 / 实况 / RAW」按能力启用或自动隐藏：
@@ -442,10 +461,7 @@ class MainActivity : AppCompatActivity() {
         videoRecordingHandler = VideoRecordingHandler(
             context = this,
             getVideoCapture = { cameraController.videoCapture },
-            hasAudioPermission = {
-                ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
-                        PackageManager.PERMISSION_GRANTED
-            },
+            hasAudioPermission = { hasAudioPermission() },
             onRecordingStarted = { updateRecordingUi(true) },
             onRecordingFinished = { updateRecordingUi(false) },
             onDurationChanged = { text -> binding.tvRecordingTime.text = text },
@@ -1681,6 +1697,14 @@ class MainActivity : AppCompatActivity() {
             CameraController.CameraMode.VIDEO
         }
         Log.i(TAG, "切换相机模式 → ${target.desc}")
+
+        // ★ 首次进入录像模式时申请录音权限。★ 不阻断流程：权限回调是异步的，这里继续把模式切过去 ——
+        //   没有麦克风权限也能录（无声），这是刻意的降级（见 VideoRecordingHandler 类注释）。
+        if (target == CameraController.CameraMode.VIDEO && !hasAudioPermission()) {
+            Log.i(TAG, "进入录像模式且尚无录音权限：发起申请（拒绝则录无声视频）")
+            requestAudioPermission.launch(Manifest.permission.RECORD_AUDIO)
+        }
+
         setModeSwitchBusy(true)
         cameraController.start(target) { success ->
             setModeSwitchBusy(false)
@@ -1855,6 +1879,13 @@ class MainActivity : AppCompatActivity() {
             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
         )
     }
+
+    /**
+     * 是否已获得录音权限（★ 可选能力：没有它只影响"录像有没有声音"，不影响能不能录）。
+     */
+    private fun hasAudioPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
 
     private fun allPermissionsGranted() = REQUIRED_PERMISSIONS.all {
         ContextCompat.checkSelfPermission(baseContext, it) == PackageManager.PERMISSION_GRANTED

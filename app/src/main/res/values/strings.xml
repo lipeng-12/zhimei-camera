@@ -167,4 +167,5 @@
     <string name="video_recording_hint">正在录制 · 点方块停止并保存</string>
     <string name="video_play_failed">无法播放这段视频</string>
     <string name="video_switch_failed">切换模式失败，请重试</string>
+    <string name="video_no_audio_hint">未授权麦克风，将录制无声视频（可在系统设置中开启）</string>
 </resources>
