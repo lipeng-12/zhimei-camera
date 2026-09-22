@@ -110,6 +110,18 @@
             android:contentDescription="@string/auto_enhance_off"
             style="@style/Widget.ZhimeiCamera.IconButton"
             android:layout_marginStart="6dp" />
+
+        <!-- 水印开关（M7-02）：点击开/关，长按自定义文字。间距用 4dp —— 顶部已排到第 6 个按钮，
+             小屏（320dp 宽）也要放得下，这里省下的每一 dp 都算数 -->
+        <ImageButton
+            android:id="@+id/btnWatermark"
+            android:layout_width="44dp"
+            android:layout_height="44dp"
+            android:src="@drawable/ic_watermark"
+            android:background="@drawable/bg_icon_button"
+            android:contentDescription="@string/watermark_on"
+            style="@style/Widget.ZhimeiCamera.IconButton"
+            android:layout_marginStart="4dp" />
     </LinearLayout>
 
     <!-- 性能仪表悬浮层（调试用，默认隐藏；长按顶部信息栏切换显隐） -->

@@ -326,6 +326,25 @@ class CaptureHandler(
                                 Log.d(TAG, "③ 滤镜跳过: 当前为原图")
                             }
 
+                            // ④ 水印（M7-02，规格 D3）：画在**最上层**（滤镜之后），
+                            //    否则滤镜会把水印一起调色，字会跟着变暗或偏色。
+                            //    这里是**原地绘制**（成片是本次拍照独有的副本），所以不走 transform、也不产生新位图。
+                            if (snapshot.watermarkText.isNotEmpty()) {
+                                val watermarkStartedAt = SystemClock.elapsedRealtime()
+                                val drawn = WatermarkRenderer.draw(bitmap, snapshot.watermarkText)
+                                if (drawn) {
+                                    Log.d(
+                                        TAG,
+                                        "④ 水印完成: 「${snapshot.watermarkText}」, " +
+                                                "耗时=${SystemClock.elapsedRealtime() - watermarkStartedAt}ms"
+                                    )
+                                } else {
+                                    Log.w(TAG, "④ 水印未画上（不影响保存）: 「${snapshot.watermarkText}」")
+                                }
+                            } else {
+                                Log.d(TAG, "④ 水印跳过: 文字为空（开关关闭或未设置）")
+                            }
+
                             saveBitmapToGallery(bitmap)
                             Log.i(
                                 TAG,
@@ -496,5 +515,13 @@ data class CaptureSnapshot(
      * 这里只带"要不要做"——**具体参数必须等照片拍出来才能统计推导**（要看画面的
      * 亮度/偏色/饱和度分布），所以推导发生在拍照线程拿到位图之后，见 [AutoEnhance]。
      */
-    val autoEnhanceEnabled: Boolean = false
+    val autoEnhanceEnabled: Boolean = false,
+    /**
+     * 水印文字（M7-02，规格 D3）：**已解析好的最终文字**，空串表示这次不画水印。
+     *
+     * 为什么在快照里就给"最终文字"、而不是"开关 + 自定义文本"两个字段：
+     * 默认文字要用 `Build.MODEL`（设备型号），这属于"主线程读环境信息"；
+     * 拍照线程只负责画像素，不应该再去查设备信息 —— 于是它对这个决定**零判断**。
+     */
+    val watermarkText: String = ""
 )

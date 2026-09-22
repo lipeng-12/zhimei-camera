@@ -77,7 +77,23 @@ data class Settings(
      * ★ 默认**关闭**：规格明确「手动为主 + 可选轻修，绝不强制自动修图」。
      * 打开后拍照时会自动做一次保守的白平衡/对比度微调与美颜兜底（详见 `params/AutoEnhance.kt`）。
      */
-    val autoEnhanceEnabled: Boolean = false
+    val autoEnhanceEnabled: Boolean = false,
+
+    /**
+     * 水印开关（M7-02，规格 D3）。
+     *
+     * ★ 默认**开启** —— 规格原文是「机身/自定义水印，默认可在设置关闭」：
+     * 默认给成片打一行机身水印（设备型号），不想要的人点一下顶部按钮就能关掉。
+     */
+    val watermarkEnabled: Boolean = true,
+
+    /**
+     * 自定义水印文字（M7-02）。
+     *
+     * **空串表示"用机身型号"** —— 这样"从没设置过"与"清成空"是同一个语义，
+     * 不必再引入一个多余的"是否使用自定义"开关。
+     */
+    val watermarkText: String = ""
 )
 
 /**
@@ -119,6 +135,8 @@ class SettingsStore private constructor(private val appContext: Context) {
         private val KEY_FILTER_INTENSITY = intPreferencesKey("filter_intensity")
         private val KEY_AUTO_CAPTURE = booleanPreferencesKey("auto_capture_enabled")
         private val KEY_AUTO_ENHANCE = booleanPreferencesKey("auto_enhance_enabled")
+        private val KEY_WATERMARK_ENABLED = booleanPreferencesKey("watermark_enabled")
+        private val KEY_WATERMARK_TEXT = stringPreferencesKey("watermark_text")
 
         /** 首次启动（或某个键缺失）时使用的默认值，与 [Settings] 默认构造保持同一份来源。 */
         private val DEFAULT = Settings()
@@ -171,7 +189,9 @@ class SettingsStore private constructor(private val appContext: Context) {
                         "滤镜=${loaded.filterName}, 辅助线=${loaded.compositionType}, " +
                         "倒计时=${loaded.timerSeconds}s, 滤镜强度=${loaded.filterIntensity}%, " +
                         "自动拍摄=${if (loaded.autoCaptureEnabled) "开" else "关"}, " +
-                        "一键轻修=${if (loaded.autoEnhanceEnabled) "开" else "关"}"
+                        "一键轻修=${if (loaded.autoEnhanceEnabled) "开" else "关"}, " +
+                        "水印=${if (loaded.watermarkEnabled) "开" else "关"}" +
+                        "（文字=${if (loaded.watermarkText.isBlank()) "机身型号" else "「${loaded.watermarkText}」"}）"
             )
             loaded
         } catch (e: Exception) {
@@ -232,6 +252,12 @@ class SettingsStore private constructor(private val appContext: Context) {
     /** 开/关一键轻修（M6-08）。 */
     fun setAutoEnhanceEnabled(enabled: Boolean) = update { it.copy(autoEnhanceEnabled = enabled) }
 
+    /** 开/关水印（M7-02）。 */
+    fun setWatermarkEnabled(enabled: Boolean) = update { it.copy(watermarkEnabled = enabled) }
+
+    /** 设置自定义水印文字（空串 = 用机身型号）。 */
+    fun setWatermarkText(text: String) = update { it.copy(watermarkText = text.trim()) }
+
     // ===== 序列化 =====
 
     /** 比较前后差异，用于日志（只列出真正变化的字段）。 */
@@ -258,6 +284,12 @@ class SettingsStore private constructor(private val appContext: Context) {
         if (before.autoEnhanceEnabled != after.autoEnhanceEnabled) {
             changes += "一键轻修 ${before.autoEnhanceEnabled} → ${after.autoEnhanceEnabled}"
         }
+        if (before.watermarkEnabled != after.watermarkEnabled) {
+            changes += "水印 ${before.watermarkEnabled} → ${after.watermarkEnabled}"
+        }
+        if (before.watermarkText != after.watermarkText) {
+            changes += "水印文字「${before.watermarkText}」→「${after.watermarkText}」"
+        }
         return if (changes.isEmpty()) "(无字段变化)" else changes.joinToString("，")
     }
 
@@ -268,7 +300,9 @@ class SettingsStore private constructor(private val appContext: Context) {
         timerSeconds = this[KEY_TIMER_SECONDS] ?: DEFAULT.timerSeconds,
         filterIntensity = this[KEY_FILTER_INTENSITY] ?: DEFAULT.filterIntensity,
         autoCaptureEnabled = this[KEY_AUTO_CAPTURE] ?: DEFAULT.autoCaptureEnabled,
-        autoEnhanceEnabled = this[KEY_AUTO_ENHANCE] ?: DEFAULT.autoEnhanceEnabled
+        autoEnhanceEnabled = this[KEY_AUTO_ENHANCE] ?: DEFAULT.autoEnhanceEnabled,
+        watermarkEnabled = this[KEY_WATERMARK_ENABLED] ?: DEFAULT.watermarkEnabled,
+        watermarkText = this[KEY_WATERMARK_TEXT] ?: DEFAULT.watermarkText
     )
 
     private fun MutablePreferences.writeFrom(settings: Settings) {
@@ -279,5 +313,7 @@ class SettingsStore private constructor(private val appContext: Context) {
         this[KEY_FILTER_INTENSITY] = settings.filterIntensity
         this[KEY_AUTO_CAPTURE] = settings.autoCaptureEnabled
         this[KEY_AUTO_ENHANCE] = settings.autoEnhanceEnabled
+        this[KEY_WATERMARK_ENABLED] = settings.watermarkEnabled
+        this[KEY_WATERMARK_TEXT] = settings.watermarkText
     }
 }

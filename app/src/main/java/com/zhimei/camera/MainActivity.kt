@@ -47,6 +47,7 @@ import com.zhimei.camera.camera.DeviceCapability
 import com.zhimei.camera.camera.FrameConverter
 import com.zhimei.camera.capture.CaptureHandler
 import com.zhimei.camera.capture.CaptureSnapshot
+import com.zhimei.camera.capture.WatermarkRenderer
 import com.zhimei.camera.databinding.ActivityMainBinding
 import com.zhimei.camera.debug.PerfMonitor
 import com.zhimei.camera.debug.PerfOverlay
@@ -98,6 +99,9 @@ class MainActivity : AppCompatActivity() {
         } else {
             Log.w(TAG, "相机权限被拒绝：相机功能不可用")
             Toast.makeText(this, "需要相机权限才能使用，请在系统设置中开启", Toast.LENGTH_LONG).show()
+            // 没有相机遇不到"相机就绪"回调，延后初始化要在这里兜底触发
+            // （模型加载与预览无关；没有它的日志，后续排查会缺一大块信息）
+            scheduleDeferredInit()
         }
     }
 
@@ -130,6 +134,15 @@ class MainActivity : AppCompatActivity() {
      */
     private var modelInfos: List<ModelAssets.ModelInfo> = emptyList()
 
+    // ===== M7-01：启动即拍（规格 D4）=====
+    // 目标：冷启动到"能按下第一张照片"≤ 1500ms，且全程无弹窗。
+
+    /** 冷启动计时起点（onCreate 第一行记录）。所有打点与验收指标都相对它计算。 */
+    private var launchStartedAt = 0L
+
+    /** 延后初始化是否已启动（相机就绪与失败两条路径都会触发，用它保证只跑一次）。 */
+    private var deferredInitStarted = false
+
     // AI模块
     // ★ sceneClassifier 加 @Volatile（M1-07 第 3 步）：主线程 onCreate 赋值一次，分析线程反复读取（推理）。
     // 虽然赋值早于 startCamera（分析线程才挂载），实际已有 happens-before 保证，
@@ -145,10 +158,18 @@ class MainActivity : AppCompatActivity() {
     // ===== M2 集成：取景引导管线（主体检测 → 追踪 → 推荐框 → 对齐 → 绘制）=====
     // 线程分工：主体检测（推理）在分析线程；追踪/推荐/对齐/绘制（纯计算+UI）收口到主线程。
 
-    /** 主体检测器。模型加载失败为 null，此时取景引导自动降级（不显示推荐框）。 */
+    /**
+     * 主体检测器。模型加载失败为 null，此时取景引导自动降级（不显示推荐框）。
+     * ★ M7-01 起改为延后初始化（后台线程加载、主线程赋值），而分析线程会读它 → 必须 `@Volatile`。
+     */
+    @Volatile
     private var subjectDetector: SubjectDetector? = null
 
-    /** 人脸检测器（M3-01）。模型加载失败为 null，此时拍人指导（姿势/光线）自动降级。 */
+    /**
+     * 人脸检测器（M3-01）。模型加载失败为 null，此时拍人指导（姿势/光线）自动降级。
+     * ★ 同 [subjectDetector]：M7-01 起跨线程赋值，需要 `@Volatile`。
+     */
+    @Volatile
     private var faceDetector: FaceDetector? = null
 
     /** 主体追踪状态（★ 主线程独占） */
@@ -176,6 +197,15 @@ class MainActivity : AppCompatActivity() {
 
     /** 一键轻修开关（★ 主线程独占；默认关 —— 规格要求「绝不强制自动修图」） */
     private var autoEnhanceEnabled = false
+
+    // ===== M7-02：水印（规格 D3）=====
+    // 「机身 / 自定义水印，默认可在设置关闭」：默认开，成片右下角标一行字（默认是设备型号）。
+
+    /** 水印开关（★ 主线程独占；默认开，理由见 Settings 字段说明） */
+    private var watermarkEnabled = true
+
+    /** 自定义水印文字（★ 主线程独占；空串表示用设备型号） */
+    private var watermarkText = ""
 
     // ===== M4-04：智能焦段推荐（主体占比 → 焦段档位）=====
     // 线程分工：占比计算与档位决策（纯函数）+ 变焦下发都收口到主线程。
@@ -293,10 +323,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        launchStartedAt = SystemClock.elapsedRealtime()   // ★ M7-01 打点起点
         super.onCreate(savedInstanceState)
         Log.i(TAG, "onCreate: 智美相机启动 (SDK=${Build.VERSION.SDK_INT}, 采样间隔=${ANALYSIS_INTERVAL_MS}ms)")
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        markLaunch("视图 inflate 完成")
 
         cameraExecutor = Executors.newSingleThreadExecutor()
 
@@ -310,36 +342,12 @@ class MainActivity : AppCompatActivity() {
             analyzer = SceneAnalyzer()
         )
 
-        // 场景分类器：assets 下无 .tflite 时会自动降级为"不识别"模式（返回 UNKNOWN）
-        sceneClassifier = SceneClassifier(this)
-        val classifierReady = sceneClassifier?.initialize() ?: false
-        Log.i(TAG, "场景分类器初始化结果: ${if (classifierReady) "就绪" else "失败"}")
-
-        // 主体检测器（M2 集成）：加载 selfie_segmenter，失败时取景引导自动降级（不显示推荐框）
-        subjectDetector = SubjectDetector(this)
-        Log.i(TAG, "主体检测器初始化结果: ${if (subjectDetector?.isAvailable == true) "就绪" else "失败"}")
-
-        // 人脸检测器（M3-01）：加载 blaze_face_short_range，失败时拍人指导（姿势/光线）自动降级
-        faceDetector = FaceDetector(this)
-        Log.i(TAG, "人脸检测器初始化结果: ${if (faceDetector?.isAvailable == true) "就绪" else "失败"}")
-
-        // 硬件能力自动探测（M1-08）：长焦 / RAW / 手动曝光等能力因机型而异，
-        // 运行时探测后即可让相关功能"有就启用、没有就隐藏"，不依赖用户上报机型。
-        deviceCapabilities = DeviceCapability.detect(this)
-        Log.i(TAG, "本机相机能力: ${deviceCapabilities?.summary()}")
-
-        // 模型资源自检（M1-02）：确认 assets/models 下有哪些模型、体积多大、
-        // 能否被 TFLite 加载、输入输出张量形状是什么。
-        // 这既让"模型有没有打进包"变得可见，也为 M1-03 的推理封装提供尺寸依据。
-        modelInfos = ModelAssets.scan(this)
-
-        // 推理管线自检（M1-03 的验收手段）：对每个可加载的模型跑一次**真实推理**，
-        // 验证「加载 → 预处理 → 推理 → 读输出」整条链路可用，并打印张量形状、耗时与取值范围。
-        // 自检清单直接取自扫描结果（不硬编码文件名），新增模型会自动纳入。
-        // 仅在可调试包执行：GPU 初始化有百毫秒级开销，不宜拖慢正式包启动。
-        if (isDebuggable()) {
-            ModelRunner.selfTest(this, modelInfos.filter { it.loadable }.map { it.name })
-        }
+        // ★ M7-01：以下六件事（三个 AI 模型加载 / 硬件能力探测 / 模型清单扫描 / 推理自检）
+        //   原先都排在 onCreate 里同步执行 —— 合计要读 33MB 模型再交给 TFLite + GPU，
+        //   慢的机型可以吃掉一秒以上，而它们**与"按下第一张照片"毫无关系**。
+        //   现在全部挪到 [runDeferredInit]（相机就绪之后触发，且重活在后台线程）。
+        //   期间若有帧投递：三个检测器都是可空类型 → 自动降级为"不识别"，不崩不错。
+        markLaunch("关键路径就绪（模型加载/硬件探测/自检已延后）")
 
         val permissionGranted = allPermissionsGranted()
         Log.d(TAG, "相机权限状态: ${if (permissionGranted) "已授权" else "未授权，发起申请"}")
@@ -383,6 +391,7 @@ class MainActivity : AppCompatActivity() {
         // 该线程只写 LutPresets 的并发缓存、不持有需回收的资源，故无需纳入 onDestroy 管理。
         Thread(Runnable { LutPresets.warmUp() }, "lut-warmup").apply { isDaemon = true }.start()
 
+        markLaunch("onCreate 完成")
         Log.i(TAG, "onCreate 完成: 初始构图=${compositionTypes[currentCompositionIndex].displayName}, " +
                 "初始滤镜=${currentFilter.displayName}, 倒计时=${timerManager.getDisplayText()}")
     }
@@ -472,6 +481,25 @@ class MainActivity : AppCompatActivity() {
             ).show()
         }
         updateAutoEnhanceButton()
+
+        // 水印开关（M7-02）：点击开/关，长按改自定义文字（与倒计时按钮同一套交互）
+        binding.btnWatermark.setOnClickListener {
+            setWatermarkEnabled(!watermarkEnabled)
+            Toast.makeText(
+                this,
+                if (watermarkEnabled) {
+                    getString(R.string.watermark_tip_on, currentWatermarkLabel())
+                } else {
+                    getString(R.string.watermark_tip_off)
+                },
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+        binding.btnWatermark.setOnLongClickListener {
+            showCustomWatermarkDialog()
+            true
+        }
+        updateWatermarkButton()
 
         // 滤镜按钮
         binding.btnFilter.setOnClickListener { toggleFilterPanel() }
@@ -709,19 +737,138 @@ class MainActivity : AppCompatActivity() {
     // ===== 相机启动 =====
 
     /**
-     * 启动相机。
+     * 启动相机（★ M7-01：这是"能拍"的终点，所有无关初始化都已为它让路）。
      *
      * M1-07 第一步：原先这里内联了约 60 行相机绑定代码（Provider 获取、三个用例的构建与绑定），
-     * 现已整体搬进 [CameraController]。本方法只保留「失败时提示用户」这一属于 UI 层的职责。
+     * 现已整体搬进 [CameraController]；本方法只保留「失败时提示」与「M7-01 打点」两件 UI 层职责。
+     *
+     * 相机就绪时打 `i` 级里程碑日志 —— 它就是「冷启动到可拍」这一验收指标的数字来源；
+     * 同时在这里启动延后初始化（模型加载等），保证它们不与关键路径抢 CPU。
      */
     private fun startCamera() {
         cameraController.start { success ->
             if (success) {
-                Log.d(TAG, "相机就绪: ${cameraController.summary()}")
+                Log.i(
+                    TAG,
+                    "★ 冷启动到可拍: ${SystemClock.elapsedRealtime() - launchStartedAt}ms" +
+                            "（M7-01 目标 ≤1500ms）, 相机=${cameraController.summary()}"
+                )
             } else {
                 Toast.makeText(this, "相机启动失败", Toast.LENGTH_SHORT).show()
             }
+            // 不论成功失败都要跑延后初始化：模型加载与预览无关，失败时反而更需要它们来诊断
+            scheduleDeferredInit()
         }
+    }
+
+    // ===== M7-01：启动即拍 =====
+
+    /** 启动打点（`d` 级）：只记录"相对 onCreate 起点"的耗时，便于对比优化前后。 */
+    private fun markLaunch(label: String) {
+        Log.d(TAG, "启动打点: $label → ${SystemClock.elapsedRealtime() - launchStartedAt}ms")
+    }
+
+    /**
+     * 安排延后初始化：**在下一轮消息循环**里执行，确保不会挤在 onCreate / 首帧渲染之间。
+     *
+     * 用 `post` 而不是直接调用，是因为这两件事都要等"界面能画出来了"再让路：
+     * 用户看到的第一帧越快越好，模型晚一两百毫秒加载完对体验毫无影响。
+     */
+    private fun scheduleDeferredInit() {
+        if (deferredInitStarted) {
+            Log.v(TAG, "延后初始化已启动过，跳过重复调度")
+            return
+        }
+        deferredInitStarted = true
+        binding.root.post { runDeferredInit() }
+    }
+
+    /**
+     * 延后初始化（M7-01）：把"与能不能拍无关"的重活挪出冷启动关键路径。
+     *
+     * ## 挪走的是什么
+     * 三个 AI 模型（selfie_segmenter 15.6MB + scene_model 17.7MB + blaze_face 224KB）的加载、
+     * 相机硬件能力探测、模型清单扫描、推理自检 —— 合计几百毫秒到一秒以上。
+     *
+     * ## 为什么安全（期间功能会短暂降级，但不会错）
+     * - 三个检测器字段都是**可空类型**，为 null 时各自的调用点已写好降级分支
+     *   （场景→规则兜底 / 主体→不显示推荐框 / 人脸→不显示拍人指导）
+     * - 重活在**后台线程**完成，主线程只做一次赋值（字段带 `@Volatile`，分析线程可见）
+     * - 任何一步失败都只记日志：延后初始化**不允许影响主流程**（一律 `catch Throwable`）
+     */
+    private fun runDeferredInit() {
+        markLaunch("延后初始化开始（相机已就绪）")
+        Thread(
+            Runnable {
+                val startedAt = SystemClock.elapsedRealtime()
+
+                // ① 场景分类器：assets 下无 .tflite 时会自动降级为"不识别"模式（返回 UNKNOWN）
+                val classifier = try {
+                    SceneClassifier(this).also { it.initialize() }
+                } catch (e: Throwable) {
+                    Log.e(TAG, "场景分类器加载失败（延后初始化）", e)
+                    null
+                }
+
+                // ② 主体检测器（M2）：失败时取景引导自动降级（不显示推荐框）
+                val subject = try {
+                    SubjectDetector(this)
+                } catch (e: Throwable) {
+                    Log.e(TAG, "主体检测器加载失败（延后初始化）", e)
+                    null
+                }
+
+                // ③ 人脸检测器（M3-01）：失败时拍人指导（姿势/光线）自动降级
+                val face = try {
+                    FaceDetector(this)
+                } catch (e: Throwable) {
+                    Log.e(TAG, "人脸检测器加载失败（延后初始化）", e)
+                    null
+                }
+
+                // ④ 硬件能力探测（M1-08）：长焦 / RAW / 手动曝光等因机型而异，运行时探测后按能力启用
+                val caps = try {
+                    DeviceCapability.detect(this)
+                } catch (e: Throwable) {
+                    Log.e(TAG, "硬件能力探测失败（延后初始化）", e)
+                    null
+                }
+
+                // ⑤ 模型清单扫描（M1-02）+ ⑥ 推理自检（M1-03，仅可调试包）
+                var infos: List<ModelAssets.ModelInfo> = emptyList()
+                try {
+                    infos = ModelAssets.scan(this)
+                    if (isDebuggable()) {
+                        ModelRunner.selfTest(this, infos.filter { it.loadable }.map { it.name })
+                    }
+                } catch (e: Throwable) {
+                    Log.e(TAG, "模型清单扫描/自检失败（延后初始化）", e)
+                }
+
+                val modelsMs = SystemClock.elapsedRealtime() - startedAt
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) {
+                        Log.w(TAG, "页面已结束，丢弃延后初始化的结果")
+                        return@runOnUiThread
+                    }
+                    sceneClassifier = classifier
+                    subjectDetector = subject
+                    faceDetector = face
+                    deviceCapabilities = caps
+                    modelInfos = infos
+                    Log.i(
+                        TAG,
+                        "延后初始化完成（耗时=${modelsMs}ms，启动打点 ${
+                            SystemClock.elapsedRealtime() - launchStartedAt
+                        }ms）: 场景=${if (classifier != null) "就绪" else "失败"}, " +
+                                "主体=${if (subject?.isAvailable == true) "就绪" else "失败"}, " +
+                                "人脸=${if (face?.isAvailable == true) "就绪" else "失败"}, " +
+                                "相机能力=${caps?.summary() ?: "未知"}"
+                    )
+                }
+            },
+            "deferred-init"
+        ).apply { isDaemon = true }.start()
     }
 
     // ===== 场景分析 =====
@@ -1031,6 +1178,71 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    // ===== M7-02：水印（规格 D3）=====
+
+    /** 当前实际会印在成片上的文字（用于提示；空串表示取不到任何文字，此时不会画水印）。 */
+    private fun currentWatermarkLabel(): String =
+        WatermarkRenderer.resolveText(watermarkText, Build.MODEL ?: "")
+
+    /**
+     * 开/关水印（★ 主线程）。
+     *
+     * 与一键轻修一样：只记状态 + 落盘，**取景画面不做任何变化** ——
+     * 水印只出现在成片上（预览里画水印会让人以为"屏幕所见即所得"，反而更困惑）。
+     */
+    private fun setWatermarkEnabled(enabled: Boolean) {
+        watermarkEnabled = enabled
+        settingsStore.setWatermarkEnabled(enabled)   // 持久化（第 8 项）
+        updateWatermarkButton()
+        Log.i(TAG, "水印 → ${if (enabled) "开" else "关"}（文字=「${currentWatermarkLabel()}」）")
+    }
+
+    /** 刷新水印按钮的视觉状态（开启全亮、关闭半透明）。 */
+    private fun updateWatermarkButton() {
+        binding.btnWatermark.alpha = if (watermarkEnabled) 1f else 0.45f
+        binding.btnWatermark.contentDescription = getString(
+            if (watermarkEnabled) R.string.watermark_on else R.string.watermark_off
+        )
+    }
+
+    /**
+     * 自定义水印文字（★ 主线程）。
+     *
+     * 复用「自定义倒计时」那套交互（顶部按钮长按弹输入框）。**留空即恢复设备型号** ——
+     * 因此不需要额外的"恢复默认"按钮，清空后确定就是了。
+     */
+    private fun showCustomWatermarkDialog() {
+        val input = android.widget.EditText(this).apply {
+            inputType = android.text.InputType.TYPE_CLASS_TEXT
+            hint = Build.MODEL ?: getString(R.string.app_name)
+            setText(watermarkText)
+            setSelection(text.length)
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle(R.string.watermark_custom_title)
+            .setView(input)
+            .setPositiveButton(android.R.string.ok) { _, _ ->
+                val text = input.text.toString().trim()
+                watermarkText = text
+                settingsStore.setWatermarkText(text)
+                Log.i(
+                    TAG,
+                    "水印文字设为「${currentWatermarkLabel()}」" +
+                            "（输入=${if (text.isEmpty()) "空 → 用设备型号" else "自定义"}）"
+                )
+                // 设了文字但开关是关的：用户的意图显然是"我要水印"，顺手打开
+                if (!watermarkEnabled) setWatermarkEnabled(true)
+                Toast.makeText(
+                    this,
+                    getString(R.string.watermark_saved, currentWatermarkLabel()),
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
     /**
      * 按帧驱动自动拍摄判定（★ **只在主线程调用**，M5-05）。
      *
@@ -1198,7 +1410,14 @@ class MainActivity : AppCompatActivity() {
             whiteBalance = parameterManager.getCurrentWhiteBalance(),
             sharpness = parameterManager.getCurrentSharpness(),
             // M6-08：一键轻修开关。参数本身要等照片拍出来才能统计推导，所以这里只带"要不要做"。
-            autoEnhanceEnabled = autoEnhanceEnabled
+            autoEnhanceEnabled = autoEnhanceEnabled,
+            // M7-02：水印文字（在此解析成"最终文字"，拍照线程只管画）。
+            // 开关关闭时传空串 —— 拍照链的判断因此只剩"文字是不是空"这一条。
+            watermarkText = if (watermarkEnabled) {
+                WatermarkRenderer.resolveText(watermarkText, Build.MODEL ?: "")
+            } else {
+                ""
+            }
         )
     }
 
@@ -1235,13 +1454,18 @@ class MainActivity : AppCompatActivity() {
         // ⑥ 一键轻修开关（M6-08）：这里只恢复状态，按钮视觉在 setupUI 里统一刷新
         autoEnhanceEnabled = saved.autoEnhanceEnabled
 
+        // ⑦ 水印（M7-02）：开关 + 自定义文字（空串表示用设备型号）
+        watermarkEnabled = saved.watermarkEnabled
+        watermarkText = saved.watermarkText
+
         Log.i(
             TAG,
             "已恢复上次设置：滤镜=${currentFilter.displayName}，" +
                     "构图=${compositionTypes[currentCompositionIndex].displayName}，" +
                     "倒计时=${timerManager.getDisplayText()}，" +
                     "美颜=${if (isBeautyEnabled) "开" else "关"}，" +
-                    "一键轻修=${if (autoEnhanceEnabled) "开" else "关"}"
+                    "一键轻修=${if (autoEnhanceEnabled) "开" else "关"}，" +
+                    "水印=${if (watermarkEnabled) "开" else "关"}"
         )
     }
 

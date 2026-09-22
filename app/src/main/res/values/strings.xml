@@ -73,6 +73,14 @@
     <string name="auto_enhance_tip_off">一键轻修已关闭</string>
     <string name="auto_enhance_skipped">一键轻修已开启，但这张照片已经很不错，未做处理</string>
 
+    <!-- 水印（M7-02，规格 D3） -->
+    <string name="watermark_on">水印：开</string>
+    <string name="watermark_off">水印：关</string>
+    <string name="watermark_tip_on">水印已开启：成片右下角显示「%1$s」（长按可自定义）</string>
+    <string name="watermark_tip_off">水印已关闭</string>
+    <string name="watermark_custom_title">自定义水印文字（留空用机型）</string>
+    <string name="watermark_saved">水印文字：%1$s</string>
+
     <!-- 拍后编辑页（M6） -->
     <string name="editor_title">编辑</string>
     <string name="editor_back">返回</string>
