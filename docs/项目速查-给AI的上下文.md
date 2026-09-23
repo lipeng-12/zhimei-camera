@@ -106,6 +106,15 @@
     的传递依赖（不写也能编译），但代码一旦直接引用它，版本就受上游牵制 —— 哪天上游不再传递，
     编译会毫无征兆地失败。这与易错点 7（依赖能否移除）是同一枚硬币的两面。
 
+44. ★ **`CameraEffect` 的 targets 决定"滤镜进到哪一路"**（做 M8-02 时才发现）：
+    `GlFilterEffect` 自 M5-01 起固定 `targets = PREVIEW` —— 换句话说**录像从来就没有过滤镜**。
+    照片有"事后 CPU 烘焙"的机会（M5-04），视频没有（编码器直接编它拿到的帧），
+    所以录像的滤镜必须挂在 `VIDEO_CAPTURE` 上。★ 两条铁律：
+    ① **预览与成片必须同挂或不挂** —— 只挂预览就是典型的"所见非所得"；
+    ② **照片那条路绝不能挂 `IMAGE_CAPTURE`** —— 照片的滤镜已由 CPU 烘焙，
+       两处都挂会让照片被**双重上色**（预览看着对、成片却偏了），属最难排查的一类问题。
+    推论：**"当时不需要"的能力边界，要在真正用到它之前重新读一遍**。
+
 ---
 
 ## 二、关键组件索引
@@ -201,6 +210,18 @@
   `adb logcat -c` → `adb shell am start -n com.zhimei.camera/.MainActivity` → `adb logcat -d | grep -E "FATAL|加载成功|降级"`。
 - 抓崩溃：`adb logcat -d -b crash`。
 - ★ 真机首跑暴露的问题，**JVM 单测永远抓不到**（单测不加载真实 dex）——关键能力（模型加载、GPU、native）必须真机验证。
+- **视频类功能的验证手法**（M8-02 备好，全程不需要 ffmpeg）：
+  ① 分辨率 / 时长 / 体积：`adb shell content query --uri content://media/external/video/media`
+     （MediaStore 已解析过视频元数据，比自己写 MP4 解析器省事）；
+  ② **画面内容**（例如"滤镜到底有没有进视频"）：用系统播放器播放 → `adb exec-out screencap -p > x.png`
+     → 直接看图判断颜色；
+  ③ 反推画质档位：看录制结束日志里的「平均码率」（4K 约 30~50Mbps、1080p 约 10~20Mbps）。
+  ⚠️ 本机**没有 ffmpeg**，且 venv 的 pip 装不上任何包（报 `No matching distribution`，清代理也无效）
+  → 不要指望"抽帧脚本"这条路。
+- **UI 状态用截图验证比 dump 可靠**：`uiautomator dump` 在录像/复杂界面下会拿到不完整的树
+  （实测同一时刻 dump 显示"待录"而截图显示"录制中"）→ 关键 UI 一律 `adb exec-out screencap -p` 看图。
+- 注意 `exec-out` 是 **adb 的选项**（`adb exec-out screencap -p`），写成 `adb shell exec-out …` 会报
+  `inaccessible or not found`。
 
 ---
 
