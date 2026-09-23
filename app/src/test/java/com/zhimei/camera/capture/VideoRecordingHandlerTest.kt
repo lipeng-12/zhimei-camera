@@ -150,6 +150,30 @@ class VideoRecordingHandlerTest {
         assertTrue("未知码应带上原值便于排查: $text", text.contains("9999"))
     }
 
+    // ===== bitrateKbps（M8-02）=====
+
+    @Test
+    fun `码率_按字节乘八除以毫秒`() {
+        // 12,706,816 字节（约 12.1MB）/ 4000ms ⇒ 25413 kbps ≈ 25Mbps
+        assertEquals(25_413L, VideoRecordingHandler.bitrateKbps(12_706_816L, 4000L))
+    }
+
+    @Test
+    fun `码率_能区分1080p与4K量级`() {
+        // ★ 这是 M8-02 判断「4K 到底有没有生效」的依据：同样 5 秒，4K 的码率应显著更高
+        val fhd = VideoRecordingHandler.bitrateKbps(6_000_000L, 5000L)
+        val uhd = VideoRecordingHandler.bitrateKbps(40_000_000L, 5000L)
+        assertTrue("4K 码率($uhd kbps) 应明显高于 1080p($fhd kbps)", uhd > fhd * 4)
+    }
+
+    @Test
+    fun `码率_零时长与零字节都返回零`() {
+        // "按下就立刻停"会产生 0 时长，不能除零崩掉
+        assertEquals(0L, VideoRecordingHandler.bitrateKbps(1_000_000L, 0L))
+        assertEquals(0L, VideoRecordingHandler.bitrateKbps(0L, 1000L))
+        assertEquals(0L, VideoRecordingHandler.bitrateKbps(-1L, -1L))
+    }
+
     // ===== 上限常量 =====
 
     @Test

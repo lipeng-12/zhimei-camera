@@ -111,10 +111,13 @@ class CameraController(
     private val recorder: Recorder by lazy {
         Recorder.Builder()
             .setQualitySelector(
+                // ★ M8-02：优先 4K（UHD）。真机实测本机支持 [UHD, FHD, HD, SD]。
+                //   取不到 UHD 的机型由 FallbackStrategy 自动退到最接近的更低画质 ——
+                //   录像不像照片那样能"事后补救"，取不到 4K 也绝不能让功能失败。
+                //   实际生效的画质由录制结束时打的「平均码率」反推（4K 约 30~50Mbps、1080p 约 10~20Mbps）。
                 QualitySelector.from(
-                    Quality.FHD,
-                    // 不支持 FHD 时退到"最接近的更高或更低质量"，而不是直接绑定失败
-                    FallbackStrategy.higherQualityOrLowerThan(Quality.FHD)
+                    Quality.UHD,
+                    FallbackStrategy.higherQualityOrLowerThan(Quality.UHD)
                 )
             )
             .build()
@@ -214,9 +217,15 @@ class CameraController(
             val groupBuilder = UseCaseGroup.Builder().addUseCase(preview)
 
             if (withFilterEffect) {
+                // ★ M8-02：录像模式必须把 effect 也挂到 VIDEO_CAPTURE —— 视频不像照片那样有
+                //   "事后 CPU 烘焙"的机会（编码器直接编它看到的帧），滤镜必须在取流阶段生效。
+                //   拍照模式**刻意只挂预览**：照片的滤镜由 CPU 路径烘焙，
+                //   两处都挂会让照片被双重上色（详见 GlFilterEffect 类注释）。
                 val glEffect = GlFilterPipeline.createEffect(
-                    ContextCompat.getMainExecutor(context)
-                ) { err -> Log.e(TAG, "GPU 滤镜渲染错误（预览可能无滤镜）", err) }
+                    ContextCompat.getMainExecutor(context),
+                    { err -> Log.e(TAG, "GPU 滤镜渲染错误（可能无滤镜）", err) },
+                    includeVideoCapture = targetMode == CameraMode.VIDEO
+                )
                 groupBuilder.addEffect(glEffect)
             }
 

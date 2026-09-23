@@ -1766,17 +1766,19 @@ class MainActivity : AppCompatActivity() {
         )
 
         // 拍照专属能力在录像模式下没有意义：它们都挂在 ImageCapture 或帧分析上，
-        // 留着可点只会让用户疑惑「为什么点了没反应」
+        // 留着可点只会让用户疑惑「为什么点了没反应」。
+        // ★ M8-02：`btnFilter` **不在此列** —— 录像的滤镜已在取流阶段由 GPU effect 生效
+        //   （见 GlFilterEffect），所以录像时可以照常换风格、拖强度，而且是实时的。
         val photoOnly = listOf(
-            binding.btnFilter, binding.btnComposition, binding.btnTimer,
+            binding.btnComposition, binding.btnTimer,
             binding.btnAutoCapture, binding.btnAutoEnhance, binding.btnWatermark
         )
         for (button in photoOnly) button.isEnabled = !video && !isRecording
 
-        // 取景遮罩与面板：录像时不绑帧分析（没有新数据），留着旧框只会误导
+        // 取景遮罩与参数/美颜面板：录像时不绑帧分析（没有新数据），留着旧框只会误导。
+        // 滤镜面板**刻意保留**：它就是「录制时实时套用调色盘」的入口。
         binding.compositionOverlay.visibility = if (video) View.GONE else View.VISIBLE
         if (video) {
-            binding.filterPanel.visibility = View.GONE
             binding.paramsPanel.visibility = View.GONE
             binding.beautyDialog.visibility = View.GONE
             binding.beautyControls.visibility = View.GONE
@@ -1820,6 +1822,15 @@ class MainActivity : AppCompatActivity() {
             binding.btnAutoCapture, binding.btnAutoEnhance, binding.btnWatermark
         )
         for (button in others) button.isEnabled = !recording
+
+        // ★ 录制中禁止改滤镜：滤镜现在**实时作用于录像**，中途换风格会让同一段视频
+        //   出现前后不一致的画面 —— 用户按的是"录像"，不是"分段调色"。
+        //   面板留着（看得见当前风格），但整体不可操作。
+        binding.sliderFilterIntensity.isEnabled = !recording
+        val chips = binding.filterChips
+        for (i in 0 until chips.childCount) {
+            chips.getChildAt(i).isEnabled = !recording
+        }
 
         updateModeUi()
     }

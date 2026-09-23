@@ -114,6 +114,20 @@ class VideoRecordingHandler(
         }
 
         /**
+         * 平均码率（kbps）= 字节数 × 8 ÷ 时长(ms)。
+         *
+         * 用途：CameraX **不回报最终生效的画质档位**（我们只请求 UHD，实际可能是 FHD），
+         * 而码率是可靠旁证 —— 4K 约 30~50Mbps、1080p 约 10~20Mbps，
+         * 真机跑一次看日志就能判断"4K 到底生效没有"。
+         *
+         * 时长为 0（按下就立刻停）时返回 0，避免除零。
+         */
+        fun bitrateKbps(bytes: Long, durationMs: Long): Long {
+            if (bytes <= 0L || durationMs <= 0L) return 0L
+            return bytes * 8L / durationMs
+        }
+
+        /**
          * 结束码是否是"**正常结束**"（内容有效、应当保存）。
          *
          * ★ 这两个上限错误码**不是失败**：CameraX 到达上限时会正常收尾并写出文件。
@@ -318,9 +332,11 @@ class VideoRecordingHandler(
         //   因为到达时长/体积上限时错误码非 NONE，但文件是好的。
         val hasContent = bytes > 0L && uri != Uri.EMPTY
 
+        val durationMs = stats.recordedDurationNanos / 1_000_000L
         Log.i(
             TAG,
             "录制结束: 文件=$pendingFileName, 时长=$durationText, 大小=${bytes / 1024}KB, " +
+                    "平均码率=${bitrateKbps(bytes, durationMs)}kbps, " +
                     "结束码=${errorName(code)}, error=${event.hasError()}, uri=$uri"
         )
 

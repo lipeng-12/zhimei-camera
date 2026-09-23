@@ -37,12 +37,20 @@ object GlFilterPipeline {
     private var currentIntensity = 1f
 
     /**
-     * 创建挂到预览的 CameraEffect。
+     * 创建挂到相机用例的 CameraEffect。
      *
      * @param executor 回调执行器（建议主线程）
      * @param onError 渲染不可恢复错误回调
+     * @param includeVideoCapture 是否**同时**作用到录像（M8-02）：
+     *   - `false`（拍照模式）：只挂预览，成片的滤镜走 CPU 烘焙（M5-04）；
+     *   - `true`（录像模式）：预览 + 录像都挂 —— 视频没有"事后烘焙"的机会，
+     *     滤镜必须在取流阶段就生效（理由与风险见 [GlFilterEffect] 的类注释）。
      */
-    fun createEffect(executor: Executor, onError: (Throwable) -> Unit): CameraEffect {
+    fun createEffect(
+        executor: Executor,
+        onError: (Throwable) -> Unit,
+        includeVideoCapture: Boolean = false
+    ): CameraEffect {
         release()
         val p = GlFilterProcessor(executor)
         p.setFilter(currentType)
@@ -52,9 +60,18 @@ object GlFilterPipeline {
         //（LUT 像素数组由 LutPresets 缓存持有，此处只是重新上传为纹理）
         applyLutTo(p, currentType)
         processor = p
-        Log.i(TAG, "创建 GPU 滤镜 effect（当前滤镜=${currentType.displayName}, " +
-                "强度=${(currentIntensity * 100).toInt()}%）")
-        return GlFilterEffect(executor, p, Consumer { onError(it) })
+        val targets = if (includeVideoCapture) {
+            CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE
+        } else {
+            CameraEffect.PREVIEW
+        }
+        Log.i(
+            TAG,
+            "创建 GPU 滤镜 effect（当前滤镜=${currentType.displayName}, " +
+                    "强度=${(currentIntensity * 100).toInt()}%, " +
+                    "作用=${if (includeVideoCapture) "预览+录像" else "仅预览"}）"
+        )
+        return GlFilterEffect(executor, p, Consumer { onError(it) }, targets)
     }
 
     /**
