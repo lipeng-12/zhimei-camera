@@ -27,6 +27,14 @@ class CompositionOverlay @JvmOverloads constructor(
         private val COLOR_FRAME_IDLE = 0xFFFFC107.toInt()
         private val COLOR_FRAME_ALIGNED = 0xFF4CAF50.toInt()
         private val COLOR_FRAME_ALIGNED_FILL = 0x2E4CAF50.toInt()
+
+        /**
+         * 底部安全区比例（2026-09-24 真机反馈修复）：预览是全屏铺到底的，
+         * 但屏幕底部约 1/4（滤镜选择条 + 相册缩略图 + 快门按钮 + 模式切换）是控制 UI，
+         * AI 构图提示文字若按全 overlay 高度靠底排布会与快门按钮重叠。
+         * 主/副提示统一锚定在 [h × 0.75] 附近（滤镜条上方），与具体机型像素解耦。
+         */
+        private const val BOTTOM_SAFE_RATIO = 0.75f
     }
 
     /**
@@ -95,6 +103,16 @@ class CompositionOverlay @JvmOverloads constructor(
         isAntiAlias = true
         textAlign = Paint.Align.CENTER
         setShadowLayer(4f, 2f, 2f, 0x80000000.toInt())
+    }
+
+    // ★ 预分配的绘制缓冲（2026-09-23 体检 🟠-10）：
+    //   原先 onDraw 里**每帧**都 `RectF(...)` + `Paint()`，而 Paint 含 native 对象、创建代价高，
+    //   每帧分配会加剧 GC 抖动，取景画面偶发掉帧（lint 的 DrawAllocation 也点名了这里）。
+    //   改成字段复用 —— onDraw 里只 set 值，不再新建。
+    private val guideTextBgRect = RectF()
+    private val guideTextBgPaint = Paint().apply {
+        color = 0x80000000.toInt()
+        isAntiAlias = true
     }
 
     private val tipTextPaint = Paint().apply {
@@ -193,19 +211,21 @@ class CompositionOverlay @JvmOverloads constructor(
         }
 
         guideText?.let { text ->
-            val bgRect = RectF(
-                w / 2 - guideTextPaint.measureText(text) / 2 - 16f,
-                h - 180f,
-                w / 2 + guideTextPaint.measureText(text) / 2 + 16f,
-                h - 130f
-            )
-            val bgPaint = Paint().apply { color = 0x80000000.toInt(); isAntiAlias = true }
-            canvas.drawRoundRect(bgRect, 8f, 8f, bgPaint)
-            canvas.drawText(text, w / 2, h - 148f, guideTextPaint)
+            // ★ 复用预分配对象，只改值不新建（2026-09-23 体检 🟠-10）：见字段区说明
+            // ★ 提示文字必须画在底部安全区之上（2026-09-24 真机反馈修复）：
+            //   本 overlay 是全屏的，而屏幕底部约 1/4 被滤镜条 + 快门按钮等控制 UI 覆盖，
+            //   原先固定画在 "h-180~h-110"，文字正好压在快门按钮上（用户看到
+            //   "提示线在拍照按钮那"）。改为按比例锚定在滤镜条上方（h * 0.75 处）。
+            val safeBottom = h * BOTTOM_SAFE_RATIO
+            val half = guideTextPaint.measureText(text) / 2 + 16f
+            guideTextBgRect.set(w / 2 - half, safeBottom - 52f, w / 2 + half, safeBottom - 4f)
+            canvas.drawRoundRect(guideTextBgRect, 8f, 8f, guideTextBgPaint)
+            canvas.drawText(text, w / 2, safeBottom - 18f, guideTextPaint)
         }
 
         tipText?.let { text ->
-            canvas.drawText(text, w / 2, h - 110f, tipTextPaint)
+            // 副提示在主提示下方 54px，同样位于安全区之上（见上注释）
+            canvas.drawText(text, w / 2, h * BOTTOM_SAFE_RATIO + 36f, tipTextPaint)
         }
     }
 
@@ -475,6 +495,15 @@ class CompositionOverlay @JvmOverloads constructor(
             // 恢复满不透明度，避免残留动画时的半透明
             guideFrameAlignedPaint.alpha = 255
             guideFrameFillPaint.alpha = 255
+            return
+        }
+        // ★ 已从窗口移除时不再启动（2026-09-23 体检 🟠-7）：
+        //   [onDetachedFromWindow] 是**唯一**的取消点，一旦它执行过，之后再启动的动画就没人能取消 ——
+        //   一个 repeatCount = INFINITE 的 ValueAnimator 会一直跑下去（每秒 60 次 invalidate，
+        //   并强引用持有本 View → View 持有 Activity binding → 页面无法回收）。
+        //   触发路径：分析线程在页面销毁之后才被主线程执行的那一帧仍会走到这里。
+        if (!isAttachedToWindow) {
+            Log.d(TAG, "已脱离窗口，跳过呼吸动画启动")
             return
         }
         breatheAnimator = ValueAnimator.ofFloat(0.7f, 1.0f).apply {
