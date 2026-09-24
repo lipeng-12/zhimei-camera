@@ -124,8 +124,10 @@ object FilterMatrices {
      * 取 4×5 矩阵的前 3 行、前 3 列（RGB ← RGB），**行主序** 9 个元素：
      * `[a00,a01,a02, a10,a11,a12, a20,a21,a22]`。
      *
-     * 上传时用 `glUniformMatrix3fv(loc, 1, transpose=true, arr)`（转置=真），
-     * 这样可直接传行主序数组，不必手工转成 GL 默认的列主序。
+     * 上传注意（🔴 2026-09-24 预览全黑教训）：**GLES 2.0 的 `glUniformMatrix3fv`
+     * 不支持 `transpose=true`**（传 true 产生 GL_INVALID_OPERATION 且 uniform 不更新）。
+     * 本方法返回**行主序**数组，GL 侧必须先转置成列主序再以 `transpose=false` 上传
+     * （见 `GlFilterProcessor.transposeInto`）。
      */
     fun glColorMatrixFor(type: FilterType): FloatArray {
         val m = matrixFor(type)

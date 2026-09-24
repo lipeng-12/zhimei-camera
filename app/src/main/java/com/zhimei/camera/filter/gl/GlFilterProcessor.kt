@@ -124,7 +124,10 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
                 if (uLutIntensity > 0.001) {
                     rgb = mix(rgb, applyLut(rgb), uLutIntensity);
                 }
-                gl_FragColor = vec4(rgb, c.a);
+                // ★ alpha 固定 1.0（2026-09-24 排查黑屏时确认）：samplerExternalOES 的 alpha
+                //   通道在部分机型上可能返回 0，直接用 `c.a` 会让画面变透明 ——
+                //   相机预览永远是不透明的，固定 1.0 更稳。
+                gl_FragColor = vec4(rgb, 1.0);
             }
         """
 
@@ -133,6 +136,34 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
                 .order(ByteOrder.nativeOrder())
                 .asFloatBuffer()
                 .apply { put(data); position(0) }
+
+        /**
+         * 3×3 行主序矩阵 → 列主序（转置）（纯函数，供单元测试直接调用）。
+         *
+         * ## 为什么必须转置（🔴 2026-09-24 预览全黑的根因）
+         * **OpenGL ES 2.0 的 `glUniformMatrix3fv` 不支持 `transpose=true`** ——
+         * 传入 true 会产生 `GL_INVALID_OPERATION` 且 **uniform 根本不会被更新**
+         * （保持默认值全 0），于是着色器里 `uColorMatrix * c.rgb` 恒为 0 → 预览全黑。
+         * （桌面版 OpenGL 支持 transpose，ES 规范明确要求 false —— 当年的写法在桌面能跑，上真机就黑。）
+         * 正确做法：把行主序数据转置成列主序后，以 `transpose=false` 上传。
+         *
+         * @param m 行主序 9 元素（[m0,m1,m2, m3,m4,m5, m6,m7,m8]）
+         */
+        fun transpose3x3(m: FloatArray): FloatArray {
+            require(m.size == 9) { "矩阵应为 9 个元素，实际 ${m.size}" }
+            val out = FloatArray(9)
+            transposeInto(m, out)
+            return out
+        }
+
+        /** 把行主序 3×3 矩阵 [src] 转置写入 [dst]（渲染线程每帧调用，不分配对象）。 */
+        fun transposeInto(src: FloatArray, dst: FloatArray) {
+            for (row in 0 until 3) {
+                for (col in 0 until 3) {
+                    dst[col * 3 + row] = src[row * 3 + col]
+                }
+            }
+        }
     }
 
     // ===== 跨线程状态 =====
@@ -194,6 +225,9 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
     private var outputWidth = 0
     private var outputHeight = 0
 
+    /** 相机帧回调计数（监控用：持续为 0 说明帧没到达 GPU 输入链路） */
+    private val frameCallbackCount = java.util.concurrent.atomic.AtomicInteger(0)
+
     private var program = 0
     private var posLoc = 0
     private var texLoc = 0
@@ -206,8 +240,22 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
     private var lutTileCountLoc = 0
     private var lutTextureId = 0
 
+    /**
+     * 1×1 占位纹理（GL_TEXTURE_2D，白色）。
+     *
+     * 用途见 [drawFrame] 的 LUT else 分支注释：sampler2D 类型的 uLut 必须始终
+     * 指向一个绑定了 GL_TEXTURE_2D 的单元，否则 glDrawArrays 报 INVALID_OPERATION。
+     */
+    private var placeholderTexId = 0
+
     private val quadBuffer = createFloatBuffer(QUAD_COORDS)
     private val texBuffer = createFloatBuffer(TEX_COORDS)
+
+    /**
+     * 列主序颜色矩阵的上传缓冲（预分配，避免每帧分配对象）。
+     * 每帧由 [drawFrame] 从行主序的 [colorMatrix] 转置写入。
+     */
+    private val colorMatrixColumnMajor = FloatArray(9)
 
     private val frameLock = Object()
     private var frameAvailable = false
@@ -284,6 +332,12 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
         val e = EglEnv()
         if (!e.init(outSurface)) {
             Log.e(TAG, "EGL 初始化失败，GPU 滤镜不可用（预览将无滤镜，App 正常运行）")
+            // ★ 必须走 cleanupGl() 而不是直接 return（2026-09-23 体检 🟠-5）：
+            //   `thread?.quitSafely()` 只写在 cleanupGl() 里，而 cleanupGl() 原本只在
+            //   renderLoop() 跑到末尾时才执行。从这里直接 return —— 渲染循环根本没进去 ——
+            //   会让 HandlerThread("GlFilterRender") 连同它的 Looper / MessageQueue **永久存活**；
+            //   且 `running` 恒为 false，[stop] 只置标志 + notify，永远叫不醒一个没进循环的线程。
+            cleanupGl()
             return
         }
         egl = e
@@ -291,7 +345,9 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
         program = createProgram(VERTEX_SHADER, FRAGMENT_SHADER)
         if (program == 0) {
             Log.e(TAG, "着色器编译链接失败，GPU 滤镜不可用")
-            e.release()
+            // 同理交给 cleanupGl() 统一收尾：它内部对 egl / program / 纹理都有判空与幂等保护，
+            // 顺带也把"已 release 的 EglEnv 留在字段里"这个隐患一并消除。
+            cleanupGl()
             return
         }
         posLoc = GLES20.glGetAttribLocation(program, "aPosition")
@@ -314,23 +370,59 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
 
+        // 1×1 白色占位纹理（给未启用 LUT 时的 uLut sampler 提供类型匹配的绑定，见 drawFrame）
+        val phIds = IntArray(1)
+        GLES20.glGenTextures(1, phIds, 0)
+        placeholderTexId = phIds[0]
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, placeholderTexId)
+        GLES20.glTexImage2D(
+            GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, 1, 1, 0,
+            GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE,
+            ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder()).put(byteArrayOf(-1, -1, -1, -1)).position(0)
+        )
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+
         val st = SurfaceTexture(textureId)
-        st.setOnFrameAvailableListener {
+        // ★★ 必须显式设置 buffer 尺寸（2026-09-24 真机黑屏**根因**修复，🔴🔴）：
+        //   SurfaceTexture 的默认 buffer 尺寸是 **1×1**。不设置的话，生产者（CameraX）
+        //   根本无法把相机帧写进来 —— `onFrameAvailable` 永不触发、纹理始终为空，
+        //   渲染循环只能每 1 秒空转一次（真机日志里"每 1 秒出现一次的 GL error 0x501"
+        //   正是它等超时后空跑 updateTexImage 的痕迹），预览表现为**全黑**。
+        //   ★ 尺寸要用**输入**分辨率（相机实际输出给我们的尺寸），不是预览的输出尺寸。
+        //   实测本机：输入 1920x1080（横），输出 1080x1920（竖）—— 两者宽高相反。
+        val inSize = input.resolution
+        st.setDefaultBufferSize(inSize.width, inSize.height)
+        Log.i(TAG, "输入 SurfaceTexture 已配置: buffer=${inSize.width}x${inSize.height}")
+        st.setOnFrameAvailableListener({
+            val n = frameCallbackCount.incrementAndGet()
+            if (n <= 3 || n % 600 == 0) Log.d(TAG, "收到相机帧回调（第 $n 次）")
             synchronized(frameLock) {
                 frameAvailable = true
                 frameLock.notifyAll()
             }
-        }
+        }, android.os.Handler(android.os.Looper.getMainLooper()))
         surfaceTexture = st
 
         val inSurface = Surface(st)
         inputSurface = inSurface
 
+        // ★ viewport 必须用**输出 Surface** 的尺寸（2026-09-24 真机黑屏修复，🔴）：
+        //   `input.resolution` 是"**相机**输出给我们的尺寸"（本机实测 1920x1080，横屏），
+        //   而输出 Surface 是**预览**的尺寸（1080x1920，竖屏）—— 两者宽高相反。
+        //   原先用 input 的尺寸设 glViewport，等于把画面按 1920 宽映射到一个只有 1080 宽的
+        //   surface 上：超出部分被裁掉、剩余部分落在可见区域之外 → 用户看到的就是**全黑预览**。
+        //   （照片与分析不受影响，因为它们不经过这条 SurfaceProcessor 链路 ——
+        //    这正是"能拍到正常照片、却看不到预览"的原因。）
+        val outSize = output.size
+        outputWidth = outSize.width
+        outputHeight = outSize.height
         val res = input.resolution
-        outputWidth = res.width
-        outputHeight = res.height
         input.provideSurface(inSurface, executor) { result ->
-            Log.d(TAG, "输入 Surface 已提供: resultCode=${result.resultCode}, 尺寸=${res.width}x${res.height}")
+            Log.d(TAG, "输入 Surface 已提供: resultCode=${result.resultCode}, " +
+                    "输入尺寸=${res.width}x${res.height}, 输出尺寸=${outSize.width}x${outSize.height}")
         }
 
         running = true
@@ -358,7 +450,7 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
 
             try {
                 surfaceTexture?.updateTexImage()
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 Log.w(TAG, "updateTexImage 失败，跳过本帧", e)
                 continue
             }
@@ -386,8 +478,11 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId)
         GLES20.glUniform1i(samplerLoc, 0)
-        // transpose=true：直接传行主序矩阵，避免手工转成 GL 默认的列主序
-        GLES20.glUniformMatrix3fv(matrixLoc, 1, true, colorMatrix, 0)
+        // ★★ transpose 必须为 false（🔴 2026-09-24 预览全黑根因之一）：GLES 2.0 不支持 true，
+        //   传 true 会产生 GL_INVALID_OPERATION 且 uniform 不被更新（保持全 0）→ 画面全黑。
+        //   行主序 → 列主序的转置在 CPU 侧手工完成（transposeInto），写入预分配缓冲避免每帧分配。
+        transposeInto(colorMatrix, colorMatrixColumnMajor)
+        GLES20.glUniformMatrix3fv(matrixLoc, 1, false, colorMatrixColumnMajor, 0)
         GLES20.glUniform3fv(offsetLoc, 1, colorOffset, 0)
 
         // LUT（M5-01 第 2 步）：有则绑定到纹理单元 1 并应用；无则强度置 0（着色器跳过）
@@ -404,6 +499,15 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
             GLES20.glUniform1i(lutSamplerLoc, 1)
             GLES20.glUniform1f(lutIntensityLoc, filterIntensity)
         } else {
+            // ★★ uLut 必须始终指向一个绑定了 GL_TEXTURE_2D 的纹理单元（🔴 2026-09-24
+            //   预览全黑根因之二）：uLut 是 sampler2D 且从不赋值时默认指向 unit 0，
+            //   而 unit 0 上是 EXTERNAL_OES 相机纹理 ——「同一纹理单元出现两种类型的
+            //   sampler」是 GL 禁止状态，glDrawArrays 会直接报 GL_INVALID_OPERATION，
+            //   一帧都画不出来。故这里把 uLut 固定到 unit 1，并绑一张 1×1 占位纹理
+            //   保证类型匹配；强度为 0 时着色器不会真正采样它，无性能与视觉影响。
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, placeholderTexId)
+            GLES20.glUniform1i(lutSamplerLoc, 1)
             GLES20.glUniform1f(lutIntensityLoc, 0f)
         }
 
@@ -424,6 +528,10 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
             if (lutTextureId != 0) {
                 GLES20.glDeleteTextures(1, intArrayOf(lutTextureId), 0)
                 lutTextureId = 0
+            }
+            if (placeholderTexId != 0) {
+                GLES20.glDeleteTextures(1, intArrayOf(placeholderTexId), 0)
+                placeholderTexId = 0
             }
             if (program != 0) {
                 GLES20.glDeleteProgram(program)
