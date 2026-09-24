@@ -63,24 +63,29 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
         )
 
         /**
-         * 纹理坐标。★ 刻意做了 **v 翻转**（1-v）：
-         * GL 纹理坐标原点在左下，而相机图像扫描顺序自顶向下，
-         * 不翻转会导致画面上下颠倒。若真机上仍颠倒，把这里的 v 值对调即可。
+         * 纹理坐标（标准顺序，与 [QUAD_COORDS] 的顶点一一对应：左下/右下/左上/右上）。
+         *
+         * ★ 旋转、翻转、宽高比校正**全部交给 [uTexMatrix]**（2026-09-24 比例修复）：
+         * 相机 sensor 出的帧是横向的（如 1920x1080），竖屏预览需要旋转 90°；
+         * 这个变换由 CameraX 经 [SurfaceOutput.updateTransformMatrix] 复合进
+         * `SurfaceTexture.getTransformMatrix` 的结果里，shader 里用矩阵变换纹理坐标即可。
+         * 此前"全屏四边形直接采样 + 手写 v 翻转"的做法没有旋转 → 画面被拉伸变形。
          */
         private val TEX_COORDS = floatArrayOf(
-            0f, 1f,
-            1f, 1f,
             0f, 0f,
-            1f, 0f
+            1f, 0f,
+            0f, 1f,
+            1f, 1f
         )
 
         private const val VERTEX_SHADER = """
             attribute vec4 aPosition;
             attribute vec2 aTexCoord;
+            uniform mat4 uTexMatrix;
             varying vec2 vTexCoord;
             void main() {
                 gl_Position = aPosition;
-                vTexCoord = aTexCoord;
+                vTexCoord = (uTexMatrix * vec4(aTexCoord, 0.0, 1.0)).xy;
             }
         """
 
@@ -225,12 +230,25 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
     private var outputWidth = 0
     private var outputHeight = 0
 
+    /** 本次会话绑定的输出 Surface（渲染线程读取；用于每帧复合 CameraX 变换矩阵） */
+    private var boundOutput: SurfaceOutput? = null
+
+    /**
+     * 纹理采样矩阵（每帧刷新，预分配避免分配对象）：
+     * [texMatrix] 存 `SurfaceTexture.getTransformMatrix` 的结果，
+     * [finalTexMatrix] 存经 [SurfaceOutput.updateTransformMatrix] 复合
+     * CameraX 旋转/裁剪后的最终矩阵（两者不能是同一数组）。
+     */
+    private val texMatrix = FloatArray(16)
+    private val finalTexMatrix = FloatArray(16)
+
     /** 相机帧回调计数（监控用：持续为 0 说明帧没到达 GPU 输入链路） */
     private val frameCallbackCount = java.util.concurrent.atomic.AtomicInteger(0)
 
     private var program = 0
     private var posLoc = 0
     private var texLoc = 0
+    private var texMatrixLoc = 0
     private var matrixLoc = 0
     private var offsetLoc = 0
     private var samplerLoc = 0
@@ -352,6 +370,7 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
         }
         posLoc = GLES20.glGetAttribLocation(program, "aPosition")
         texLoc = GLES20.glGetAttribLocation(program, "aTexCoord")
+        texMatrixLoc = GLES20.glGetUniformLocation(program, "uTexMatrix")
         matrixLoc = GLES20.glGetUniformLocation(program, "uColorMatrix")
         offsetLoc = GLES20.glGetUniformLocation(program, "uColorOffset")
         samplerLoc = GLES20.glGetUniformLocation(program, "uTexture")
@@ -419,6 +438,9 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
         val outSize = output.size
         outputWidth = outSize.width
         outputHeight = outSize.height
+        // ★ 保存输出 Surface 引用（渲染线程每帧用它的 updateTransformMatrix 复合旋转/裁剪，
+        //   见 renderLoop 与 2026-09-24 比例修复注释）
+        boundOutput = output
         val res = input.resolution
         input.provideSurface(inSurface, executor) { result ->
             Log.d(TAG, "输入 Surface 已提供: resultCode=${result.resultCode}, " +
@@ -454,6 +476,18 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
                 Log.w(TAG, "updateTexImage 失败，跳过本帧", e)
                 continue
             }
+            // ★ 每帧复合纹理变换矩阵（2026-09-24 比例修复）：
+            //   ① SurfaceTexture.getTransformMatrix 给出 GLConsumer 要求的基础采样矩阵（y 翻转等）；
+            //   ② SurfaceOutput.updateTransformMatrix 把 CameraX 计算的额外变换
+            //      （sensor→buffer 的 90° 旋转、ViewPort 裁剪等）复合进去 ——
+            //      与 CameraX 内置 DefaultSurfaceProcessor 的用法完全一致。
+            //   缺了这一步，横向的相机帧会被直接铺进竖屏 → 画面拉伸变形。
+            val st = surfaceTexture
+            val out = boundOutput
+            if (st != null && out != null) {
+                st.getTransformMatrix(texMatrix)
+                out.updateTransformMatrix(finalTexMatrix, texMatrix)
+            }
             drawFrame()
             egl?.swapBuffers()
         }
@@ -478,6 +512,9 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId)
         GLES20.glUniform1i(samplerLoc, 0)
+        // ★ 纹理采样矩阵（2026-09-24 比例修复）：含 SurfaceTexture 的 y 翻转与
+        //   CameraX 复合的 90° 旋转/裁剪，shader 里用它变换纹理坐标（见 VERTEX_SHADER）。
+        GLES20.glUniformMatrix4fv(texMatrixLoc, 1, false, finalTexMatrix, 0)
         // ★★ transpose 必须为 false（🔴 2026-09-24 预览全黑根因之一）：GLES 2.0 不支持 true，
         //   传 true 会产生 GL_INVALID_OPERATION 且 uniform 不被更新（保持全 0）→ 画面全黑。
         //   行主序 → 列主序的转置在 CPU 侧手工完成（transposeInto），写入预分配缓冲避免每帧分配。
@@ -520,6 +557,7 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
     /** 渲染循环退出后的 GL 清理（渲染线程内调用）。 */
     private fun cleanupGl() {
         try {
+            boundOutput = null
             surfaceTexture?.setOnFrameAvailableListener(null)
             surfaceTexture?.release()
             surfaceTexture = null
