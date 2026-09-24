@@ -197,10 +197,21 @@ class VideoRecordingHandler(
         val startedAt = SystemClock.elapsedRealtime()
         try {
             val options = buildOutputOptions()
-            val audio = hasAudioPermission()
+            var audio = hasAudioPermission()
             var pending = videoCapture.output.prepareRecording(context, options)
             if (audio) {
-                pending = pending.withAudioEnabled()
+                // ★ 单独 try/catch(SecurityException)（2026-09-23 体检 🟠-9）：
+                //   权限可能在"刚检查完"到"真正使用"之间被用户撤销（Android 允许随时在设置里收回）。
+                //   此时 withAudioEnabled() 抛 SecurityException，若被外层 catch 兜住，
+                //   结果是**整个录制启动失败** —— 而设计意图是"降级成无声录制"。
+                //   这也正是 lint MissingPermission 要求的"显式处理潜在 SecurityException"形态。
+                pending = try {
+                    pending.withAudioEnabled()
+                } catch (se: SecurityException) {
+                    audio = false
+                    Log.w(TAG, "录音权限在启动录制前失效，降级为无声视频：${se.message}")
+                    pending
+                }
             } else {
                 Log.w(TAG, "无录音权限：录制无声视频（可在系统设置中授权麦克风后重录）")
             }

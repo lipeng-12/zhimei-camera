@@ -115,6 +115,39 @@
        两处都挂会让照片被**双重上色**（预览看着对、成片却偏了），属最难排查的一类问题。
     推论：**"当时不需要"的能力边界，要在真正用到它之前重新读一遍**。
 
+45. ★ **修"一类问题"时要按整条链路 / 整个技能横扫，不能只修被踩到的那一个点**（2026-09-23 体检的教训）：
+    2026-09-21 真机闪退的根因是 `catch (Exception)` 接不住 `NoClassDefFoundError`，
+    当时只把 **`ModelRunner.create()`（创建解释器处）** 改成了 `Throwable`，
+    而 **`runImage()` 推理期**那 6 处 catch 全部漏改 —— 而 GPU 委托恰恰是**推理那一刻**才第一次
+    加载 native so / 反射找类。于是形成一条完整逃逸链：
+    `ModelRunner:229/245…` → `SceneClassifier:530` → `SceneClassifier:465` → `MainActivity:1025`
+    → Executor 线程裸抛 → **进程被杀**。
+    判据：**凡是"可选能力降级"的位置（GPU / 大图解码 / 模型加载 / 编码器），一律 `catch (Throwable)`**；
+    改一处时用 grep 把同形状的 catch 全找出来一起改。
+
+46. ★ **`lintDebug` 与 `lintVitalRelease` 报告的不是一回事**（2026-09-23 体检才发现）：
+    `lintVitalRelease` 只跑 **fatal** 子集，所以项目此前"release 构建通过"**不代表没有 lint error**；
+    跑一次 `lintDebug` 才发现 **21 errors + 89 warnings**（20 个 `UnsafeOptInUsageError` 集中在
+    `Camera2ParamApplier`：import 了 `ExperimentalCamera2Interop` 却没写 `@OptIn(...)`；
+    1 个 `MissingPermission` 在 `VideoRecordingHandler:203`）。
+    → **验收前跑 `lintDebug`**，别只依赖 release 构建过不过。
+
+47. ★ **"声明≠生效"的第三次复现**（前两次：`WB_DEADZONE`、`lastFaceBounds`）：
+    `MainActivity:1415 updateGuidanceMessage(subjectBox, ...)` 的参数**从未被使用**
+    （函数体用的是 `trackState.box`）。功能没坏（追踪框更合理），但**改了它不会有任何反应** ——
+    正是最容易浪费排查时间的一类陷阱。**编译器警告 `Parameter 'x' is never used` 必须当真**，
+    本项目构建长期只有 2 条警告，逐条清掉成本极低。
+
+48. ★ **`awaitTermination` 超时后"继续释放"等于没修**：`shutdownNow()` 只置中断标志，
+    TFLite 的 `interpreter.run()` 与纯位图运算**都不响应中断**。`MainActivity:1936` /
+    `EditorActivity:1200` 当前在超时分支仍执行 `close()` / `clearBitmaps()` ——
+    只是把"必然 use-after-free"改成了"超时才 use-after-free"。
+    **正确做法：超时就不释放**（宁可不释放，也不能访问已释放内存），并把结论写进 `if` 分支。
+
+49. ★ **`onDraw` 里不要 new 对象**（lint `DrawAllocation`）：`CompositionOverlay:196/202`
+    每帧都 `RectF(...)` + `Paint()`，`EraseOverlayView:142` 每帧 `RectF(...)`。
+    `Paint` 含 native 对象，创建代价高 → GC 抖动 → 取景偶发掉帧。**提为字段，只改值**。
+
 ---
 
 ## 二、关键组件索引
@@ -242,8 +275,18 @@
 - ★ **lint 与 R8 在内存在紧张时要拆开跑**（M8-01 实测）：同一次构建里 lint 跑完内存尚未释放，
   R8 的峰值再叠上去会被系统杀掉 —— 表现为「日志停在 `minifyReleaseWithR8` 且**没有任何报错**」。
   拆法：`build.js "assembleRelease -x lintVitalRelease"` + `build.js lintVitalRelease`，两步都验证到。
+- ★ **`build.js` 会踩"日志句柄被占"的坑**（2026-09-23 实测连中两次）：现象是**耗时 0 秒 / exit=1**，
+  而且它打印的"关键行"其实是**上一次构建的旧日志内容** —— 看起来像"新构建失败了"，极易误判。
+  根因：build.js 固定重定向到 `build.log`，而 Gradle 守护进程会继承该文件句柄并长期持有，
+  下一次 cmd 打开同名文件就失败。
+  → 绕过办法：用工作区的 **`verify-run.js`**（环境设置与 build.js 完全一致，但**日志名带时间戳**）。
+- ★★ **绝不要用 `cd /c/zhimei && gradle.bat …` 这种命令行方式**（2026-09-23 实测踩坑）：
+  **bash 的 `cd` 会解析 junction**，Gradle 最终拿到的是含中文的真实路径（`C:\Users\李鹏 鹏\Desktop\智美相机`）
+  → 测试 worker 的 classpath argfile 含中文 → **33 个测试类全部 `ClassNotFoundException`**
+  （Gradle 会报"测试失败"，极易误判成代码被改坏了）。
+  正确姿势只有一种：**由 Node 传 `cwd: 'C:\\zhimei'`**（Windows CreateProcess 原样传递，不解析 junction）。
 
 ---
 
 *本文件与 `.workbuddy/memory/MEMORY.md` 配套：记忆文件只留"最高频必守项 + 指路"，完整清单在此。*
-*最后更新：2026年9月22日（M8-01 视频录制管线）*
+*最后更新：2026年9月23日（全项目体检 + 修复）*

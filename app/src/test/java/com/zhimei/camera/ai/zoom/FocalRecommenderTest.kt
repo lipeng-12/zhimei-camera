@@ -3,6 +3,8 @@ package com.zhimei.camera.ai.zoom
 import com.zhimei.camera.ai.composition.GeometryRules
 import com.zhimei.camera.ai.zoom.FocalRecommender.FocalTier
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -164,5 +166,55 @@ class FocalRecommenderTest {
     fun `变焦_主摄_恒为1倍`() {
         assertEquals(1.0f, FocalRecommender.zoomRatioFor(FocalTier.WIDE, 0.5f, 8.0f), 1e-5f)
         assertEquals(1.0f, FocalRecommender.zoomRatioFor(FocalTier.WIDE, 1.0f, 8.0f), 1e-5f)
+    }
+
+    // ===== 主体框可信度守卫（2026-09-24 真机检测 R-2 修复）=====
+
+    @Test
+    fun `可信度_真机实测的误检框_判为不可信`() {
+        // ★ 照抄真机日志：SubjectBox(left=0.59, top=0.92, right=0.73, bottom=0.99)
+        //   这就是那个"把画面自动数码变焦放大"的元凶框：贴着画面最底部、只占约 1%
+        val misdetected = GeometryRules.SubjectBox(0.59f, 0.92f, 0.73f, 0.99f)
+        assertFalse("贴底的小框必须被判为不可信，否则会误触发数码变焦", FocalRecommender.isTrustworthySubject(misdetected))
+    }
+
+    @Test
+    fun `可信度_画面中央的正常主体_判为可信`() {
+        val normal = GeometryRules.SubjectBox(0.3f, 0.25f, 0.7f, 0.75f)
+        assertTrue(FocalRecommender.isTrustworthySubject(normal))
+    }
+
+    @Test
+    fun `可信度_贴顶的框_判为不可信`() {
+        // bottom=0.10 < MIN_TRUSTED_BOTTOM(0.15)：多半是天空/天花板纹理
+        val topStrip = GeometryRules.SubjectBox(0.2f, 0.0f, 0.8f, 0.10f)
+        assertFalse(FocalRecommender.isTrustworthySubject(topStrip))
+    }
+
+    @Test
+    fun `可信度_占比小到噪声级别_判为不可信`() {
+        // 0.02 × 0.02 = 0.0004 < MIN_TRUSTED_RATIO(0.003)
+        val tiny = GeometryRules.SubjectBox(0.5f, 0.5f, 0.52f, 0.52f)
+        assertFalse(FocalRecommender.isTrustworthySubject(tiny))
+    }
+
+    @Test
+    fun `可信度_贴底边界值_恰好0点85仍可信`() {
+        // 判据是 `> MAX_TRUSTED_TOP`，所以恰好等于阈值仍算可信（边界含在内）
+        val onEdge = GeometryRules.SubjectBox(0.3f, 0.85f, 0.7f, 1.0f)
+        assertTrue(FocalRecommender.isTrustworthySubject(onEdge))
+    }
+
+    @Test
+    fun `可信度_全屏框_判为可信`() {
+        assertTrue(FocalRecommender.isTrustworthySubject(GeometryRules.SubjectBox(0f, 0f, 1f, 1f)))
+    }
+
+    @Test
+    fun `可信度_小但可信的远景主体_仍判为可信`() {
+        // 占比 1.5% > MIN_TRUSTED_RATIO(0.3%)，且四边都不贴边 —— 这是"真的离得远"，
+        // 应当允许焦段推荐。与上面那个"贴底小框"的误检区分开，避免守卫误伤正常功能。
+        val distant = GeometryRules.SubjectBox(0.45f, 0.40f, 0.60f, 0.50f)
+        assertTrue(FocalRecommender.isTrustworthySubject(distant))
     }
 }

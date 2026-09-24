@@ -431,6 +431,10 @@ class SceneClassifier(private val context: Context) {
      */
     fun analyzeImage(imageProxy: ImageProxy): SceneResult? {
         val startedAt = SystemClock.elapsedRealtime()
+        // ★ 位图在 try **之外**声明、在 finally 里回收（2026-09-23 体检 🟠-B2）：
+        //   若在 try 内声明，异常时 catch 作用域拿不到它 → 整帧位图（可达 MB 级）无人回收；
+        //   而这里是每 500ms 触发一次的高频路径，连续几帧异常就会叠加几十 MB 堆占用。
+        var bitmap: Bitmap? = null
         return try {
             // ★ 先判模型、再解码（2026-09-19 体检雷 3 修复）
             // 旧实现在这里无条件把整帧转成 Bitmap，进 classifyImage 后才发现"模型没加载"，
@@ -442,18 +446,16 @@ class SceneClassifier(private val context: Context) {
             }
 
             // 将 ImageProxy 转换为 Bitmap（统一走 FrameConverter，不再各写一份）
-            val bitmap = FrameConverter.imageProxyToBitmap(imageProxy)
-            if (bitmap == null) {
+            bitmap = FrameConverter.imageProxyToBitmap(imageProxy)
+            val bmp = bitmap
+            if (bmp == null) {
                 Log.e(TAG, "图像转换失败: ${imageProxy.width}x${imageProxy.height}, " +
                         "planes=${imageProxy.planes.size}")
                 return null
             }
 
             // 进行分类
-            val result = classifyImage(bitmap)
-
-            // 释放bitmap
-            if (!bitmap.isRecycled) bitmap.recycle()
+            val result = classifyImage(bmp)
 
             val resultText = if (result == null) {
                 "null"
@@ -462,9 +464,13 @@ class SceneClassifier(private val context: Context) {
             }
             Log.v(TAG, "单帧分析结束: 耗时=${SystemClock.elapsedRealtime() - startedAt}ms, 结果=$resultText")
             result
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             Log.e(TAG, "图像分析失败（耗时=${SystemClock.elapsedRealtime() - startedAt}ms）", e)
             null
+        } finally {
+            // 正常返回 / 提前 return / 异常，三条路径都在这里回收
+            val b = bitmap
+            if (b != null && !b.isRecycled) b.recycle()
         }
     }
 
@@ -527,7 +533,7 @@ class SceneClassifier(private val context: Context) {
                 Log.d(TAG, "最高置信度 $confidence 低于阈值 $CONFIDENCE_THRESHOLD，判定为未知场景")
                 SceneResult(SceneType.UNKNOWN, confidence)
             }
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             Log.e(TAG, "图像分类失败（耗时=${SystemClock.elapsedRealtime() - startedAt}ms）", e)
             null
         }
@@ -567,7 +573,7 @@ class SceneClassifier(private val context: Context) {
         try {
             runnerRef?.close()
             Log.d(TAG, "场景分类器资源已释放（${runnerRef?.summary() ?: "本次未加载模型"}）")
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             Log.e(TAG, "释放资源失败", e)
         }
     }

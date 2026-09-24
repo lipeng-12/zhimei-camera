@@ -152,7 +152,13 @@ class EditorActivity : AppCompatActivity() {
     /**
      * 主体检测器，**懒创建**（首次用到才加载模型，不让"打开编辑页"白白付这份开销）。
      * 检测线程独占使用，页面结束时释放。
+     *
+     * ★ `@Volatile` 不可省（2026-09-23 体检 🟠-6）：它在 **IO 线程**（[obtainSubjectDetector]）
+     *   被赋值，而**主线程**在 [onDestroy] 里读它做 close。缺了它有两种坏结果：
+     *   ① IO 线程稍后赋值，把主线程刚设的 `null` 覆盖回来 → 该检测器**永不 close**（native 泄漏）；
+     *   ② 主线程读到的仍是过期 `null` → 同上。
      */
+    @Volatile
     private var subjectDetector: SubjectDetector? = null
 
     /**
@@ -272,59 +278,75 @@ class EditorActivity : AppCompatActivity() {
         val startedAt = SystemClock.elapsedRealtime()
 
         ioExecutor.execute {
-            val sourceSize = ImageIo.readImageSize(this, uri)
-            val bitmap = ImageIo.decodeSampled(this, uri, MAX_DECODE_SIZE)
-            // ★ M7-03：相册导入的照片可能"像素躺着 + EXIF 标了方向"（本 App 拍的照片不会），
-            //    这里把 EXIF 翻译成编辑页的方向账本，作为**初始方向**
-            val exifValue = ImageIo.readExifOrientation(this, uri)
-            val exifOrientation = ExifOrientation.fromExif(exifValue)
-            runOnUiThread {
-                binding.progressLoading.visibility = View.GONE
-                if (isFinishing || isDestroyed) {
-                    ImageOps.recycleIfNot(bitmap, null)
-                    return@runOnUiThread
+            // ★ 整段包 try/Throwable（2026-09-23 体检 🔴-4）：原先这一段**没有任何兜底** ——
+            //   readImageSize / decodeSampled / readExifOrientation 任一处抛异常（文件损坏、OOM…），
+            //   异常都会裸奔到 Executor 线程 → 进程被杀（闪退）；且进度条永不消失、页面卡死在"正在载入"。
+            var decoded: Bitmap? = null
+            try {
+                val sourceSize = ImageIo.readImageSize(this, uri)
+                decoded = ImageIo.decodeSampled(this, uri, MAX_DECODE_SIZE)
+                val bitmap = decoded
+                // ★ M7-03：相册导入的照片可能"像素躺着 + EXIF 标了方向"（本 App 拍的照片不会），
+                //    这里把 EXIF 翻译成编辑页的方向账本，作为**初始方向**
+                val exifValue = ImageIo.readExifOrientation(this, uri)
+                val exifOrientation = ExifOrientation.fromExif(exifValue)
+                runOnUiThread {
+                    binding.progressLoading.visibility = View.GONE
+                    if (isFinishing || isDestroyed) {
+                        ImageOps.recycleIfNot(bitmap, null)
+                        return@runOnUiThread
+                    }
+                    if (bitmap == null) {
+                        showLoadFailed()
+                        return@runOnUiThread
+                    }
+                    sourceWidth = sourceSize?.get(0) ?: bitmap.width
+                    sourceHeight = sourceSize?.get(1) ?: bitmap.height
+                    // EXIF 方向就是这个图片的"初始账本"：显示与导出都走同一套 applyOrientation
+                    orientation = exifOrientation
+                    cropBox = CropBox.FULL
+                    adjustments = EditAdjustments()
+                    editFilter = EditFilter.NONE
+                    // 换图后旧主体框失效（坐标系是相对底图的），在途识别也一并作废
+                    subjectBox = null
+                    cropBoxTouched = false
+                    detectTicket.incrementAndGet()
+                    // 换图后旧消除掩码失效
+                    eraseMask = null
+                    eraseMode = false
+                    clearBitmaps()
+                    // 底图 = 原图按 EXIF 方向摆正一次（无方向要求时 applyOrientation 原样返回入参，不额外分配）
+                    val base = ImageOps.applyOrientation(bitmap, exifOrientation)
+                    if (base !== bitmap) {
+                        // 转出了新位图 ⇒ 原图已无人引用，回收掉（12MP 的 ARGB 一份就是 48MB）
+                        bitmap.recycle()
+                    }
+                    orientedBitmap = base
+                    displayDirty = true
+                    cropViewDirty = true
+                    // 先给个即时反馈（此刻还没有任何调色，画面就是原图摆正后的样子）
+                    binding.imagePreview.setImageBitmap(base)
+                    syncAdjustUi()
+                    syncFilterUi()
+                    Log.i(
+                        TAG,
+                        "图片载入完成: 原图 ${sourceWidth}x${sourceHeight}, " +
+                                "展示用 ${base.width}x${base.height}, " +
+                                "EXIF=$exifValue（${ExifOrientation.name(exifValue)}）→ 初始方向=$exifOrientation, " +
+                                "耗时=${SystemClock.elapsedRealtime() - startedAt}ms"
+                    )
+                    // 首屏也走同一套渲染流程：避免"首屏"与"后续"变成两条不同的代码路径
+                    requestRender(RenderSlot.CROPPED, maxSize = 0, blocking = true, label = "首屏")
                 }
-                if (bitmap == null) {
-                    showLoadFailed()
-                    return@runOnUiThread
+            } catch (e: Throwable) {
+                Log.e(TAG, "载入图片失败（耗时=${SystemClock.elapsedRealtime() - startedAt}ms）", e)
+                // 已解出的位图没人接手，这里必须回收（12MP 一份就是 48MB）
+                val d = decoded
+                if (d != null && !d.isRecycled) d.recycle()
+                runOnUiThread {
+                    binding.progressLoading.visibility = View.GONE
+                    if (!isFinishing && !isDestroyed) showLoadFailed()
                 }
-                sourceWidth = sourceSize?.get(0) ?: bitmap.width
-                sourceHeight = sourceSize?.get(1) ?: bitmap.height
-                // EXIF 方向就是这个图片的"初始账本"：显示与导出都走同一套 applyOrientation
-                orientation = exifOrientation
-                cropBox = CropBox.FULL
-                adjustments = EditAdjustments()
-                editFilter = EditFilter.NONE
-                // 换图后旧主体框失效（坐标系是相对底图的），在途识别也一并作废
-                subjectBox = null
-                cropBoxTouched = false
-                detectTicket.incrementAndGet()
-                // 换图后旧消除掩码失效
-                eraseMask = null
-                eraseMode = false
-                clearBitmaps()
-                // 底图 = 原图按 EXIF 方向摆正一次（无方向要求时 applyOrientation 原样返回入参，不额外分配）
-                val base = ImageOps.applyOrientation(bitmap, exifOrientation)
-                if (base !== bitmap) {
-                    // 转出了新位图 ⇒ 原图已无人引用，回收掉（12MP 的 ARGB 一份就是 48MB）
-                    bitmap.recycle()
-                }
-                orientedBitmap = base
-                displayDirty = true
-                cropViewDirty = true
-                // 先给个即时反馈（此刻还没有任何调色，画面就是原图摆正后的样子）
-                binding.imagePreview.setImageBitmap(base)
-                syncAdjustUi()
-                syncFilterUi()
-                Log.i(
-                    TAG,
-                    "图片载入完成: 原图 ${sourceWidth}x${sourceHeight}, " +
-                            "展示用 ${base.width}x${base.height}, " +
-                            "EXIF=$exifValue（${ExifOrientation.name(exifValue)}）→ 初始方向=$exifOrientation, " +
-                            "耗时=${SystemClock.elapsedRealtime() - startedAt}ms"
-                )
-                // 首屏也走同一套渲染流程：避免"首屏"与"后续"变成两条不同的代码路径
-                requestRender(RenderSlot.CROPPED, maxSize = 0, blocking = true, label = "首屏")
             }
         }
     }
@@ -399,7 +421,11 @@ class EditorActivity : AppCompatActivity() {
                 out = EditPipeline.apply(cur, snapAdjust, snapFilter)
                 // 中间图用完就回收；只有当它就是最终结果时才留着
                 if (owned != null && owned !== out) owned!!.recycle()
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                // ★ 改 Throwable（2026-09-23 体检 🔴-4）：渲染链是 OOM 高发区 ——
+                //   每做一步非恒等变换（消除/裁剪/缩放/调色）就再分配一张等尺寸 ARGB 位图，
+                //   而 OOM 属于 Error。原先 `catch (Exception)` 接不住 → 异常逃逸出 lambda，
+                //   跳过后面的 `releaseBusyLater()`，让 busy 永久为 true（所有按钮永久变灰）。
                 Log.e(TAG, "渲染失败: $label", e)
                 val leftover = owned
                 if (leftover != null && leftover !== out && !leftover.isRecycled) leftover.recycle()
@@ -507,7 +533,17 @@ class EditorActivity : AppCompatActivity() {
         val startedAt = SystemClock.elapsedRealtime()
 
         ioExecutor.execute {
-            val newBase = applyBitmap(base)
+            // ★ try/Throwable 兜底（2026-09-23 体检 🔴-4）：applyBitmap 会再分配一张整图位图
+            //   （12MP 旋转/翻转就是再要 48MB），是 OOM 高发点。原先**完全没有兜底** →
+            //   异常裸奔杀进程；而且 [beginBusy] 之后再没人复位 busy，
+            //   表现为**所有编辑按钮永久变灰**，用户只能退出重进。
+            val newBase = try {
+                applyBitmap(base)
+            } catch (e: Throwable) {
+                Log.e(TAG, "「$label」几何变换失败", e)
+                runOnUiThread { if (busy) endBusy(currentHintRes()) }
+                return@execute
+            }
             val elapsed = SystemClock.elapsedRealtime() - startedAt
             runOnUiThread {
                 commitGeometry(label, base, newBase, nextOrientation, nextCrop, rotateBox, mapMask, elapsed)
@@ -676,11 +712,22 @@ class EditorActivity : AppCompatActivity() {
         Log.i(TAG, "智能裁剪：开始识别主体 (auto=$auto, 图 ${base.width}x${base.height})")
 
         ioExecutor.execute {
-            val detected = obtainSubjectDetector()?.let { detector ->
-                // 编辑页只有一张静态图，不需要时间平滑：每次识别都从头算
-                detector.reset()
-                detector.detect(base)
-            }?.let { CropBox(it.left, it.top, it.right, it.bottom) }
+            // ★ try/Throwable 兜底（2026-09-23 体检 🔴-4）：这里首次会**现加载 15.6MB 主体模型**
+            //   （SubjectDetector 构造 + detect），是 Error 的高发点。原先完全没有兜底 →
+            //   异常裸奔杀进程；而且 detectingSubject 恒为 true，[setToolsEnabled] 里
+            //   `!detectingSubject` 会让「智能」按钮**永久灰掉**。
+            //   失败时按"未识别到主体"处理：既复位状态，也走既有的"保持当前裁剪框"降级路径。
+            val detected = try {
+                obtainSubjectDetector()?.let { detector ->
+                    // 编辑页只有一张静态图，不需要时间平滑：每次识别都从头算
+                    detector.reset()
+                    detector.detect(base)
+                }?.let { CropBox(it.left, it.top, it.right, it.bottom) }
+            } catch (e: Throwable) {
+                Log.e(TAG, "智能裁剪：主体识别失败，降级为不推荐（auto=$auto）", e)
+                runOnUiThread { onSubjectDetected(null, auto, ticket, 0L) }
+                return@execute
+            }
             val elapsed = SystemClock.elapsedRealtime() - startedAt
             runOnUiThread { onSubjectDetected(detected, auto, ticket, elapsed) }
         }
@@ -1044,50 +1091,61 @@ class EditorActivity : AppCompatActivity() {
         )
 
         ioExecutor.execute {
+            // ★ 整段 try/catch(Throwable)/finally（2026-09-23 体检 🔴-4）：
+            //   这是**全项目最容易 OOM 的链路** —— 最长边 4096，每做一步非恒等变换就再分配一张
+            //   等尺寸 ARGB（4096×3072 ≈ 48MB），而原先**从头到尾没有任何兜底**。任一处抛 Error：
+            //   ① 中间位图成为无主对象（48MB × N 漏回收）；
+            //   ② finishSave 不执行 → busy 永久为 true → **编辑页所有按钮永久禁用，只能退出**。
+            //   下面用 `current` 单变量跟踪"链路上当前存活的那张"，finally 里必回收、必复位 busy。
             var lowRes = false
-            var full = ImageIo.decodeSampled(this, uri, EXPORT_MAX_SIZE)
-            if (full == null) {
-                Log.w(TAG, "原分辨率解码失败（可能内存不足），降级按 ${MAX_DECODE_SIZE} 导出")
-                lowRes = true
-                full = ImageIo.decodeSampled(this, uri, MAX_DECODE_SIZE)
-            }
-            if (full == null) {
-                Log.e(TAG, "导出失败：原图无法解码")
-                runOnUiThread { finishSave(null, lowRes, 0, 0, startedAt) }
-                return@execute
-            }
-
-            var stage: Bitmap = full
-            val orientedFull = ImageOps.applyOrientation(stage, snapOrientation)
-            if (orientedFull !== stage) {
-                stage.recycle()
-                stage = orientedFull
-            }
-            // 消除：掩码从显示图尺寸缩放到原图尺寸，按原分辨率重做同一套消除（与预览一致）
-            if (snapErase != null && snapMaskW > 0 && snapMaskH > 0) {
-                val scaledMask = Inpaint.scaleMask(snapErase, snapMaskW, snapMaskH, stage.width, stage.height)
-                val inpainted = ImageOps.inpaint(stage, scaledMask)
-                if (inpainted !== stage) {
-                    stage.recycle()
-                    stage = inpainted
+            var outW = 0
+            var outH = 0
+            var savedUri: Uri? = null
+            var current: Bitmap? = null
+            try {
+                var full = ImageIo.decodeSampled(this, uri, EXPORT_MAX_SIZE)
+                if (full == null) {
+                    Log.w(TAG, "原分辨率解码失败（可能内存不足），降级按 ${MAX_DECODE_SIZE} 导出")
+                    lowRes = true
+                    full = ImageIo.decodeSampled(this, uri, MAX_DECODE_SIZE)
                 }
-            }
-            val px = EditorGeometry.toPixelBox(snapCrop, stage.width, stage.height)
-            val cropped = ImageOps.crop(stage, px)
-            if (cropped !== stage) {
-                stage.recycle()
-                stage = cropped
-            }
-            // ★ 与预览同一条处理链：顺序与强度口径都一致，成片才会和屏幕上看到的一样
-            val out = EditPipeline.apply(stage, snapAdjust, snapFilter)
-            if (out !== stage) stage.recycle()
+                if (full == null) {
+                    Log.e(TAG, "导出失败：原图无法解码")
+                    return@execute
+                }
 
-            val outW = out.width
-            val outH = out.height
-            val savedUri = ImageIo.saveToGallery(this, out, ImageIo.PREFIX_EDIT)
-            // 全尺寸图一定不是屏幕在用的那几张，但保守走同一守卫
-            recycleIfTransient(out)
-            runOnUiThread { finishSave(savedUri, lowRes, outW, outH, startedAt) }
+                current = full
+                val orientedFull = ImageOps.applyOrientation(current, snapOrientation)
+                if (orientedFull !== current) current.recycle()
+                current = orientedFull
+                // 消除：掩码从显示图尺寸缩放到原图尺寸，按原分辨率重做同一套消除（与预览一致）
+                if (snapErase != null && snapMaskW > 0 && snapMaskH > 0) {
+                    val scaledMask =
+                        Inpaint.scaleMask(snapErase, snapMaskW, snapMaskH, current.width, current.height)
+                    val inpainted = ImageOps.inpaint(current, scaledMask)
+                    if (inpainted !== current) current.recycle()
+                    current = inpainted
+                }
+                val px = EditorGeometry.toPixelBox(snapCrop, current.width, current.height)
+                val cropped = ImageOps.crop(current, px)
+                if (cropped !== current) current.recycle()
+                current = cropped
+                // ★ 与预览同一条处理链：顺序与强度口径都一致，成片才会和屏幕上看到的一样
+                val colored = EditPipeline.apply(current, snapAdjust, snapFilter)
+                if (colored !== current) current.recycle()
+                current = colored
+
+                outW = current.width
+                outH = current.height
+                savedUri = ImageIo.saveToGallery(this, current, ImageIo.PREFIX_EDIT)
+            } catch (e: Throwable) {
+                Log.e(TAG, "导出失败（耗时=${SystemClock.elapsedRealtime() - startedAt}ms，lowRes=$lowRes）", e)
+            } finally {
+                // 全尺寸图一定不是屏幕在用的那几张，但保守走同一守卫（它内部会判 isRecycled）
+                recycleIfTransient(current)
+                // ★ 无论成功、失败还是提前 return，都必须走到这里：它是 busy 的唯一复位点
+                runOnUiThread { finishSave(savedUri, lowRes, outW, outH, startedAt) }
+            }
         }
     }
 
@@ -1198,11 +1256,27 @@ class EditorActivity : AppCompatActivity() {
         super.onDestroy()
         Log.i(TAG, "编辑页关闭，开始释放资源")
         ioExecutor.shutdownNow()
-        try {
+        val terminated = try {
             ioExecutor.awaitTermination(EXECUTOR_SHUTDOWN_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
             Log.w(TAG, "等待 IO 线程终止时被中断")
+            false
+        }
+        // ★ 超时未终止时**跳过**回收（2026-09-23 体检 🔴-2）：
+        //   io 线程上可能正在跑全尺寸渲染或导出（4096 长边 + 多张中间位图），500ms 远远不够；
+        //   而 shutdownNow() 无法中断这类纯计算任务。原先超时后照常往下走 ——
+        //   clearBitmaps() 会回收 io 线程正在读写的位图（轻则
+        //   "Canvas: trying to use a recycled bitmap"、重则导出一张花图），
+        //   subjectDetector?.close() 更是抽掉 detector.detect() 脚下的 native 解释器。
+        //   取舍：**宁可不回收**（进程退出时由系统回收），也不能销毁正在被使用的对象。
+        if (!terminated) {
+            Log.w(
+                TAG,
+                "IO 线程在 ${EXECUTOR_SHUTDOWN_TIMEOUT_MS}ms 内未终止，" +
+                        "本次**跳过**位图回收与检测器释放（避免与在途渲染/导出竞争；由系统回收）"
+            )
+            return
         }
         // 先断开 View 对位图的引用，再回收 —— 顺序反了可能让正在绘制的 View 拿到已回收位图
         binding.imagePreview.setImageDrawable(null)

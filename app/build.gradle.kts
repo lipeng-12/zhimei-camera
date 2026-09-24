@@ -110,6 +110,13 @@ dependencies {
     implementation("com.google.android.material:material:1.11.0")
     implementation("androidx.constraintlayout:constraintlayout:2.1.4")
 
+    // ★ androidx 的 OptIn 注解（2026-09-23 体检 🟡-11）
+    // `Camera2ParamApplier` 使用 Camera2Interop 的**实验 API**，需要用 androidx 的 `@OptIn`
+    // （Java 注解不被 Kotlin 的 `kotlin.OptIn` 识别，否则 lint 报 UnsafeOptInUsageError）。
+    // 它虽由 CameraX 传递进来，但既然源码直接引用，就显式声明
+    // —— 与易错点 43（"直接使用的 API 即使编译能过也要显式声明依赖"）同一条纪律。
+    implementation("androidx.annotation:annotation-experimental:1.3.1")
+
     // CameraX
     val cameraxVersion = "1.3.1"
     implementation("androidx.camera:camera-core:$cameraxVersion")

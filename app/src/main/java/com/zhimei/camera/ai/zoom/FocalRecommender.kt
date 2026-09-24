@@ -76,6 +76,42 @@ object FocalRecommender {
         return (w * h).coerceIn(0f, 1f)
     }
 
+    // ===== 主体框可信度守卫（2026-09-24 真机检测 R-2 修复）=====
+
+    /** 框顶超过此归一化高度视为「贴底」—— 画面最下方那条带多半是地面/桌面纹理，不是主体 */
+    const val MAX_TRUSTED_TOP = 0.85f
+
+    /** 框底低于此归一化高度视为「贴顶」（天空/天花板纹理） */
+    const val MIN_TRUSTED_BOTTOM = 0.15f
+
+    /** 占比低于此值视为「小到噪声级别」 */
+    const val MIN_TRUSTED_RATIO = 0.003f
+
+    /**
+     * 主体框是否**可信到可以做焦段决策**（纯函数，供单元测试直接调用）。
+     *
+     * ★ 为什么要它（2026-09-24 真机检测 R-2）：真机实测出现过
+     * 「框贴着画面最底部（top=0.92）、只占 1%」的误检，而代码据此把画面切成了「长焦」——
+     * 本机没有长焦镜头，于是降级为**数码变焦**，等于自动裁掉一圈再放大
+     * （画质变糊 + 画面突然跳变），而用户并没有要求。
+     *
+     * 判据（任一不满足即视为不可信，**什么都不做**）：
+     * 1. 框顶过于贴底（> [MAX_TRUSTED_TOP]）；
+     * 2. 框底过于贴顶（< [MIN_TRUSTED_BOTTOM]）；
+     * 3. 占比小到噪声级别（< [MIN_TRUSTED_RATIO]）。
+     *
+     * ★ 与 [TELE_MAX_RATIO] 的区别（容易混淆，务必分清）：
+     * - [TELE_MAX_RATIO] 说的是「**这个主体本身是可信的**，只是它很小 → 该拉近」；
+     * - 本函数说的是「**这个框本身就不可信** → 连决策都不要做」。
+     *   优先级不同：先过本函数，再谈档位。
+     */
+    fun isTrustworthySubject(box: GeometryRules.SubjectBox): Boolean {
+        if (box.top > MAX_TRUSTED_TOP) return false
+        if (box.bottom < MIN_TRUSTED_BOTTOM) return false
+        if (subjectRatio(box) < MIN_TRUSTED_RATIO) return false
+        return true
+    }
+
     /**
      * 无滞回的理想档位（纯函数，供单元测试直接调用）。
      *

@@ -226,7 +226,7 @@ class ModelRunner private constructor(
             // 第一次尝试
             val first = try {
                 inferImageOnce(bitmap, inSpec, outSpec)
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 Log.e(TAG, "[$name] 推理失败：${e.message}", e)
                 null
             }
@@ -242,7 +242,7 @@ class ModelRunner private constructor(
                 if (rebuildAsCpu()) {
                     val retried = try {
                         inferImageOnce(bitmap, inSpec, outSpec)
-                    } catch (e: Exception) {
+                    } catch (e: Throwable) {
                         Log.e(TAG, "[$name] 降级 CPU 后重试仍失败：${e.message}", e)
                         null
                     }
@@ -299,7 +299,7 @@ class ModelRunner private constructor(
             // 第一次尝试
             val first = try {
                 inferImageOnceAll(bitmap, inSpec)
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 Log.e(TAG, "[$name] 推理失败：${e.message}", e)
                 null
             }
@@ -314,7 +314,7 @@ class ModelRunner private constructor(
                 if (rebuildAsCpu()) {
                     val retried = try {
                         inferImageOnceAll(bitmap, inSpec)
-                    } catch (e: Exception) {
+                    } catch (e: Throwable) {
                         Log.e(TAG, "[$name] 降级 CPU 后重试仍失败：${e.message}", e)
                         null
                     }
@@ -346,7 +346,7 @@ class ModelRunner private constructor(
             var ok = try {
                 interpreter.runForMultipleInputsOutputs(inputs, outputs)
                 true
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 Log.e(TAG, "[$name] 推理失败：${e.message}", e)
                 false
             }
@@ -356,7 +356,7 @@ class ModelRunner private constructor(
                     ok = try {
                         interpreter.runForMultipleInputsOutputs(inputs, outputs)
                         true
-                    } catch (e: Exception) {
+                    } catch (e: Throwable) {
                         Log.e(TAG, "[$name] 降级 CPU 后重试仍失败：${e.message}", e)
                         false
                     }
@@ -521,12 +521,12 @@ class ModelRunner private constructor(
             // 新的建成了，再关旧的（Interpreter.close 会连带释放挂载的委托）
             try {
                 interpreter.close()
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 Log.w(TAG, "[$name] 释放旧解释器失败：${e.message}")
             }
             try {
                 gpuDelegate?.close()
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 Log.w(TAG, "[$name] 释放 GPU 委托失败：${e.message}")
             }
             interpreter = fresh
@@ -539,7 +539,7 @@ class ModelRunner private constructor(
                         "影响仅限速度不影响结果；耗时=${SystemClock.elapsedRealtime() - startedAt}ms"
             )
             true
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             Log.e(TAG, "[$name] 降级 CPU 重建失败，该模型此后不可用：${e.message}", e)
             try {
                 fresh?.close()
@@ -592,12 +592,12 @@ class ModelRunner private constructor(
             val startedAt = SystemClock.elapsedRealtime()
             try {
                 interpreter.close()
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 Log.e(TAG, "[$name] 释放解释器失败：${e.message}", e)
             }
             try {
                 gpuDelegate?.close()
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 Log.e(TAG, "[$name] 释放 GPU 委托失败：${e.message}", e)
             }
             gpuDelegate = null
@@ -641,7 +641,7 @@ class ModelRunner private constructor(
 
             val buffer = try {
                 mapModelFile(context, path)
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 Log.e(TAG, "[$modelFile] 模型文件映射失败：${e.message}", e)
                 Log.e(TAG, "[$modelFile] 排查：① 文件是否在 assets/$DIR/ 下；② build.gradle.kts 是否已声明 noCompress \"tflite\"")
                 return null
@@ -783,7 +783,7 @@ class ModelRunner private constructor(
                     } finally {
                         if (!probe.isRecycled) probe.recycle()
                     }
-                } catch (e: Exception) {
+                } catch (e: Throwable) {
                     allPassed = false
                     Log.e(TAG, "  ❌ [$file] 自检异常：${e.message}", e)
                 } finally {

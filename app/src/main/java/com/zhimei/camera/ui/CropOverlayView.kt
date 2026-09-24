@@ -204,6 +204,10 @@ class CropOverlayView @JvmOverloads constructor(
                 lastU = u
                 lastV = v
                 Log.d(TAG, "裁剪手势开始: handle=$activeHandle, 框=$cropBox")
+                // ★ 无障碍（lint ClickableViewAccessibility）：重写了 onTouchEvent 的 View 应在
+                //   识别到"点击"时回调 performClick()。只在**命中把手**的按下时回调，
+                //   MOVE 里不回调（否则每移动一指都产生一次 click 事件，TalkBack 会不停播报）。
+                if (activeHandle != EditorGeometry.HANDLE_NONE) performClick()
                 return activeHandle != EditorGeometry.HANDLE_NONE
             }
 

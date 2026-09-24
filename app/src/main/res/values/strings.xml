@@ -14,7 +14,7 @@
     <string name="scene_portrait">人像</string>
     <string name="scene_still_life">静物</string>
     <string name="scene_food">美食</string>
-    <string name="scene_unknown">识别中...</string>
+    <string name="scene_unknown">识别中…</string>
 
     <!-- 构图辅助 -->
     <string name="composition_rule_of_thirds">三分法</string>
@@ -168,4 +168,12 @@
     <string name="video_play_failed">无法播放这段视频</string>
     <string name="video_switch_failed">切换模式失败，请重试</string>
     <string name="video_no_audio_hint">未授权麦克风，将录制无声视频（可在系统设置中开启）</string>
+
+    <!-- 界面文案补登记（2026-09-23 体检 🟡-14，lint HardcodedText）：
+         原先这几处直接写在 activity_main.xml 里 —— 无法本地化，改文案也要去翻布局文件。
+         （"滤镜"这一处复用上面已有的 @string/filter，不重复定义。） -->
+    <string name="param_awb_short">AWB</string>
+    <string name="cd_gallery">相册</string>
+    <string name="filter_intensity_full">100%</string>
+    <string name="face_detected">检测到人脸</string>
 </resources>

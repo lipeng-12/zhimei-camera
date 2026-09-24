@@ -26,6 +26,7 @@ import com.zhimei.camera.ai.ModelRunner
 import com.zhimei.camera.ai.SceneClassifier
 import com.zhimei.camera.ai.SceneCompositionRecommender
 import com.zhimei.camera.ai.SceneResult
+import com.zhimei.camera.ai.SceneStabilizer
 import com.zhimei.camera.ai.SceneType
 import com.zhimei.camera.ai.composition.AlignmentStateMachine
 import com.zhimei.camera.ai.composition.AutoCaptureTrigger
@@ -172,6 +173,12 @@ class MainActivity : AppCompatActivity() {
      * 用于实时查看 UI 帧率 / 分析耗时 / 推理耗时 / 内存，
      * 让每次代码改动都能立刻看出是变好还是变坏。
      */
+    /**
+     * ★ `@Volatile` 不可省：主线程在 [setupPerfMonitor] 里赋值，而**分析线程**在
+     * [SceneAnalyzer.analyze] 里读取上报耗时。缺了它，JMM 不保证可见性，
+     * 表现为调试仪表上「分析/推理」列长期为 0 或时有时无（2026-09-23 体检 🟠-6）。
+     */
+    @Volatile
     private var perfMonitor: PerfMonitor? = null
 
     /** 性能仪表是否已展开（默认隐藏，长按顶部信息栏切换）。 */
@@ -205,6 +212,15 @@ class MainActivity : AppCompatActivity() {
     private var lastSceneType: SceneType = SceneType.UNKNOWN
     /** 上次已下发相机参数的场景（★ 主线程独占，M1-07 第 3 步收口） */
     private var lastAppliedScene: SceneType? = null
+
+    /**
+     * 场景切换防抖状态（★ 主线程独占，2026-09-24 真机检测 R-1）。
+     *
+     * 规则引擎在判据边界会振荡（实测 4 秒切换 8 次），而每次切换都会重新下发
+     * 白平衡/对焦/饱和度 → 取景画面的颜色与焦点不停跳。
+     * 这里要求候选场景**连续 3 帧一致**（约 1.5 秒）才真正生效。
+     */
+    private var sceneStabilizerState = SceneStabilizer.INITIAL
 
     // ===== M2 集成：取景引导管线（主体检测 → 追踪 → 推荐框 → 对齐 → 绘制）=====
     // 线程分工：主体检测（推理）在分析线程；追踪/推荐/对齐/绘制（纯计算+UI）收口到主线程。
@@ -948,7 +964,16 @@ class MainActivity : AppCompatActivity() {
                 val modelsMs = SystemClock.elapsedRealtime() - startedAt
                 runOnUiThread {
                     if (isFinishing || isDestroyed) {
-                        Log.w(TAG, "页面已结束，丢弃延后初始化的结果")
+                        // ★ 必须显式释放（2026-09-23 体检 🔴-3）：这三个对象在后台线程里
+                        //   **已经真实构造完成**（native Interpreter + mmap 的模型，合计约 33MB）。
+                        //   直接 return 会让它们失去唯一引用，而 onDestroy 早已执行完、
+                        //   再也 close 不到它们 → native 内存与 mmap 只能等进程结束才回收。
+                        //   触发场景很常见：慢机型上模型要加载几百毫秒~数秒，
+                        //   用户在这个窗口内按返回，就会命中这里。三者 close() 均幂等，重复调用安全。
+                        Log.w(TAG, "页面已结束，释放本次已加载的检测器（避免 native 资源泄漏）")
+                        classifier?.close()
+                        subject?.close()
+                        face?.close()
                         return@runOnUiThread
                     }
                     sceneClassifier = classifier
@@ -981,14 +1006,19 @@ class MainActivity : AppCompatActivity() {
         /** 已实际执行分析的帧数（被节流丢弃的不计入），用于日志定位 */
         private var analyzedFrames = 0
 
+        /** 分类器未就绪的提示是否已打过（避免每帧重复记，2026-09-24 R-4） */
+        private var notReadyLogged = false
+
         override fun analyze(imageProxy: ImageProxy) {
             try {
                 // ① 节流：未到采样间隔直接丢弃本帧
                 val now = SystemClock.elapsedRealtime()
                 val gap = now - lastAnalysisAt
                 if (gap < ANALYSIS_INTERVAL_MS) {
-                    // 最高频路径（约 30fps），仅在 verbose 级别记录，避免刷屏
-                    Log.v(TAG, "丢弃帧: 距上次分析 ${gap}ms < ${ANALYSIS_INTERVAL_MS}ms")
+                    // ★ 这里刻意**不打日志**（2026-09-24 真机检测 R-5 修复）：
+                    //   约 30fps 下每秒会打 30 条，真机实测把 logcat 刷满、有用的 W/E 全被冲掉；
+                    //   而且 Kotlin 字符串模板**无论如何都会求值**，白白产生拼接开销。
+                    //   这本就是"什么都没做"的一帧，本身没有信息量。
                     return
                 }
                 lastAnalysisAt = now
@@ -996,14 +1026,27 @@ class MainActivity : AppCompatActivity() {
 
                 // ② 场景分类推理（分析线程里唯一的重活：推理必须留在这里，不能上主线程）
                 val startedAt = now
-                val sceneResult = sceneClassifier?.analyzeImage(imageProxy)
+                val classifier = sceneClassifier
+                val sceneResult = classifier?.analyzeImage(imageProxy)
                 val costMs = SystemClock.elapsedRealtime() - startedAt
 
                 // 上报性能仪表（M1-05）：成功与失败都记录，便于发现异常帧
-                perfMonitor?.recordAnalysis(costMs, sceneClassifier?.lastInferenceMs ?: -1L)
+                perfMonitor?.recordAnalysis(costMs, classifier?.lastInferenceMs ?: -1L)
 
                 if (sceneResult == null) {
-                    Log.w(TAG, "第 $analyzedFrames 帧场景分析返回空结果（图像转换失败或推理异常），耗时=${costMs}ms")
+                    // ★ 区分"分类器未就绪"与"真的失败"（2026-09-24 真机检测 R-4 修复）：
+                    //   延后初始化完成之前 sceneClassifier 为 null，这是**设计内的预期状态**
+                    //   （三个模型要 3~4 秒才加载完）。原先一律打 w 级
+                    //   "图像转换失败或推理异常"，真机实测每次冷启动连报 6~8 条，会把排查带偏
+                    //   —— `耗时=0ms` 本身就是"根本没执行"的线索。
+                    if (classifier == null) {
+                        if (!notReadyLogged) {
+                            notReadyLogged = true
+                            Log.d(TAG, "场景分类器尚未就绪（延后初始化进行中），后续帧静默跳过场景分析")
+                        }
+                    } else {
+                        Log.w(TAG, "第 $analyzedFrames 帧场景分析返回空结果（图像转换失败或推理异常），耗时=${costMs}ms")
+                    }
                 } else {
                     Log.v(TAG, "分析第 $analyzedFrames 帧: ${imageProxy.width}x${imageProxy.height} " +
                             "format=${imageProxy.format} rotation=${imageProxy.imageInfo.rotationDegrees} " +
@@ -1019,10 +1062,12 @@ class MainActivity : AppCompatActivity() {
                 // ④ ★ 收口到主线程：场景处理（标签/构图提示/下发参数）+ 取景引导管线（追踪/推荐/对齐/绘制）
                 //    + 拍人指导（姿势/光线文案）。分析线程只做推理，读字段、写 UI 的动作全归主线程。
                 runOnUiThread { onFrameAnalyzed(sceneResult, frameResult) }
-
-                // 人脸检测暂时禁用（ML Kit在某些设备上会崩溃）
-                // TODO: 后续使用TensorFlow Lite替代ML Kit进行人脸检测
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                // ★ 必须是 Throwable，不能是 Exception（2026-09-23 体检 🔴-1）：
+                //   这里是整条分析链的**最后一环**。上游（ModelRunner 推理 / SceneClassifier）
+                //   若漏出 OOM、NoClassDefFoundError、UnsatisfiedLinkError 这类 Error，
+                //   `catch (Exception)` 接不住 → 异常抛到 Executor 裸线程 → **进程被杀（闪退）**。
+                //   这一环装上正确的保险丝，整条链才真正兜住。
                 Log.e(TAG, "图像分析失败（第 $analyzedFrames 帧）", e)
             } finally {
                 imageProxy.close()
@@ -1039,27 +1084,47 @@ class MainActivity : AppCompatActivity() {
      * 都只在主线程读写，不再有"分析线程读、主线程写"的数据竞争（体检问题 6）。
      */
     private fun onSceneAnalyzed(result: SceneResult) {
+        // ★ 先过场景防抖（2026-09-24 真机检测 R-1 修复）：
+        //   规则引擎在判据边界会振荡（真机实测 4 秒内切换 8 次），而每一次切换都会重新下发
+        //   白平衡/对焦/饱和度/曝光 → 取景画面的颜色、焦点、亮度不停跳。
+        //   下面统一使用防抖后的 `stable`，让标签、构图提示、参数下发**三者保持一致**
+        //   （否则会出现"标签显示美食、参数却按风景下发"的错位）。
+        sceneStabilizerState = SceneStabilizer.step(sceneStabilizerState, result.sceneType, result.confidence)
+        val stable = sceneStabilizerState.stable ?: result.sceneType
+        val debouncing = stable != result.sceneType
+        // 标签显示"**稳定**场景 + 它被确认那一刻的置信度"：
+        // 若直接用本帧置信度，抖动期间会出现"标签写着美食、置信度却是风景那一帧的"错位
+        val stableResult = SceneResult(stable, sceneStabilizerState.stableConfidence)
+
         // ① 更新场景标签（节流后的每一帧都刷）
-        Log.v(TAG, "刷新场景标签: ${result.getDisplayText()}")
-        binding.chipScene.text = result.getDisplayText()
+        Log.v(
+            TAG,
+            "刷新场景标签: ${stableResult.getDisplayText()}" +
+                    if (debouncing) "（本帧候选=${result.sceneType.displayName}，防抖计数中，暂不切换）" else ""
+        )
+        binding.chipScene.text = stableResult.getDisplayText()
 
         // ② 场景切换时才更新构图提示文字（不改变构图线）
-        if (result.sceneType != lastSceneType) {
-            lastSceneType = result.sceneType
-            val recommendation = compositionRecommender.recommend(result.sceneType)
-            Log.d(TAG, "构图提示更新: 场景=${result.sceneType.displayName} 风格=${recommendation.styleName} " +
+        if (stable != lastSceneType) {
+            lastSceneType = stable
+            val recommendation = compositionRecommender.recommend(stable)
+            Log.d(TAG, "构图提示更新: 场景=${stable.displayName} 风格=${recommendation.styleName} " +
                     "引导=\"${recommendation.guideText}\"")
             binding.compositionOverlay.setGuideInfo(recommendation.guideText, recommendation.tip)
         }
 
-        // ③ 只在场景真正变化时才下发参数
-        //    此前每帧都调 applySceneParams()，配合"随机场景"的模拟模式，
-        //    会导致曝光补偿每帧被改写成不同预设值，画面明显抖动
-        if (result.sceneType != lastAppliedScene) {
-            Log.i(TAG, "场景变化: ${lastAppliedScene?.displayName ?: "(初始)"} → " +
-                    "${result.sceneType.displayName}，置信度=${result.getConfidencePercent()}%")
-            lastAppliedScene = result.sceneType
-            parameterManager.applySceneParams(cameraController.camera, result.sceneType)
+        // ③ 只在场景**被确认**变化时才下发参数
+        //    此前每帧都调 applySceneParams()，会导致曝光补偿每帧被改写成不同预设值（已修）；
+        //    后改成"变化才下发"，但挡不住场景自身的振荡 —— 故再叠加防抖（R-1）。
+        if (stable != lastAppliedScene) {
+            Log.i(
+                TAG,
+                "场景变化: ${lastAppliedScene?.displayName ?: "(初始)"} → ${stable.displayName}，" +
+                        "置信度=${result.getConfidencePercent()}%" +
+                        if (debouncing) "（同帧候选=${result.sceneType.displayName}，已连续 3 帧确认）" else ""
+            )
+            lastAppliedScene = stable
+            parameterManager.applySceneParams(cameraController.camera, stable)
         }
     }
 
@@ -1073,6 +1138,12 @@ class MainActivity : AppCompatActivity() {
      * ② 取景引导管线（追踪 → 推荐框 → 对齐 → 绘制，见 [updateGuideFrame]）
      */
     private fun onFrameAnalyzed(sceneResult: SceneResult?, frame: FrameAnalysisResult) {
+        // ★ 销毁守卫（2026-09-23 体检 🟠-7）：分析线程投递的 runnable 可能在页面销毁**之后**
+        //   才被主线程执行 —— onDestroy 里的 unbind() 只阻止"新帧投递"，拦不住已进队列的这一个。
+        //   缺了它，下面的管线会在 CompositionOverlay 已 detach 之后重启一个 INFINITE 动画，
+        //   而唯一的取消点（onDetachedFromWindow）早已执行过 → 动画永不停止 + 强引用持有 Activity。
+        if (isFinishing || isDestroyed) return
+
         // ★ M4-01：模型降级兜底。SceneClassifier 依赖的 scene_model.tflite 尚未下载，
         //   恒返回 UNKNOWN（或推理失败返回 null），此时改用规则引擎的结果，
         //   让人像/夜景/美食/风景能真正被识别出来，而不是一律 UNKNOWN。
@@ -1086,7 +1157,7 @@ class MainActivity : AppCompatActivity() {
         }
         updateGuideFrame(frame.subjectBox)
         updateFaceGeometry(frame)
-        updateGuidanceMessage(frame.subjectBox, frame.faces, frame.gray, frame.grayWidth, frame.grayHeight)
+        updateGuidanceMessage(frame.faces, frame.gray, frame.grayWidth, frame.grayHeight)
         // ★ M5-05：自动拍摄判定必须放在**最后** —— 它的倒计时提示要盖住上面的构图/光线建议，
         //   顺序反了会被每帧覆盖，表现为提示疯狂闪烁。
         updateAutoCapture(AlignmentStateMachine.isLocked(alignState))
@@ -1390,6 +1461,20 @@ class MainActivity : AppCompatActivity() {
     private fun updateFocalTier(box: SubjectBox?) {
         if (box == null) return
 
+        // ★ 主体框可信度守卫（2026-09-24 真机检测 R-2 修复）：
+        //   实测误检命中过"画面最底部 top=0.92、仅占 1%"的条带（多半是地面/桌面纹理），
+        //   而代码据此把画面切成了「长焦」—— 本机没有长焦镜头，于是降级为**数码变焦**，
+        //   等于自动裁掉一圈再放大（画质变糊 + 画面突然跳变），而用户并没有要求。
+        //   不可信的框一律**什么都不做**（宁可不动手，也不要给个错的）。
+        if (!FocalRecommender.isTrustworthySubject(box)) {
+            Log.d(
+                TAG,
+                "焦段不切换：主体框不可信（top=${box.top}, bottom=${box.bottom}, " +
+                        "占比=${FocalRecommender.subjectRatio(box)}）"
+            )
+            return
+        }
+
         val ratio = FocalRecommender.subjectRatio(box)
         val now = SystemClock.elapsedRealtime()
         val next = FocalRecommender.next(focalTier, ratio, now - focalSwitchAtMs)
@@ -1406,13 +1491,17 @@ class MainActivity : AppCompatActivity() {
      * 拍人指导文案（★ **只在主线程调用**，M3 集成）。
      *
      * 把三类建议（构图位移 / 姿势 / 光线）统一合成一条最高优先级的文案：
-     * ① 构图：主体框 vs 三分交点 → [ShiftAdvisor]
+     * ① 构图：**追踪平滑后**的主体框 vs 三分交点 → [ShiftAdvisor]
      * ② 姿势：人脸关键点 → [PortraitAdvisor]
      * ③ 光线：人脸框 + 灰度 → [LightingAdvisor]
      * 再经 [GuidanceAdvisor.compose] 合成 + [GuidanceAdvisor.next] 防抖 → [showGuideMessage] 显示。
+     *
+     * ★ 构图那一路读的是 [trackState] 里**追踪后**的框，而不是外面传进来的原始 `subjectBox`。
+     *   原先这里收了一个 `subjectBox` 参数却从未使用（2026-09-23 体检 🟡-12，
+     *   编译器警告 `Parameter 'subjectBox' is never used`）—— 典型的"声明≠生效"陷阱：
+     *   改了它不会有任何反应。现已删除该参数，避免后来人再被误导。
      */
     private fun updateGuidanceMessage(
-        subjectBox: SubjectBox?,
         faces: List<FaceDetector.Face>,
         gray: IntArray?,
         grayWidth: Int,
@@ -1925,25 +2014,46 @@ class MainActivity : AppCompatActivity() {
         // 分析线程随即访问已释放内存：轻则抛异常、重则 native 崩溃，
         // 表现为"App 偶发闪退且无法复现"，是极难排查的一类问题。
         // 正确顺序：shutdownNow（请求中断）→ awaitTermination（等线程真正结束）→ 再释放分类器。
-        cameraExecutor.shutdownNow()
-        val terminated = try {
-            cameraExecutor.awaitTermination(EXECUTOR_SHUTDOWN_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-        } catch (e: InterruptedException) {
-            Thread.currentThread().interrupt()
-            Log.w(TAG, "等待分析线程终止时被中断")
-            false
-        }
-        if (terminated) {
-            Log.d(TAG, "分析线程池已终止，可安全释放场景分类器")
+        //
+        // ★ 2026-09-23 体检 🔴-2 再补一刀：**超时未终止时不再继续释放**。
+        //   上一轮只做到"先等 500ms"，但超时分支仍照常 close —— 那只是把「必然 use-after-free」
+        //   改成了「超时才 use-after-free」。而 TFLite 的 `interpreter.run()` 与纯位图运算
+        //   **都不响应中断信号**，慢机型上一帧（转位图 + 场景/主体/人脸三次推理）超过 500ms 很常见。
+        //   取舍：**宁可不释放（进程退出时由系统回收），也不能访问已释放的 native 内存。**
+        //
+        // ★ 另补 lateinit 守卫（体检 🟡-16）：若 onCreate 在 inflate/绑定阶段就抛异常，
+        //   框架仍会调用 onDestroy，此时直接访问 lateinit 会抛 UninitializedPropertyAccessException，
+        //   把真正的错误掩盖掉。同文件其它 4 个 lateinit 都做了同样的守卫。
+        val executorReady = ::cameraExecutor.isInitialized
+        // 线程池没建起来也算"已停"（不可能有分析线程在用它，此时释放是安全的）
+        var analyzerStopped = !executorReady
+        if (executorReady) {
+            cameraExecutor.shutdownNow()
+            analyzerStopped = try {
+                cameraExecutor.awaitTermination(EXECUTOR_SHUTDOWN_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                Log.w(TAG, "等待分析线程终止时被中断")
+                false
+            }
         } else {
-            Log.w(TAG, "分析线程池在 ${EXECUTOR_SHUTDOWN_TIMEOUT_MS}ms 内未终止，仍继续释放资源")
+            Log.w(TAG, "分析线程池未初始化（onCreate 早期即异常），跳过等待")
         }
 
-        sceneClassifier?.close()
-        // 主体检测器（M2 集成）：与分析线程同样在「线程终止后」释放，避免竞态
-        subjectDetector?.close()
-        // 人脸检测器（M3-01）：与分析线程同样在「线程终止后」释放，避免竞态
-        faceDetector?.close()
+        if (analyzerStopped) {
+            Log.d(TAG, "分析线程已停止，可安全释放三个检测器")
+            sceneClassifier?.close()
+            // 主体检测器（M2 集成）：与分析线程同样在「线程终止后」释放，避免竞态
+            subjectDetector?.close()
+            // 人脸检测器（M3-01）：与分析线程同样在「线程终止后」释放，避免竞态
+            faceDetector?.close()
+        } else {
+            Log.w(
+                TAG,
+                "分析线程池在 ${EXECUTOR_SHUTDOWN_TIMEOUT_MS}ms 内未终止，" +
+                        "本次**跳过**三个检测器的释放（避免 use-after-free；进程退出时由系统回收）"
+            )
+        }
         // GPU 滤镜管线（M5-01）：停止渲染线程并释放 EGL/纹理等 GL 资源
         GlFilterPipeline.release()
         // 拍照管线（M1-07 第 2 步拆出）：停止拍照线程。它与分析线程相互独立，

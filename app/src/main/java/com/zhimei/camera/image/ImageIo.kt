@@ -215,15 +215,15 @@ object ImageIo {
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
                 put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    put(
-                        MediaStore.MediaColumns.RELATIVE_PATH,
-                        "${Environment.DIRECTORY_PICTURES}/$ALBUM_SUBDIR"
-                    )
-                    // IS_PENDING=1：写入期间对其他 App 不可见，写完再清 0，
-                    // 避免相册里出现"读了一半的坏图"
-                    put(MediaStore.Images.Media.IS_PENDING, 1)
-                }
+                // ★ 不再判断 `Build.VERSION.SDK_INT >= Q`（2026-09-23 体检 🟡-14，lint ObsoleteSdkInt）：
+                //   本项目 minSdk = 29（正是 Q），该判断恒为 true，留着只会让人误以为还要兼容更老版本。
+                put(
+                    MediaStore.MediaColumns.RELATIVE_PATH,
+                    "${Environment.DIRECTORY_PICTURES}/$ALBUM_SUBDIR"
+                )
+                // IS_PENDING=1：写入期间对其他 App 不可见，写完再清 0，
+                // 避免相册里出现"读了一半的坏图"
+                put(MediaStore.Images.Media.IS_PENDING, 1)
             }
 
             val resolver = context.contentResolver
@@ -233,19 +233,33 @@ object ImageIo {
                 return null
             }
 
-            val outputStream: OutputStream? = resolver.openOutputStream(uri)
+            // ★ insert 之后若写入失败，必须删掉这条记录（2026-09-23 体检 🟡-16）：
+            //   insert 已经真实创建了 MediaStore 行 + 一个 0 字节文件。不清理就会留下
+            //   "0 字节 + IS_PENDING=1" 的**孤儿记录**（其他 App 看不到它，但会一直占着数据库与文件表项）。
+            val outputStream: OutputStream? = try {
+                resolver.openOutputStream(uri)
+            } catch (e: Throwable) {
+                Log.e(TAG, "打开输出流异常，将删除已创建的记录: $uri", e)
+                null
+            }
             if (outputStream == null) {
-                Log.e(TAG, "打开输出流失败，图片未写入: $uri")
+                Log.e(TAG, "打开输出流失败，图片未写入，已删除空记录: $uri")
+                runCatching { resolver.delete(uri, null, null) }
                 return null
             }
-            outputStream.use { bitmap.compress(Bitmap.CompressFormat.JPEG, quality, it) }
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                values.clear()
-                values.put(MediaStore.Images.Media.IS_PENDING, 0)
-                val rows = resolver.update(uri, values, null, null)
-                Log.d(TAG, "清除 IS_PENDING: 影响行数=$rows")
+            try {
+                outputStream.use { bitmap.compress(Bitmap.CompressFormat.JPEG, quality, it) }
+            } catch (e: Throwable) {
+                // 压缩/写盘失败（含 OOM）：同样清掉孤儿记录，再向上返回 null
+                Log.e(TAG, "图片写入失败，已删除空记录: $uri", e)
+                runCatching { resolver.delete(uri, null, null) }
+                return null
             }
+
+            values.clear()
+            values.put(MediaStore.Images.Media.IS_PENDING, 0)
+            val rows = resolver.update(uri, values, null, null)
+            Log.d(TAG, "清除 IS_PENDING: 影响行数=$rows")
             Log.i(TAG, "图片已保存到相册: $uri (耗时=${SystemClock.elapsedRealtime() - startedAt}ms)")
             uri
         } catch (e: Exception) {

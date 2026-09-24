@@ -64,7 +64,7 @@
             android:layout_height="44dp"
             android:src="@drawable/ic_filter"
             android:background="@drawable/bg_icon_button"
-            android:contentDescription="滤镜"
+            android:contentDescription="@string/filter"
             style="@style/Widget.ZhimeiCamera.IconButton" />
 
         <!-- 构图切换按钮 -->
@@ -159,7 +159,7 @@
                 android:layout_height="wrap_content"
                 android:text="@string/exposure"
                 android:textColor="@color/white_70"
-                android:textSize="10sp" />
+                android:textSize="11sp" />
             <com.google.android.material.slider.Slider
                 android:id="@+id/sliderExposure"
                 android:layout_width="110dp"
@@ -179,7 +179,7 @@
                 android:layout_height="wrap_content"
                 android:text="@string/saturation"
                 android:textColor="@color/white_70"
-                android:textSize="10sp" />
+                android:textSize="11sp" />
             <com.google.android.material.slider.Slider
                 android:id="@+id/sliderSaturation"
                 android:layout_width="110dp"
@@ -199,7 +199,7 @@
                 android:layout_height="wrap_content"
                 android:text="@string/contrast"
                 android:textColor="@color/white_70"
-                android:textSize="10sp" />
+                android:textSize="11sp" />
             <com.google.android.material.slider.Slider
                 android:id="@+id/sliderContrast"
                 android:layout_width="110dp"
@@ -219,7 +219,7 @@
                 android:layout_height="wrap_content"
                 android:text="@string/sharpness"
                 android:textColor="@color/white_70"
-                android:textSize="10sp" />
+                android:textSize="11sp" />
             <com.google.android.material.slider.Slider
                 android:id="@+id/sliderSharpness"
                 android:layout_width="110dp"
@@ -238,8 +238,8 @@
                 android:id="@+id/btnWhiteBalance"
                 android:layout_width="wrap_content"
                 android:layout_height="36dp"
-                android:text="AWB"
-                android:textSize="10sp"
+                android:text="@string/param_awb_short"
+                android:textSize="11sp"
                 android:textColor="@color/white"
                 app:backgroundTint="@color/white_30"
                 app:cornerRadius="12dp"
@@ -266,7 +266,7 @@
             android:layout_height="48dp"
             android:src="@drawable/ic_gallery"
             android:background="@drawable/bg_icon_button"
-            android:contentDescription="相册"
+            android:contentDescription="@string/cd_gallery"
             style="@style/Widget.ZhimeiCamera.IconButton" />
 
         <View
@@ -421,7 +421,7 @@
                 android:layout_width="42dp"
                 android:layout_height="wrap_content"
                 android:gravity="end"
-                android:text="100%"
+                android:text="@string/filter_intensity_full"
                 android:textColor="@color/white"
                 android:textSize="11sp" />
         </LinearLayout>
@@ -444,7 +444,7 @@
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="检测到人脸"
+            android:text="@string/face_detected"
             android:textColor="@color/white"
             android:textSize="16sp"
             android:layout_gravity="center_horizontal" />
@@ -484,7 +484,7 @@
             android:layout_height="wrap_content"
             android:text="@string/beauty_smooth"
             android:textColor="@color/pink_light"
-            android:textSize="10sp" />
+            android:textSize="11sp" />
         <SeekBar
             android:id="@+id/seekSmooth"
             android:layout_width="110dp"
@@ -499,7 +499,7 @@
             android:layout_height="wrap_content"
             android:text="@string/beauty_whiten"
             android:textColor="@color/pink_light"
-            android:textSize="10sp" />
+            android:textSize="11sp" />
         <SeekBar
             android:id="@+id/seekWhiten"
             android:layout_width="110dp"
@@ -514,7 +514,7 @@
             android:layout_height="wrap_content"
             android:text="@string/beauty_eye"
             android:textColor="@color/pink_light"
-            android:textSize="10sp" />
+            android:textSize="11sp" />
         <SeekBar
             android:id="@+id/seekEye"
             android:layout_width="110dp"
@@ -529,7 +529,7 @@
             android:layout_height="wrap_content"
             android:text="@string/beauty_slim"
             android:textColor="@color/pink_light"
-            android:textSize="10sp" />
+            android:textSize="11sp" />
         <SeekBar
             android:id="@+id/seekSlim"
             android:layout_width="110dp"

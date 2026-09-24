@@ -46,7 +46,12 @@ import com.zhimei.camera.params.ParameterManager
  * - `w`：降级（模式不支持 / 无穷远对焦）
  * - `e`：异常（整个下发 try-catch 兜底）
  */
-@OptIn(ExperimentalCamera2Interop::class)
+// ★ 这里必须用 **androidx 的** `@OptIn`，不能用 Kotlin 自带的 `kotlin.OptIn`
+//   —— 这正是 2026-09-23 体检 🟡-11 的根因：`ExperimentalCamera2Interop` 是 **Java 注解**
+//   （来自 androidx.annotation.experimental），而 Kotlin 的 `@OptIn` 只对 Kotlin 的
+//   `@RequiresOptIn` 机制生效。直接写 `@OptIn(...)` 会被解析成 `kotlin.OptIn` → **对 Java 注解无效**
+//   → lint 一口气报 20 个 `UnsafeOptInUsageError`（文件里明明"写了"注解却依然报错，极易误判）。
+@androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
 object Camera2ParamApplier {
 
     private const val TAG = "Camera2ParamApplier"
