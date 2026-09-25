@@ -340,6 +340,12 @@ class MainActivity : AppCompatActivity() {
     /** 当前场景的景物构图提示副文案（★ 主线程独占） */
     private var sceneGuideTip: String? = null
 
+    /**
+     * 最近一次"检测到人"的单调时间戳（★ 主线程独占）。
+     * 配合 [PERSON_HOLD_MS] 做滞回，避免人脸检测抖动导致提示文案来回闪。
+     */
+    private var lastPersonSeenAtMs = 0L
+
     /** 上次文案切换的单调时间戳（用于 3 秒防抖，★ 主线程独占） */
     private var guideMessageSwitchAtMs = 0L
 
@@ -449,6 +455,15 @@ class MainActivity : AppCompatActivity() {
          * 5 秒既能覆盖一次连续调整，又不会让 AI 长时间「失联」。
          */
         private const val MANUAL_ZOOM_HOLD_MS = 5000L
+
+        /**
+         * 「检测到人」的保持时长（毫秒，2026-09-25）。
+         *
+         * 人脸/人体检测**逐帧并不稳定**（实测前置摄像头下会在"有/无"之间抖动），
+         * 若直接按本帧结果切换景物/人物提示，两套文案会每 0.5 秒来回闪一次。
+         * 检测到人后保持这段时间内都算「有人」，让提示稳定不闪。
+         */
+        private const val PERSON_HOLD_MS = 2500L
 
         /**
          * 面部几何的最长可用时长（毫秒，M6-05 大眼）。
@@ -1236,13 +1251,18 @@ class MainActivity : AppCompatActivity() {
         updateGuideFrame(frame.subjectBox)
         updateFaceGeometry(frame)
 
-        // ★ 景物提示 vs 人物提示**互斥**（2026-09-25 用户反馈"两者重合看不清"）：
-        //   画面里有人（人脸或人体）时，景物构图提示让位给人物指导；没人时恢复景物提示。
+        // ★ 景物提示 vs 人物提示**互斥** + **滞回**（2026-09-25 用户反馈"两者重合看不清"）：
+        //   画面里有人（人脸或人体）时，景物构图提示让位给人物指导；没人时恢复。
+        //   ★ 滞回：人脸检测逐帧不稳（会"有→无→有"抖动），直接按本帧结果切换会让两套文案
+        //     每 0.5 秒闪一次 —— 检测到人后保持 [PERSON_HOLD_MS] 内都算"有人"，提示才稳定。
         //   setGuideInfo 内部对相同值直接 return，故每帧调用无额外开销。
         val hasPerson = frame.faces.isNotEmpty() || frame.persons.isNotEmpty()
+        val nowMs = SystemClock.elapsedRealtime()
+        if (hasPerson) lastPersonSeenAtMs = nowMs
+        val personMode = nowMs - lastPersonSeenAtMs < PERSON_HOLD_MS
         binding.compositionOverlay.setGuideInfo(
-            if (hasPerson) null else sceneGuideText,
-            if (hasPerson) null else sceneGuideTip
+            if (personMode) null else sceneGuideText,
+            if (personMode) null else sceneGuideTip
         )
 
         updateGuidanceMessage(frame.faces, frame.gray, frame.grayWidth, frame.grayHeight, frame.persons)
