@@ -1264,7 +1264,7 @@ class MainActivity : AppCompatActivity() {
      * ① [SubjectTracker.update] 追踪（跟丢保持最后位置）
      * ② [FrameRecommender] 候选锚点选最佳 → 推荐框 + 时间平滑
      * ③ [AlignmentStateMachine.next] 对齐状态（滞回防抖）
-     * ④ [CompositionOverlay.setGuideFrame] 绘制（未对齐黄、对齐绿）
+     * ④ [CompositionOverlay.setGuideTarget] 绘制（Mola 式白点套圆圈，未对齐黄、对齐绿）
      */
     private fun updateGuideFrame(subjectBox: SubjectBox?) {
         // ① 追踪
@@ -1277,7 +1277,7 @@ class MainActivity : AppCompatActivity() {
                 Log.d(TAG, "主体彻底丢失，隐藏推荐框")
                 guideFrame = null
                 alignState = AlignmentStateMachine.State.NOT_ALIGNED
-                binding.compositionOverlay.setGuideFrame(null, false)
+                binding.compositionOverlay.setGuideTarget(null, null, false)
             }
             return
         }
@@ -1293,8 +1293,8 @@ class MainActivity : AppCompatActivity() {
         val distance = AlignmentStateMachine.alignmentDistance(tracked, smoothed)
         alignState = AlignmentStateMachine.next(alignState, distance)
 
-        // ④ 绘制：锁定变绿
-        binding.compositionOverlay.setGuideFrame(smoothed, AlignmentStateMachine.isLocked(alignState))
+        // ④ 绘制（Mola 式白点套圆圈，2026-09-25）：当前主体 = 白点，目标锚点 = 圆圈，锁定变绿
+        binding.compositionOverlay.setGuideTarget(tracked, smoothed, AlignmentStateMachine.isLocked(alignState))
 
         // ⑤ 智能焦段推荐（M4-04）：主体占比 → 焦段档位（滞回 + 冷却防抖）
         updateFocalTier(tracked)

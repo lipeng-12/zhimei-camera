@@ -3,6 +3,7 @@ package com.zhimei.camera.ui
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.Path
@@ -69,11 +70,15 @@ class CompositionOverlay @JvmOverloads constructor(
     private var arrowEndY = 0f
     private var showArrow = false
 
-    // AR 引导框（M2-05）：FrameRecommender 输出的推荐框（归一化 0~1）。
-    // 未对齐黄色虚线、对齐绿色实线 + 呼吸动画。
-    private var guideFrame: SubjectBox? = null
+    // 对齐状态（未对齐黄 / 对齐绿 + 呼吸动画）
     private var guideFrameAligned = false
     private var breatheAnimator: ValueAnimator? = null
+
+    // ★ Mola 式「白点套圆圈」引导（2026-09-25）：
+    // 白点 = 当前主体中心（currentBox），圆圈 = 目标构图锚点（targetBox），
+    // 中间连线；移动手机让白点套进圆圈即对齐变绿。
+    private var currentBox: SubjectBox? = null
+    private var targetBox: SubjectBox? = null
 
     // 画笔
     private val linePaint = Paint().apply {
@@ -137,34 +142,44 @@ class CompositionOverlay @JvmOverloads constructor(
         isAntiAlias = true
     }
 
-    // 推荐框画笔（M2-05）：未对齐 = 琥珀黄虚线（"待对齐"的引导感）
-    private val guideFrameIdlePaint = Paint().apply {
-        color = COLOR_FRAME_IDLE
-        strokeWidth = 4f
-        style = Paint.Style.STROKE
+    // ★ 白点（当前主体位置，Mola 式引导）
+    private val currentDotPaint = Paint().apply {
+        color = Color.WHITE
+        style = Paint.Style.FILL
         isAntiAlias = true
-        pathEffect = DashPathEffect(floatArrayOf(22f, 14f), 0f)
+        setShadowLayer(8f, 0f, 0f, 0x80000000.toInt())
     }
 
-    // 推荐框画笔（M2-05）：对齐 = 绿色实线（"已锁定"）
-    private val guideFrameAlignedPaint = Paint().apply {
+    // ★ 目标圆圈（未对齐，琥珀黄）
+    private val targetRingIdlePaint = Paint().apply {
+        color = COLOR_FRAME_IDLE
+        strokeWidth = 5f
+        style = Paint.Style.STROKE
+        isAntiAlias = true
+    }
+
+    // ★ 目标圆圈（对齐，绿色）
+    private val targetRingAlignedPaint = Paint().apply {
         color = COLOR_FRAME_ALIGNED
         strokeWidth = 5f
         style = Paint.Style.STROKE
         isAntiAlias = true
     }
 
-    // 推荐框内填充（对齐时的半透明绿，增强"锁定"观感）
-    private val guideFrameFillPaint = Paint().apply {
+    // ★ 圆圈内半透明填充（对齐时，绿色）
+    private val targetRingFillPaint = Paint().apply {
         color = COLOR_FRAME_ALIGNED_FILL
         style = Paint.Style.FILL
         isAntiAlias = true
     }
 
-    // 推荐框中心目标点（颜色随对齐状态切换）
-    private val guideCenterPaint = Paint().apply {
-        style = Paint.Style.FILL
+    // ★ 白点→圆圈的引导连线（虚线，颜色随对齐切换）
+    private val guideLinkPaint = Paint().apply {
+        color = COLOR_FRAME_IDLE
+        strokeWidth = 3f
+        style = Paint.Style.STROKE
         isAntiAlias = true
+        pathEffect = DashPathEffect(floatArrayOf(12f, 10f), 0f)
     }
 
     private val arrowPath = Path()
@@ -205,9 +220,9 @@ class CompositionOverlay @JvmOverloads constructor(
             drawGuideArrow(canvas, arrowStartX, arrowStartY, arrowEndX, arrowEndY)
         }
 
-        // AR 引导框（M2-05）：在构图线之上绘制推荐框，未对齐黄、对齐绿
-        guideFrame?.let { box ->
-            drawGuideFrame(canvas, box, w, h)
+        // ★ Mola 式「白点套圆圈」引导（2026-09-25）：在构图线之上绘制
+        targetBox?.let { target ->
+            drawGuideTarget(canvas, target, w, h)
         }
 
         guideText?.let { text ->
@@ -406,27 +421,32 @@ class CompositionOverlay @JvmOverloads constructor(
     }
 
     /**
-     * 绘制 AR 推荐框（M2-05）。
+     * 绘制 Mola 式「白点套圆圈」引导（2026-09-25）。
      *
-     * [box] 是归一化坐标（0~1），乘画面宽高映射到像素。
-     * 未对齐：琥珀黄虚线框 + 中心点；对齐：绿色实线框 + 半透明绿填充 + 中心点。
+     * [target] 是推荐目标框（归一化），其中心即目标圆圈；
+     * [currentBox]（可为 null）是当前主体框，其中心即白点。
+     * 白点与圆圈之间画一条虚线连线；对齐（[guideFrameAligned]）时连线/圆圈变绿。
      */
-    private fun drawGuideFrame(canvas: Canvas, box: SubjectBox, w: Float, h: Float) {
-        val rect = RectF(box.left * w, box.top * h, box.right * w, box.bottom * h)
-        val cx = (box.left + box.right) / 2f * w
-        val cy = (box.top + box.bottom) / 2f * h
+    private fun drawGuideTarget(canvas: Canvas, target: SubjectBox, w: Float, h: Float) {
+        val tx = target.centerX * w
+        val ty = target.centerY * h
+        val ringR = minOf(w, h) * 0.05f
+        val dotR = minOf(w, h) * 0.018f
+
+        val cur = currentBox
+        if (cur != null) {
+            val cx = cur.centerX * w
+            val cy = cur.centerY * h
+            guideLinkPaint.color = if (guideFrameAligned) COLOR_FRAME_ALIGNED else COLOR_FRAME_IDLE
+            canvas.drawLine(cx, cy, tx, ty, guideLinkPaint)
+            canvas.drawCircle(cx, cy, dotR, currentDotPaint)
+        }
 
         if (guideFrameAligned) {
-            // 已锁定：绿色实线 + 半透明填充
-            canvas.drawRect(rect, guideFrameFillPaint)
-            canvas.drawRect(rect, guideFrameAlignedPaint)
-            guideCenterPaint.color = COLOR_FRAME_ALIGNED
-            canvas.drawCircle(cx, cy, 10f, guideCenterPaint)
+            canvas.drawCircle(tx, ty, ringR, targetRingFillPaint)
+            canvas.drawCircle(tx, ty, ringR, targetRingAlignedPaint)
         } else {
-            // 待对齐：黄色虚线 + 中心点
-            canvas.drawRect(rect, guideFrameIdlePaint)
-            guideCenterPaint.color = COLOR_FRAME_IDLE
-            canvas.drawCircle(cx, cy, 8f, guideCenterPaint)
+            canvas.drawCircle(tx, ty, ringR, targetRingIdlePaint)
         }
     }
 
@@ -470,17 +490,19 @@ class CompositionOverlay @JvmOverloads constructor(
     }
 
     /**
-     * 设置 AR 推荐框（M2-05）。
+     * 设置 Mola 式引导目标（2026-09-25）。
      *
-     * @param box     推荐框（归一化 0~1，来自 FrameRecommender）；null 表示隐藏推荐框
-     * @param aligned 是否已对齐（对齐后框变绿并启动呼吸动画）
+     * @param current 当前主体框（归一化，白点）；null 表示当前无主体（只画圆圈不画白点）
+     * @param target  推荐目标框（归一化，圆圈）；null 表示隐藏引导
+     * @param aligned 是否已对齐（对齐后圆圈/连线变绿并启动呼吸动画）
      */
-    fun setGuideFrame(box: SubjectBox?, aligned: Boolean) {
-        if (guideFrame == box && guideFrameAligned == aligned) return
-        guideFrame = box
+    fun setGuideTarget(current: SubjectBox?, target: SubjectBox?, aligned: Boolean) {
+        if (currentBox == current && targetBox == target && guideFrameAligned == aligned) return
+        currentBox = current
+        targetBox = target
         val alignmentChanged = guideFrameAligned != aligned
         guideFrameAligned = aligned
-        Log.d(TAG, "推荐框更新: box=$box, 对齐=$aligned")
+        Log.d(TAG, "引导目标更新: 当前=$current, 目标=$target, 对齐=$aligned")
         if (alignmentChanged) {
             updateBreatheAnimation(aligned)
         }
@@ -493,8 +515,8 @@ class CompositionOverlay @JvmOverloads constructor(
         breatheAnimator = null
         if (!aligned) {
             // 恢复满不透明度，避免残留动画时的半透明
-            guideFrameAlignedPaint.alpha = 255
-            guideFrameFillPaint.alpha = 255
+            targetRingAlignedPaint.alpha = 255
+            targetRingFillPaint.alpha = 255
             return
         }
         // ★ 已从窗口移除时不再启动（2026-09-23 体检 🟠-7）：
@@ -513,8 +535,8 @@ class CompositionOverlay @JvmOverloads constructor(
             interpolator = LinearInterpolator()
             addUpdateListener { anim ->
                 val a = (anim.animatedValue as Float * 255f).toInt()
-                guideFrameAlignedPaint.alpha = a
-                guideFrameFillPaint.alpha = (a * 0.6f).toInt()
+                targetRingAlignedPaint.alpha = a
+                targetRingFillPaint.alpha = (a * 0.6f).toInt()
                 invalidate()
             }
             start()
