@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.util.Log
+import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
 import android.widget.SeekBar
@@ -312,11 +313,32 @@ class MainActivity : AppCompatActivity() {
     /** 双指捏合手势检测器（★ 主线程独占），在 [setupUI] 中初始化 */
     private var scaleDetector: ScaleGestureDetector? = null
 
+    /**
+     * 本次触摸序列是否发生过捏合（★ 主线程独占）。
+     *
+     * 用于区分「单击收面板」与「捏合缩放」：捏合结束时也会来一个 ACTION_UP，
+     * 若不加区分，用户刚缩放完画面就会顺带把滤镜面板收掉。
+     */
+    private var gestureWasPinch = false
+
+    /** 「读不到变焦范围」只告警一次，避免每次捏合刷屏（★ 主线程独占） */
+    private var zoomUnavailableLogged = false
+
     // ===== M3 集成：指导文案呈现（文案合成 + 防抖 + 淡入淡出）=====
     // 线程分工：文案合成（纯函数）与 UI 呈现都收口到主线程。
 
     /** 当前显示的指导文案（★ 主线程独占），null 表示当前无提示 */
     private var guideMessage: String? = null
+
+    // ===== 景物构图提示（与人物提示互斥，2026-09-25 用户反馈）=====
+    // 原先景物提示（场景构图建议）与人物提示（姿势/光线）会同时显示、叠在一起看不清。
+    // 现在只保存文本，由 onFrameAnalyzed 按"画面里有没有人"统一下发 —— 有人时让位给人物指导。
+
+    /** 当前场景的景物构图提示主文案（★ 主线程独占） */
+    private var sceneGuideText: String? = null
+
+    /** 当前场景的景物构图提示副文案（★ 主线程独占） */
+    private var sceneGuideTip: String? = null
 
     /** 上次文案切换的单调时间戳（用于 3 秒防抖，★ 主线程独占） */
     private var guideMessageSwitchAtMs = 0L
@@ -1163,7 +1185,10 @@ class MainActivity : AppCompatActivity() {
             val recommendation = compositionRecommender.recommend(stable)
             Log.d(TAG, "构图提示更新: 场景=${stable.displayName} 风格=${recommendation.styleName} " +
                     "引导=\"${recommendation.guideText}\"")
-            binding.compositionOverlay.setGuideInfo(recommendation.guideText, recommendation.tip)
+            // ★ 只**记下**文案，不直接下发 —— 由 onFrameAnalyzed 按"画面里有没有人"统一下发
+            //   （2026-09-25：有人时景物提示让位给人物指导，避免两套文案叠在一起）
+            sceneGuideText = recommendation.guideText
+            sceneGuideTip = recommendation.tip
         }
 
         // ③ 只在场景**被确认**变化时才下发参数
@@ -1210,6 +1235,16 @@ class MainActivity : AppCompatActivity() {
         }
         updateGuideFrame(frame.subjectBox)
         updateFaceGeometry(frame)
+
+        // ★ 景物提示 vs 人物提示**互斥**（2026-09-25 用户反馈"两者重合看不清"）：
+        //   画面里有人（人脸或人体）时，景物构图提示让位给人物指导；没人时恢复景物提示。
+        //   setGuideInfo 内部对相同值直接 return，故每帧调用无额外开销。
+        val hasPerson = frame.faces.isNotEmpty() || frame.persons.isNotEmpty()
+        binding.compositionOverlay.setGuideInfo(
+            if (hasPerson) null else sceneGuideText,
+            if (hasPerson) null else sceneGuideTip
+        )
+
         updateGuidanceMessage(frame.faces, frame.gray, frame.grayWidth, frame.grayHeight, frame.persons)
         // ★ M5-05：自动拍摄判定必须放在**最后** —— 它的倒计时提示要盖住上面的构图/光线建议，
         //   顺序反了会被每帧覆盖，表现为提示疯狂闪烁。
@@ -1523,12 +1558,22 @@ class MainActivity : AppCompatActivity() {
             override fun onScaleBegin(d: ScaleGestureDetector): Boolean {
                 // 以手势开始时的倍数为基准做累乘，避免逐帧累乘造成的漂移
                 scaleStartZoom = currentZoomRatio
+                gestureWasPinch = true
+                Log.d(TAG, "捏合开始: 起始倍数=${String.format(Locale.US, "%.2f", scaleStartZoom)}")
                 return true
             }
 
             override fun onScale(d: ScaleGestureDetector): Boolean {
                 val camera = cameraController.camera
-                val bounds = CameraZoomController.zoomBounds(camera) ?: return true
+                val bounds = CameraZoomController.zoomBounds(camera)
+                if (bounds == null) {
+                    // 读不到变焦范围（相机未就绪 / ZoomState 无值）—— 记一次便于排查"捏合无反应"
+                    if (!zoomUnavailableLogged) {
+                        zoomUnavailableLogged = true
+                        Log.w(TAG, "捏合忽略：读不到变焦范围（camera=${camera != null}）")
+                    }
+                    return true
+                }
                 val target = (scaleStartZoom * d.scaleFactor).coerceIn(bounds.min, bounds.max)
                 val applied = CameraZoomController.setZoomRatio(camera, target) ?: return true
                 currentZoomRatio = applied
@@ -1544,9 +1589,21 @@ class MainActivity : AppCompatActivity() {
         })
         scaleDetector = detector
 
-        binding.previewView.setOnTouchListener { _, event ->
+        // ★ 手势挂到**构图层**而非 PreviewView（2026-09-25 修「双指捏合无反应」）：
+        //   PreviewView 是 ViewGroup，其 onTouchListener 在内部子 View 消费事件时**不会触发** ——
+        //   这正是捏合没反应的原因。构图层覆盖在预览之上、又在底部/顶部按钮之下（按钮 z-order 更高），
+        //   既稳定拿得到触摸，也不会抢走按钮的事件。
+        binding.compositionOverlay.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> gestureWasPinch = false
+                MotionEvent.ACTION_UP ->
+                    // 单击（本次未发生捏合）→ 收起滤镜面板：用户诉求"点一下画面即可收起"
+                    if (!gestureWasPinch && binding.filterPanel.visibility == View.VISIBLE) {
+                        Log.d(TAG, "点击预览区：收起滤镜面板")
+                        toggleFilterPanel()
+                    }
+            }
             detector.onTouchEvent(event)
-            // 预览区消费触摸：当前没有点击对焦等其他手势，避免事件误穿透到底层
             true
         }
 
@@ -1997,7 +2054,9 @@ class MainActivity : AppCompatActivity() {
 
         // 取景遮罩与参数/美颜面板：录像时不绑帧分析（没有新数据），留着旧框只会误导。
         // 滤镜面板**刻意保留**：它就是「录制时实时套用调色盘」的入口。
-        binding.compositionOverlay.visibility = if (video) View.GONE else View.VISIBLE
+        // ★ 2026-09-25：改用 setVisible（只停绘制、不改 View 可见性）—— 构图层承担着
+        //   「双指捏合变焦 / 点画面收面板」的手势接收，置 GONE 会让录像模式下手势整体失效。
+        binding.compositionOverlay.setVisible(!video)
         if (video) {
             binding.paramsPanel.visibility = View.GONE
             binding.beautyDialog.visibility = View.GONE
