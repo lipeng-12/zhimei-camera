@@ -267,15 +267,17 @@
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent" />
 
-    <!-- 底部控制栏 -->
+    <!-- 底部控制栏（主行：相册 | 快门 | 翻转 —— 左右对称，对齐系统相机） -->
     <LinearLayout
         android:id="@+id/bottomBar"
         android:layout_width="0dp"
         android:layout_height="wrap_content"
         android:orientation="horizontal"
         android:gravity="center_vertical"
-        android:padding="16dp"
-        app:layout_constraintBottom_toBottomOf="parent"
+        android:paddingStart="16dp"
+        android:paddingTop="12dp"
+        android:paddingEnd="16dp"
+        app:layout_constraintBottom_toTopOf="@id/modeBar"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintEnd_toEndOf="parent">
 
@@ -310,17 +312,6 @@
             android:layout_height="0dp"
             android:layout_weight="1" />
 
-        <!-- 拍照 / 录像 模式切换（M8-01）：图标随当前模式变化，录制中禁用 -->
-        <ImageButton
-            android:id="@+id/btnMode"
-            android:layout_width="48dp"
-            android:layout_height="48dp"
-            android:src="@drawable/ic_video"
-            android:background="@drawable/bg_icon_button"
-            android:contentDescription="@string/mode_video"
-            android:layout_marginEnd="6dp"
-            style="@style/Widget.ZhimeiCamera.IconButton" />
-
         <!-- 切换摄像头 -->
         <ImageButton
             android:id="@+id/btnSwitchCamera"
@@ -329,6 +320,31 @@
             android:src="@drawable/ic_switch_camera"
             android:background="@drawable/bg_icon_button"
             android:contentDescription="@string/switch_camera"
+            style="@style/Widget.ZhimeiCamera.IconButton" />
+    </LinearLayout>
+
+    <!-- 模式切换栏（M8-01）：移到快门下方居中 —— 对齐系统相机「拍照/录像」的位置，
+         使底栏三个主按钮左右对称（原先模式下挤在右侧，左 1 右 2 不平衡）。 -->
+    <LinearLayout
+        android:id="@+id/modeBar"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center"
+        android:paddingTop="4dp"
+        android:paddingBottom="14dp"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintEnd_toEndOf="parent">
+
+        <!-- 拍照 / 录像 模式切换：图标随当前模式变化，录制中禁用 -->
+        <ImageButton
+            android:id="@+id/btnMode"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:src="@drawable/ic_video"
+            android:background="@drawable/bg_icon_button"
+            android:contentDescription="@string/mode_video"
             style="@style/Widget.ZhimeiCamera.IconButton" />
     </LinearLayout>
 
@@ -570,9 +586,9 @@
         android:background="@drawable/bg_guide_text"
         android:padding="8dp"
         android:visibility="gone"
-        app:layout_constraintBottom_toTopOf="@id/bottomBar"
+        app:layout_constraintBottom_toTopOf="@id/tvZoom"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintEnd_toEndOf="parent"
-        android:layout_marginBottom="16dp" />
+        android:layout_marginBottom="10dp" />
 
 </androidx.constraintlayout.widget.ConstraintLayout>
