@@ -3,6 +3,7 @@ package com.zhimei.camera.camera
 import android.content.Context
 import android.os.SystemClock
 import android.util.Log
+import android.util.Range
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
@@ -211,6 +212,11 @@ class CameraController(
 
             val preview = Preview.Builder()
                 .setResolutionSelector(resolutionSelector)
+                // ★ 明确请求 30fps（2026-09-25 修「预览不丝滑」）：
+                //   不设置目标帧率时，AE 在室内暗光下会自行把帧率降到 ~24.7fps 以保证曝光，
+                //   观感就是「画面一顿一顿的」；而系统相机通常固定 30fps、靠提高 ISO 补光。
+                //   这里对齐系统相机的策略：优先保帧率（暗光下噪点略增，但画面顺滑）。
+                .setTargetFrameRate(Range(30, 30))
                 .build()
                 .also { it.setSurfaceProvider(previewView.surfaceProvider) }
 

@@ -221,6 +221,18 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
     // ===== GL 资源（仅渲染线程访问）=====
     private var thread: HandlerThread? = null
     private var handler: Handler? = null
+
+    /**
+     * 帧回调专用线程（2026-09-25 修帧率）。
+     *
+     * ★ 为什么单独开一条：CameraX 的 SurfaceProcessor 是**背压式**的 ——
+     *   我们处理完一帧、交还 buffer，相机才会出下一帧。
+     *   此前帧回调挂在**主线程**，主线程一忙（UI 刷新、AI 结果处理、弹窗动画），
+     *   回调就被推迟 → 渲染循环唤醒晚 → 背压 → 实测相机被压到 **24.7fps**（而非 30fps）。
+     *   换成专用轻量线程后，回调只做一次 notify，延迟与主线程解耦。
+     */
+    private var frameCallbackThread: HandlerThread? = null
+
     private var running = false
     private var egl: EglEnv? = null
 
@@ -415,6 +427,10 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
         val inSize = input.resolution
         st.setDefaultBufferSize(inSize.width, inSize.height)
         Log.i(TAG, "输入 SurfaceTexture 已配置: buffer=${inSize.width}x${inSize.height}")
+        // ★ 帧回调挂**专用线程**（2026-09-25 修帧率）：既不能用渲染线程（它阻塞在
+        //   renderLoop 里，回调永不执行），也不能用主线程（主线程繁忙会压低帧率）。
+        val cbThread = HandlerThread("GlFilterFrameCb").apply { start() }
+        frameCallbackThread = cbThread
         st.setOnFrameAvailableListener({
             val n = frameCallbackCount.incrementAndGet()
             if (n <= 3 || n % 600 == 0) Log.d(TAG, "收到相机帧回调（第 $n 次）")
@@ -422,7 +438,7 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
                 frameAvailable = true
                 frameLock.notifyAll()
             }
-        }, android.os.Handler(android.os.Looper.getMainLooper()))
+        }, Handler(cbThread.looper))
         surfaceTexture = st
 
         val inSurface = Surface(st)
@@ -581,6 +597,8 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
             Log.e(TAG, "GL 资源清理异常", e)
         }
         thread?.quitSafely()
+        frameCallbackThread?.quitSafely()
+        frameCallbackThread = null
         Log.i(TAG, "GPU 渲染资源已清理")
     }
 

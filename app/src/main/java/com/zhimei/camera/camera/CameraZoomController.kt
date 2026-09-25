@@ -87,4 +87,43 @@ object CameraZoomController {
 
     /** 变焦倍数格式化（统一 Locale，避免小数分隔符随语言变化） */
     private fun zoomText(ratio: Float): String = String.format(Locale.US, "%.2fx", ratio)
+
+    // ===== 手动变焦（2026-09-25，用户双指捏合）=====
+
+    /** 变焦上下限与当前值（min, max, current）；相机未就绪时返回 null */
+    data class ZoomBounds(val min: Float, val max: Float, val current: Float)
+
+    /**
+     * 读当前变焦范围与倍数（供手势按比例计算）。
+     *
+     * @return 相机未就绪 / 读不到 ZoomState 时返回 null
+     */
+    fun zoomBounds(camera: Camera?): ZoomBounds? {
+        val zoomState = camera?.cameraInfo?.zoomState?.value ?: return null
+        return ZoomBounds(zoomState.minZoomRatio, zoomState.maxZoomRatio, zoomState.zoomRatio)
+    }
+
+    /**
+     * 手动设置变焦倍数（用户双指捏合）。
+     *
+     * 与 AI 自动焦段的区别：这里**不过档位表**，用户捏到多少就是多少，
+     * 只按硬件范围 [ZoomBounds.min]~[ZoomBounds.max] 裁剪。
+     *
+     * @return 实际生效的倍数；相机未就绪时返回 null（调用方据此决定是否更新 UI）
+     */
+    fun setZoomRatio(camera: Camera?, ratio: Float): Float? {
+        if (camera == null) {
+            Log.w(TAG, "相机尚未就绪，手动变焦（${zoomText(ratio)}）未下发")
+            return null
+        }
+        return try {
+            val zoomState = camera.cameraInfo.zoomState.value ?: return null
+            val target = ratio.coerceIn(zoomState.minZoomRatio, zoomState.maxZoomRatio)
+            camera.cameraControl.setZoomRatio(target)
+            target
+        } catch (e: Exception) {
+            Log.e(TAG, "手动变焦下发失败（${zoomText(ratio)}）", e)
+            null
+        }
+    }
 }

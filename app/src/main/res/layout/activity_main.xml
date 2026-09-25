@@ -247,6 +247,26 @@
         </LinearLayout>
     </ScrollView>
 
+    <!-- 变焦倍数显示（M4-05，2026-09-25）：双指捏合缩放时实时更新；点击可复位到 1x。
+         位置对齐系统相机 —— 贴在底部控制栏正上方、水平居中。 -->
+    <TextView
+        android:id="@+id/tvZoom"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginBottom="8dp"
+        android:background="@drawable/bg_guide_text"
+        android:contentDescription="@string/cd_zoom"
+        android:paddingStart="14dp"
+        android:paddingTop="5dp"
+        android:paddingEnd="14dp"
+        android:paddingBottom="5dp"
+        android:text="@string/zoom_default"
+        android:textColor="@color/white"
+        android:textSize="13sp"
+        app:layout_constraintBottom_toTopOf="@id/bottomBar"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent" />
+
     <!-- 底部控制栏 -->
     <LinearLayout
         android:id="@+id/bottomBar"

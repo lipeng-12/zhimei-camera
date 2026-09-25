@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.util.Log
+import android.view.ScaleGestureDetector
 import android.view.View
 import android.widget.SeekBar
 import android.widget.Toast
@@ -292,6 +293,25 @@ class MainActivity : AppCompatActivity() {
     /** 上次焦段切换的单调时间戳（冷却判断用，★ 主线程独占） */
     private var focalSwitchAtMs = 0L
 
+    // ===== M4-05：手动变焦（用户双指捏合，2026-09-25）=====
+
+    /** 当前变焦倍数（★ 主线程独占），供手势按比例累乘与 UI 显示 */
+    private var currentZoomRatio = 1f
+
+    /** 本次捏合手势开始时的倍数（★ 主线程独占），避免逐帧累乘漂移 */
+    private var scaleStartZoom = 1f
+
+    /**
+     * 手动变焦「AI 让位」截止时间戳（★ 主线程独占）。
+     *
+     * 用户捏合后的一段时间内，[updateFocalTier] 不下发自动焦段 ——
+     * 否则用户刚放大，AI 立刻按主体占比把画面拽回去，体验像在「打架」。
+     */
+    private var manualZoomUntilMs = 0L
+
+    /** 双指捏合手势检测器（★ 主线程独占），在 [setupUI] 中初始化 */
+    private var scaleDetector: ScaleGestureDetector? = null
+
     // ===== M3 集成：指导文案呈现（文案合成 + 防抖 + 淡入淡出）=====
     // 线程分工：文案合成（纯函数）与 UI 呈现都收口到主线程。
 
@@ -399,6 +419,14 @@ class MainActivity : AppCompatActivity() {
          * 同时让 runOnUiThread 每帧排队。实测每 500ms 取一帧已足够。
          */
         private const val ANALYSIS_INTERVAL_MS = 500L
+
+        /**
+         * 手动变焦后 AI 让位时长（毫秒，2026-09-25）。
+         *
+         * 用户捏合变焦后这段时间内不下发自动焦段，避免「用户刚放大、AI 立刻拽回去」。
+         * 5 秒既能覆盖一次连续调整，又不会让 AI 长时间「失联」。
+         */
+        private const val MANUAL_ZOOM_HOLD_MS = 5000L
 
         /**
          * 面部几何的最长可用时长（毫秒，M6-05 大眼）。
@@ -533,6 +561,9 @@ class MainActivity : AppCompatActivity() {
         binding.btnCapture.isEnabled = true
         binding.btnCapture.isClickable = true
 
+        // ★ 手动变焦（M4-05，2026-09-25）：双指捏合缩放画面 + 倍数显示（点击复位 1x）
+        setupZoomGesture()
+
         // 模式切换（M8-01）：拍照 ⇄ 录像。切换会重新绑定相机，几百毫秒，期间按钮禁用
         binding.btnMode.setOnClickListener {
             switchCameraMode()
@@ -549,6 +580,9 @@ class MainActivity : AppCompatActivity() {
                     // 同步复位焦段决策状态，避免「档位记录与实际变焦不符」
                     focalTier = FocalRecommender.INITIAL
                     focalSwitchAtMs = SystemClock.elapsedRealtime()
+                    // M4-05：手动变焦状态同步复位（相机重新绑定后倍数回到 1.0x）
+                    currentZoomRatio = 1f
+                    updateZoomLabel(1f)
                     Log.d(TAG, "切换镜头后复位焦段档位为 ${focalTier.displayName}")
                 }
             }
@@ -1474,6 +1508,67 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // ===== M4-05：手动变焦（双指捏合，2026-09-25）=====
+
+    /**
+     * 初始化手动变焦手势（★ 主线程）。
+     *
+     * 用 [ScaleGestureDetector] 监听双指捏合，按比例调整 `cameraControl` 的变焦倍数 ——
+     * 这是**真变焦**（而非缩放 View）：放大后画质不会像伪缩放那样糊，
+     * 且在支持逻辑多摄的机型上会自动切到长焦物理镜头。
+     */
+    private fun setupZoomGesture() {
+        val detector = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+
+            override fun onScaleBegin(d: ScaleGestureDetector): Boolean {
+                // 以手势开始时的倍数为基准做累乘，避免逐帧累乘造成的漂移
+                scaleStartZoom = currentZoomRatio
+                return true
+            }
+
+            override fun onScale(d: ScaleGestureDetector): Boolean {
+                val camera = cameraController.camera
+                val bounds = CameraZoomController.zoomBounds(camera) ?: return true
+                val target = (scaleStartZoom * d.scaleFactor).coerceIn(bounds.min, bounds.max)
+                val applied = CameraZoomController.setZoomRatio(camera, target) ?: return true
+                currentZoomRatio = applied
+                // 让 AI 自动焦段退让，避免「用户刚放大、AI 立刻拽回去」
+                manualZoomUntilMs = SystemClock.elapsedRealtime() + MANUAL_ZOOM_HOLD_MS
+                updateZoomLabel(applied)
+                return true
+            }
+
+            override fun onScaleEnd(d: ScaleGestureDetector) {
+                Log.i(TAG, "手动变焦结束: ${String.format(Locale.US, "%.1f", currentZoomRatio)}x")
+            }
+        })
+        scaleDetector = detector
+
+        binding.previewView.setOnTouchListener { _, event ->
+            detector.onTouchEvent(event)
+            // 预览区消费触摸：当前没有点击对焦等其他手势，避免事件误穿透到底层
+            true
+        }
+
+        // 点击倍数显示即复位到 1x（对齐系统相机的「点 1x 还原」）
+        binding.tvZoom.setOnClickListener {
+            val applied = CameraZoomController.setZoomRatio(cameraController.camera, 1f)
+                ?: return@setOnClickListener
+            currentZoomRatio = applied
+            manualZoomUntilMs = SystemClock.elapsedRealtime() + MANUAL_ZOOM_HOLD_MS
+            updateZoomLabel(applied)
+            Log.i(TAG, "变焦复位到 1x")
+        }
+
+        Log.d(TAG, "手动变焦手势已就绪（双指捏合缩放，点击倍数复位）")
+    }
+
+    /** 更新变焦倍数显示（★ 主线程）：1x 显示整数，其余保留一位小数。 */
+    private fun updateZoomLabel(ratio: Float) {
+        binding.tvZoom.text =
+            if (ratio < 1.05f) "1x" else String.format(Locale.US, "%.1fx", ratio)
+    }
+
     /**
      * 智能焦段推荐（★ **只在主线程调用**，M4-04）。
      *
@@ -1484,6 +1579,10 @@ class MainActivity : AppCompatActivity() {
      */
     private fun updateFocalTier(box: SubjectBox?) {
         if (box == null) return
+
+        // ★ 手动变焦让位（M4-05，2026-09-25）：用户刚捏合过，这段时间内不下发自动焦段，
+        //   否则「用户刚放大、AI 立刻按主体占比把画面拽回去」，两者像在打架。
+        if (SystemClock.elapsedRealtime() < manualZoomUntilMs) return
 
         // ★ 主体框可信度守卫（2026-09-24 真机检测 R-2 修复）：
         //   实测误检命中过"画面最底部 top=0.92、仅占 1%"的条带（多半是地面/桌面纹理），
@@ -1834,6 +1933,9 @@ class MainActivity : AppCompatActivity() {
                 return@start
             }
             isVideoMode = target == CameraController.CameraMode.VIDEO
+            // M4-05：模式切换会重新绑定相机，变焦回到 1.0x —— 同步复位显示与实际值
+            currentZoomRatio = 1f
+            updateZoomLabel(1f)
             Log.i(TAG, "已进入${target.desc}模式: ${cameraController.summary()}")
             updateModeUi()
         }
