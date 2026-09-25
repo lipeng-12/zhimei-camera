@@ -38,6 +38,8 @@ import com.zhimei.camera.ai.guidance.GuidanceAdvisor
 import com.zhimei.camera.ai.guidance.LightingAdvisor
 import com.zhimei.camera.ai.guidance.PortraitAdvisor
 import com.zhimei.camera.ai.guidance.ShiftAdvisor
+import com.zhimei.camera.ai.pose.PoseAdvisor
+import com.zhimei.camera.ai.pose.PoseDetector
 import com.zhimei.camera.ai.rules.SceneRuleEngine
 import com.zhimei.camera.ai.subject.SubjectDetector
 import com.zhimei.camera.ai.tracking.SubjectTracker
@@ -238,6 +240,13 @@ class MainActivity : AppCompatActivity() {
      */
     @Volatile
     private var faceDetector: FaceDetector? = null
+
+    /**
+     * 人体姿态检测器（M8-03，BlazePose）。模型加载失败为 null，身体姿态引导自动降级。
+     * ★ 同 [faceDetector]：跨线程赋值，`@Volatile`。
+     */
+    @Volatile
+    private var poseDetector: PoseDetector? = null
 
     /** 主体追踪状态（★ 主线程独占） */
     private var trackState = SubjectTracker.State.INITIAL
@@ -942,6 +951,14 @@ class MainActivity : AppCompatActivity() {
                     null
                 }
 
+                // ③b 人体姿态检测器（M8-03，BlazePose）：失败时身体姿态引导自动降级
+                val pose = try {
+                    PoseDetector(this)
+                } catch (e: Throwable) {
+                    Log.e(TAG, "人体姿态检测器加载失败（延后初始化）", e)
+                    null
+                }
+
                 // ④ 硬件能力探测（M1-08）：长焦 / RAW / 手动曝光等因机型而异，运行时探测后按能力启用
                 val caps = try {
                     DeviceCapability.detect(this)
@@ -974,11 +991,13 @@ class MainActivity : AppCompatActivity() {
                         classifier?.close()
                         subject?.close()
                         face?.close()
+                        pose?.close()
                         return@runOnUiThread
                     }
                     sceneClassifier = classifier
                     subjectDetector = subject
                     faceDetector = face
+                    poseDetector = pose
                     deviceCapabilities = caps
                     modelInfos = infos
                     Log.i(
@@ -1157,7 +1176,7 @@ class MainActivity : AppCompatActivity() {
         }
         updateGuideFrame(frame.subjectBox)
         updateFaceGeometry(frame)
-        updateGuidanceMessage(frame.faces, frame.gray, frame.grayWidth, frame.grayHeight)
+        updateGuidanceMessage(frame.faces, frame.gray, frame.grayWidth, frame.grayHeight, frame.persons)
         // ★ M5-05：自动拍摄判定必须放在**最后** —— 它的倒计时提示要盖住上面的构图/光线建议，
         //   顺序反了会被每帧覆盖，表现为提示疯狂闪烁。
         updateAutoCapture(AlignmentStateMachine.isLocked(alignState))
@@ -1212,7 +1231,9 @@ class MainActivity : AppCompatActivity() {
         /** 分析帧高（同上） */
         val grayHeight: Int,
         /** 规则引擎识别出的场景（M4-01），模型降级时的兜底 */
-        val ruleScene: SceneResult?
+        val ruleScene: SceneResult?,
+        /** 检测到的人体列表（M8-03，已 NMS 去重），无人时为空 */
+        val persons: List<PoseDetector.Person>
     )
 
     /**
@@ -1226,7 +1247,7 @@ class MainActivity : AppCompatActivity() {
         val bitmap = FrameConverter.imageProxyToBitmap(imageProxy)
         if (bitmap == null) {
             Log.w(TAG, "主体/人脸检测跳过：帧转 bitmap 失败")
-            return FrameAnalysisResult(null, emptyList(), null, 0, 0, null)
+            return FrameAnalysisResult(null, emptyList(), null, 0, 0, null, emptyList())
         }
         return try {
             // 主体检测（M2）：模型不可用或掩码无主体时返回 null
@@ -1234,6 +1255,9 @@ class MainActivity : AppCompatActivity() {
 
             // 人脸检测（M3-01）：模型不可用或无人脸时返回空列表
             val faces = faceDetector?.detect(bitmap) ?: emptyList()
+
+            // 人体姿态检测（M8-03）：模型不可用或无人时返回空列表
+            val persons = poseDetector?.detect(bitmap) ?: emptyList()
 
             // 光线诊断的灰度：只有检测到人脸才转（省一次全图转换）
             val gray = if (faces.isNotEmpty()) FrameConverter.bitmapToGray(bitmap) else null
@@ -1251,7 +1275,7 @@ class MainActivity : AppCompatActivity() {
                         "人脸=${faces.size}，主体=${if (subjectBox != null) "有" else "无"}，" +
                         "规则场景=${ruleScene.sceneType.displayName}"
             )
-            FrameAnalysisResult(subjectBox, faces, gray, bitmap.width, bitmap.height, ruleScene)
+            FrameAnalysisResult(subjectBox, faces, gray, bitmap.width, bitmap.height, ruleScene, persons)
         } finally {
             if (!bitmap.isRecycled) bitmap.recycle()
         }
@@ -1505,7 +1529,8 @@ class MainActivity : AppCompatActivity() {
         faces: List<FaceDetector.Face>,
         gray: IntArray?,
         grayWidth: Int,
-        grayHeight: Int
+        grayHeight: Int,
+        persons: List<PoseDetector.Person>
     ) {
         // ★ M5-05：自动拍摄倒计时期间把操作提示位让出去 —— 否则这一层每帧都会把
         //   tvGuide 改写成构图/光线建议，用户看不到倒计时，而且会疯狂闪烁。
@@ -1519,6 +1544,10 @@ class MainActivity : AppCompatActivity() {
         val face = faces.firstOrNull()
         val portraitAdvices = if (face != null) PortraitAdvisor.analyze(face) else emptyList()
 
+        // ②b 身体姿势建议（M8-03）：用首个人体（分数最高）
+        val person = persons.firstOrNull()
+        val poseAdvices = if (person != null) PoseAdvisor.analyze(person) else emptyList()
+
         // ③ 光线建议：用人脸框 + 灰度
         val lightingAdvices = if (face != null && gray != null && grayWidth > 0 && grayHeight > 0) {
             val box = GeometryRules.SubjectBox(face.box.left, face.box.top, face.box.right, face.box.bottom)
@@ -1526,7 +1555,7 @@ class MainActivity : AppCompatActivity() {
         } else emptyList()
 
         // ④ 合成 + 防抖 + 显示
-        val message = GuidanceAdvisor.compose(shift, portraitAdvices, lightingAdvices)
+        val message = GuidanceAdvisor.compose(shift, portraitAdvices, lightingAdvices, poseAdvices)
         val now = SystemClock.elapsedRealtime()
         val shown = GuidanceAdvisor.next(message.text, guideMessage, guideMessageSwitchAtMs, now)
         if (shown != guideMessage) {
@@ -2041,17 +2070,19 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (analyzerStopped) {
-            Log.d(TAG, "分析线程已停止，可安全释放三个检测器")
+            Log.d(TAG, "分析线程已停止，可安全释放四个检测器")
             sceneClassifier?.close()
             // 主体检测器（M2 集成）：与分析线程同样在「线程终止后」释放，避免竞态
             subjectDetector?.close()
             // 人脸检测器（M3-01）：与分析线程同样在「线程终止后」释放，避免竞态
             faceDetector?.close()
+            // 人体姿态检测器（M8-03）：同上
+            poseDetector?.close()
         } else {
             Log.w(
                 TAG,
                 "分析线程池在 ${EXECUTOR_SHUTDOWN_TIMEOUT_MS}ms 内未终止，" +
-                        "本次**跳过**三个检测器的释放（避免 use-after-free；进程退出时由系统回收）"
+                        "本次**跳过**四个检测器的释放（避免 use-after-free；进程退出时由系统回收）"
             )
         }
         // GPU 滤镜管线（M5-01）：停止渲染线程并释放 EGL/纹理等 GL 资源

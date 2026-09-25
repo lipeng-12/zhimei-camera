@@ -1,5 +1,7 @@
 package com.zhimei.camera.ai.guidance
 
+import com.zhimei.camera.ai.pose.PoseAdvisor
+
 /**
  * 指导文案合成器（M3-05）。
  *
@@ -98,6 +100,16 @@ object GuidanceAdvisor {
         LightingAdvisor.Advice.TOO_DARK -> "光线偏暗，建议补光"
     }
 
+    /**
+     * 身体姿势建议 → 中文（M8-03，BlazePose 路线）。
+     */
+    fun poseText(advice: PoseAdvisor.Advice): String = when (advice) {
+        PoseAdvisor.Advice.BODY_TILT_LEFT -> "身体往左歪了"
+        PoseAdvisor.Advice.BODY_TILT_RIGHT -> "身体往右歪了"
+        PoseAdvisor.Advice.BODY_TOO_SMALL -> "离近一点，人物太远"
+        PoseAdvisor.Advice.BODY_TOO_LARGE -> "离远一点，人物太近"
+    }
+
     // ===== 优先级 =====
 
     /** 构图（位移）优先级：最基础，最高 */
@@ -106,7 +118,10 @@ object GuidanceAdvisor {
     /** 光线优先级：其次 */
     const val PRIORITY_LIGHTING = 10
 
-    /** 姿势优先级：最后 */
+    /** 身体姿势优先级（M8-03）：身体歪/远近，比脸部微调更重要 */
+    const val PRIORITY_POSE = 15
+
+    /** 姿势（脸部）优先级：最后 */
     const val PRIORITY_PORTRAIT = 20
 
     /**
@@ -122,7 +137,8 @@ object GuidanceAdvisor {
     fun compose(
         shift: ShiftAdvisor.Shift?,
         portraitAdvices: List<PortraitAdvisor.Advice>,
-        lightingAdvices: List<LightingAdvisor.Advice>
+        lightingAdvices: List<LightingAdvisor.Advice>,
+        poseAdvices: List<PoseAdvisor.Advice> = emptyList()
     ): Message {
         var bestText: String? = null
         var bestPriority = Int.MAX_VALUE
@@ -142,7 +158,13 @@ object GuidanceAdvisor {
             bestText = lightingText(lightingAdvices.first())
         }
 
-        // 姿势（最低优先级）
+        // 身体姿势（M8-03）
+        if (poseAdvices.isNotEmpty() && PRIORITY_POSE < bestPriority) {
+            bestPriority = PRIORITY_POSE
+            bestText = poseText(poseAdvices.first())
+        }
+
+        // 脸部姿势（最低优先级）
         if (portraitAdvices.isNotEmpty() && PRIORITY_PORTRAIT < bestPriority) {
             bestPriority = PRIORITY_PORTRAIT
             bestText = portraitText(portraitAdvices.first())
