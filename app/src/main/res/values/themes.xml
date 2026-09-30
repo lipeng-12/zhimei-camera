@@ -46,6 +46,16 @@
         <item name="iconSize">24dp</item>
     </style>
 
+    <!-- 取景界面（相机主页）的图标按钮样式（2026-09-30 改版）：
+         ★ 必须单独定义 —— 上面那个样式的 backgroundTint 是 30% 白，
+           会**覆盖**按钮自己的背景色，所以光换 drawable 是没用的。
+           这里显式指定 40% 黑底衬，与 bg_icon_button_camera 保持一致。 -->
+    <style name="Widget.ZhimeiCamera.IconButtonCamera" parent="Widget.Material3.Button.IconButton">
+        <item name="backgroundTint">@color/scrim_40</item>
+        <item name="iconTint">@color/white</item>
+        <item name="iconSize">24dp</item>
+    </style>
+
     <!-- 文本样式 -->
     <style name="TextAppearance.ZhimeiCamera.Body" parent="TextAppearance.Material3.BodyMedium">
         <item name="android:textColor">@color/white</item>

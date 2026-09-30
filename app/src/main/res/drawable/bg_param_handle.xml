@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <!-- 参数面板「把手」（2026-09-30）：贴在屏幕右缘的小竖条，点一下展开/收起参数面板。
+         ★ 把参数面板从"常驻"改成"按需弹出"后，用它在收起状态下留一个入口 ——
+           比在顶部再加一个图标更好：顶部那排已经排到第 6 个按钮，再挤会溢出小屏。 -->
+    <solid android:color="@color/scrim_55" />
+    <corners
+        android:topLeftRadius="14dp"
+        android:bottomLeftRadius="14dp" />
+</shape>

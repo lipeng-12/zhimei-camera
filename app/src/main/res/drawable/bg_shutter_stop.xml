@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 快门按钮（录像中态）：外环 + 内部圆角方块 = 「点一下停止录制」，
+         这是所有相机的通用语汇（红点=待录、红方块=录制中）。 -->
+    <item>
+        <shape android:shape="oval">
+            <solid android:color="@android:color/transparent" />
+            <stroke
+                android:width="4dp"
+                android:color="@color/white" />
+        </shape>
+    </item>
+    <item
+        android:width="34dp"
+        android:height="34dp"
+        android:gravity="center">
+        <shape android:shape="rectangle">
+            <corners android:radius="6dp" />
+            <solid android:color="@color/white" />
+        </shape>
+    </item>
+</layer-list>

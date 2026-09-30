@@ -19,6 +19,34 @@
         app:layout_constraintEnd_toEndOf="parent"
         app:scaleType="fillCenter" />
 
+    <!-- 顶部/底部渐变压暗（2026-09-30）：主流相机的标配 —— 取景画面可能很亮，
+         纯白图标在亮背景上会看不清。两层渐隐黑遮罩让按钮区始终清晰。
+         ★ 声明顺序即绘制顺序：必须在构图叠加层（compositionOverlay）**之前**，
+           否则会把 AI 引导框与提示文字一起压暗。
+         ★ 两者都不可点击（未设 clickable），触摸事件会穿透给构图叠加层，
+           不影响「双指捏合变焦 / 点画面收面板」的手势。 -->
+    <View
+        android:id="@+id/topScrim"
+        android:layout_width="0dp"
+        android:layout_height="130dp"
+        android:background="@drawable/bg_scrim_top"
+        android:clickable="false"
+        android:focusable="false"
+        app:layout_constraintTop_toTopOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintEnd_toEndOf="parent" />
+
+    <View
+        android:id="@+id/bottomScrim"
+        android:layout_width="0dp"
+        android:layout_height="200dp"
+        android:background="@drawable/bg_scrim_bottom"
+        android:clickable="false"
+        android:focusable="false"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintEnd_toEndOf="parent" />
+
     <!-- 构图辅助线叠加层 -->
     <com.zhimei.camera.ui.CompositionOverlay
         android:id="@+id/compositionOverlay"
@@ -63,9 +91,9 @@
             android:layout_width="44dp"
             android:layout_height="44dp"
             android:src="@drawable/ic_filter"
-            android:background="@drawable/bg_icon_button"
+            android:background="@drawable/bg_icon_button_camera"
             android:contentDescription="@string/filter"
-            style="@style/Widget.ZhimeiCamera.IconButton" />
+            style="@style/Widget.ZhimeiCamera.IconButtonCamera" />
 
         <!-- 构图切换按钮 -->
         <ImageButton
@@ -73,9 +101,9 @@
             android:layout_width="44dp"
             android:layout_height="44dp"
             android:src="@drawable/ic_composition"
-            android:background="@drawable/bg_icon_button"
+            android:background="@drawable/bg_icon_button_camera"
             android:contentDescription="@string/composition_grid"
-            style="@style/Widget.ZhimeiCamera.IconButton"
+            style="@style/Widget.ZhimeiCamera.IconButtonCamera"
             android:layout_marginStart="6dp" />
 
         <!-- 定时器按钮 -->
@@ -84,9 +112,9 @@
             android:layout_width="44dp"
             android:layout_height="44dp"
             android:src="@drawable/ic_timer"
-            android:background="@drawable/bg_icon_button"
+            android:background="@drawable/bg_icon_button_camera"
             android:contentDescription="@string/timer_off"
-            style="@style/Widget.ZhimeiCamera.IconButton"
+            style="@style/Widget.ZhimeiCamera.IconButtonCamera"
             android:layout_marginStart="6dp" />
 
         <!-- 构图就绪自动拍摄开关（M5-05）：开启时图标全亮，关闭时半透明 -->
@@ -95,9 +123,9 @@
             android:layout_width="44dp"
             android:layout_height="44dp"
             android:src="@drawable/ic_auto_capture"
-            android:background="@drawable/bg_icon_button"
+            android:background="@drawable/bg_icon_button_camera"
             android:contentDescription="@string/auto_capture_off"
-            style="@style/Widget.ZhimeiCamera.IconButton"
+            style="@style/Widget.ZhimeiCamera.IconButtonCamera"
             android:layout_marginStart="6dp" />
 
         <!-- 一键轻修开关（M6-08）：开启时图标全亮，关闭时半透明 -->
@@ -106,9 +134,9 @@
             android:layout_width="44dp"
             android:layout_height="44dp"
             android:src="@drawable/ic_auto_enhance"
-            android:background="@drawable/bg_icon_button"
+            android:background="@drawable/bg_icon_button_camera"
             android:contentDescription="@string/auto_enhance_off"
-            style="@style/Widget.ZhimeiCamera.IconButton"
+            style="@style/Widget.ZhimeiCamera.IconButtonCamera"
             android:layout_marginStart="6dp" />
 
         <!-- 水印开关（M7-02）：点击开/关，长按自定义文字。间距用 4dp —— 顶部已排到第 6 个按钮，
@@ -118,9 +146,9 @@
             android:layout_width="44dp"
             android:layout_height="44dp"
             android:src="@drawable/ic_watermark"
-            android:background="@drawable/bg_icon_button"
+            android:background="@drawable/bg_icon_button_camera"
             android:contentDescription="@string/watermark_on"
-            style="@style/Widget.ZhimeiCamera.IconButton"
+            style="@style/Widget.ZhimeiCamera.IconButtonCamera"
             android:layout_marginStart="4dp" />
     </LinearLayout>
 
@@ -136,22 +164,41 @@
         app:layout_constraintStart_toStartOf="parent"
         tools:visibility="visible" />
 
-    <!-- 右侧参数调节面板 -->
+    <!-- 右侧参数调节面板（2026-09-30 改版：常驻 → 按需弹出）
+         ★ 原先是常驻的，占掉画面右侧一整条，取景时很碍眼。
+           现在默认隐藏，由屏幕右缘的「把手」（btnParamsHandle）点开/收起。
+         ★ 样式也一并升级为贴边圆角卡片，与画面分层清晰。 -->
     <ScrollView
         android:id="@+id/paramsPanel"
         android:layout_width="wrap_content"
-        android:layout_height="0dp"
-        android:padding="4dp"
-        android:layout_marginEnd="4dp"
+        android:layout_height="wrap_content"
+        android:background="@drawable/bg_param_panel"
+        android:paddingStart="12dp"
+        android:paddingTop="12dp"
+        android:paddingEnd="14dp"
+        android:paddingBottom="12dp"
+        android:visibility="gone"
+        app:layout_constrainedHeight="true"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintTop_toBottomOf="@id/topBar"
-        app:layout_constraintBottom_toTopOf="@id/bottomBar">
+        app:layout_constraintBottom_toTopOf="@id/bottomBar"
+        tools:visibility="gone">
 
         <LinearLayout
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:orientation="vertical"
             android:gravity="center_horizontal">
+
+            <!-- 面板标题：让"这块是调参数的"一眼可读（原先只有一排没头没尾的滑杆） -->
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="4dp"
+                android:text="@string/params_title"
+                android:textColor="@color/white"
+                android:textSize="12sp"
+                android:textStyle="bold" />
 
             <!-- 曝光补偿 -->
             <TextView
@@ -162,7 +209,7 @@
                 android:textSize="11sp" />
             <com.google.android.material.slider.Slider
                 android:id="@+id/sliderExposure"
-                android:layout_width="110dp"
+                android:layout_width="118dp"
                 android:layout_height="wrap_content"
                 android:valueFrom="-2"
                 android:valueTo="2"
@@ -177,12 +224,13 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
                 android:text="@string/saturation"
                 android:textColor="@color/white_70"
                 android:textSize="11sp" />
             <com.google.android.material.slider.Slider
                 android:id="@+id/sliderSaturation"
-                android:layout_width="110dp"
+                android:layout_width="118dp"
                 android:layout_height="wrap_content"
                 android:valueFrom="-20"
                 android:valueTo="20"
@@ -197,12 +245,13 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
                 android:text="@string/contrast"
                 android:textColor="@color/white_70"
                 android:textSize="11sp" />
             <com.google.android.material.slider.Slider
                 android:id="@+id/sliderContrast"
-                android:layout_width="110dp"
+                android:layout_width="118dp"
                 android:layout_height="wrap_content"
                 android:valueFrom="-20"
                 android:valueTo="20"
@@ -217,12 +266,13 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
                 android:text="@string/sharpness"
                 android:textColor="@color/white_70"
                 android:textSize="11sp" />
             <com.google.android.material.slider.Slider
                 android:id="@+id/sliderSharpness"
-                android:layout_width="110dp"
+                android:layout_width="118dp"
                 android:layout_height="wrap_content"
                 android:valueFrom="-20"
                 android:valueTo="20"
@@ -238,14 +288,31 @@
                 android:id="@+id/btnWhiteBalance"
                 android:layout_width="wrap_content"
                 android:layout_height="36dp"
+                android:layout_marginTop="8dp"
                 android:text="@string/param_awb_short"
                 android:textSize="11sp"
                 android:textColor="@color/white"
                 app:backgroundTint="@color/white_30"
-                app:cornerRadius="12dp"
-                android:layout_marginTop="4dp" />
+                app:cornerRadius="12dp" />
         </LinearLayout>
     </ScrollView>
+
+    <!-- 参数面板把手（2026-09-30）：贴屏幕右缘的小竖条，点击展开/收起参数面板。
+         ★ 约束到 paramsPanel 的左侧：面板 GONE 时会被 ConstraintLayout 折叠到
+           自己的约束位置（即右缘），把手自然贴边；面板展开时把手自动左移让位。
+         ★ 垂直方向锚定「顶部栏～底部栏」这段空白区的中点，
+           与参数面板（同为该段内居中）自然对齐。 -->
+    <ImageButton
+        android:id="@+id/btnParamsHandle"
+        android:layout_width="30dp"
+        android:layout_height="92dp"
+        android:background="@drawable/bg_param_handle"
+        android:contentDescription="@string/params_toggle"
+        android:scaleType="centerInside"
+        android:src="@drawable/ic_tune"
+        app:layout_constraintBottom_toTopOf="@id/bottomBar"
+        app:layout_constraintEnd_toStartOf="@id/paramsPanel"
+        app:layout_constraintTop_toBottomOf="@id/topBar" />
 
     <!-- 变焦倍数显示（M4-05，2026-09-25）：双指捏合缩放时实时更新；点击可复位到 1x。
          位置对齐系统相机 —— 贴在底部控制栏正上方、水平居中。 -->
@@ -287,25 +354,28 @@
             android:layout_width="48dp"
             android:layout_height="48dp"
             android:src="@drawable/ic_gallery"
-            android:background="@drawable/bg_icon_button"
+            android:background="@drawable/bg_icon_button_camera"
             android:contentDescription="@string/cd_gallery"
-            style="@style/Widget.ZhimeiCamera.IconButton" />
+            style="@style/Widget.ZhimeiCamera.IconButtonCamera" />
 
         <View
             android:layout_width="0dp"
             android:layout_height="0dp"
             android:layout_weight="1" />
 
-        <!-- 拍照按钮 -->
-        <com.google.android.material.floatingactionbutton.FloatingActionButton
+        <!-- 拍照按钮（2026-09-30 改版）：由「白底相机图标（FAB）」改成
+             主流相机的经典快门造型 —— 白环 + 白色实心内圆（bg_shutter），
+             录像待录变红、录制中内圆变圆角方块（bg_shutter_stop，见 updateModeUi）。
+             ★ 从 FloatingActionButton 换成 ImageButton：FAB 会强制使用自己的
+               MaterialShapeDrawable 背景，自定义 layer-list 背景会被忽略。 -->
+        <ImageButton
             android:id="@+id/btnCapture"
-            android:layout_width="72dp"
-            android:layout_height="72dp"
-            android:src="@drawable/ic_camera"
+            android:layout_width="76dp"
+            android:layout_height="76dp"
+            android:background="@drawable/bg_shutter"
             android:contentDescription="@string/take_photo"
-            app:backgroundTint="@color/white"
-            app:fabSize="normal"
-            app:shapeAppearanceOverlay="@style/Widget.ZhimeiCamera.FabShape" />
+            android:scaleType="centerInside"
+            app:backgroundTint="@color/white" />
 
         <View
             android:layout_width="0dp"
@@ -318,34 +388,56 @@
             android:layout_width="48dp"
             android:layout_height="48dp"
             android:src="@drawable/ic_switch_camera"
-            android:background="@drawable/bg_icon_button"
+            android:background="@drawable/bg_icon_button_camera"
             android:contentDescription="@string/switch_camera"
-            style="@style/Widget.ZhimeiCamera.IconButton" />
+            style="@style/Widget.ZhimeiCamera.IconButtonCamera" />
     </LinearLayout>
 
-    <!-- 模式切换栏（M8-01）：移到快门下方居中 —— 对齐系统相机「拍照/录像」的位置，
-         使底栏三个主按钮左右对称（原先模式下挤在右侧，左 1 右 2 不平衡）。 -->
+    <!-- 模式切换栏（M8-01；2026-09-30 改版）：由「单个圆形图标按钮」改成
+         主流相机的**文字标签**「拍照 / 录像」（选中项白色加粗，未选中 70% 白）。
+         文字比图标更不容易误解（原图标语义是"点它会切到什么"，容易看反）。 -->
     <LinearLayout
         android:id="@+id/modeBar"
         android:layout_width="0dp"
         android:layout_height="wrap_content"
         android:orientation="horizontal"
         android:gravity="center"
-        android:paddingTop="4dp"
+        android:paddingTop="8dp"
         android:paddingBottom="14dp"
         app:layout_constraintBottom_toBottomOf="parent"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintEnd_toEndOf="parent">
 
-        <!-- 拍照 / 录像 模式切换：图标随当前模式变化，录制中禁用 -->
-        <ImageButton
-            android:id="@+id/btnMode"
-            android:layout_width="48dp"
-            android:layout_height="48dp"
-            android:src="@drawable/ic_video"
-            android:background="@drawable/bg_icon_button"
-            android:contentDescription="@string/mode_video"
-            style="@style/Widget.ZhimeiCamera.IconButton" />
+        <TextView
+            android:id="@+id/btnModePhoto"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:clickable="true"
+            android:focusable="true"
+            android:paddingStart="18dp"
+            android:paddingTop="4dp"
+            android:paddingEnd="18dp"
+            android:paddingBottom="4dp"
+            android:text="@string/mode_tab_photo"
+            android:textColor="@color/white"
+            android:textSize="14sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/btnModeVideo"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:clickable="true"
+            android:focusable="true"
+            android:paddingStart="18dp"
+            android:paddingTop="4dp"
+            android:paddingEnd="18dp"
+            android:paddingBottom="4dp"
+            android:text="@string/mode_tab_video"
+            android:textColor="@color/white_70"
+            android:textSize="14sp" />
     </LinearLayout>
 
     <!-- 录像中指示（M8-01）：红点 + 时长。放顶部栏下方居中，不与底部提示行、倒计时重叠 -->
@@ -403,7 +495,7 @@
         android:layout_height="wrap_content"
         android:orientation="vertical"
         android:padding="8dp"
-        android:background="@color/white_30"
+        android:background="@drawable/bg_filter_panel"
         android:visibility="gone"
         app:layout_constraintBottom_toTopOf="@id/bottomBar"
         app:layout_constraintStart_toStartOf="parent"

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="oval">
+    <!-- 相机取景界面的圆形图标底衬（2026-09-30 改版）：
+         由「白色半透明」改为「黑色半透明」——
+         白色圆片在明亮画面里像贴纸、且一堆白圆显得杂乱；
+         黑色半透明是主流相机的做法（亮画面上可读，暗画面上自然隐形）。
+         ★ 仅供相机主页（activity_main.xml）使用；编辑页继续用 bg_icon_button，
+           那张页面的按钮压在黑色底上，白色底衬更清楚。 -->
+    <solid android:color="@color/scrim_40" />
+</shape>

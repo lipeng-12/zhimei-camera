@@ -667,9 +667,16 @@ class MainActivity : AppCompatActivity() {
         // ★ 水平校正条（2026-09-30）：重力传感器 → 构图层画水平线
         setupLevelIndicator()
 
-        // 模式切换（M8-01）：拍照 ⇄ 录像。切换会重新绑定相机，几百毫秒，期间按钮禁用
-        binding.btnMode.setOnClickListener {
-            switchCameraMode()
+        // 模式切换（M8-01；2026-09-30 改版为「拍照 / 录像」文字标签）：
+        // 点哪个标签就切到哪个模式；已在目标模式则不做任何事（避免无谓的重绑相机）
+        binding.btnModePhoto.setOnClickListener { switchCameraMode(toVideo = false) }
+        binding.btnModeVideo.setOnClickListener { switchCameraMode(toVideo = true) }
+
+        // ★ 参数面板（2026-09-30 改版）：由「常驻」改为「点击右缘把手弹出/收起」
+        binding.btnParamsHandle.setOnClickListener {
+            val show = binding.paramsPanel.visibility != View.VISIBLE
+            binding.paramsPanel.visibility = if (show) View.VISIBLE else View.GONE
+            Log.d(TAG, "参数面板${if (show) "展开" else "收起"}")
         }
 
         // 切换摄像头
@@ -2164,15 +2171,21 @@ class MainActivity : AppCompatActivity() {
      *
      * ★ 录制中直接拒绝：重绑会打断录制（CameraX 报「源失效」），用户会白录一段。
      */
-    private fun switchCameraMode() {
+    private fun switchCameraMode(toVideo: Boolean = !isVideoMode) {
+        // ★ 已在目标模式：直接返回。文字标签是"点哪个进哪个"，
+        //   重复点当前模式不该再重绑一次相机（那会有几百毫秒的可见停顿）
+        if (toVideo == isVideoMode) {
+            Log.d(TAG, "模式切换被忽略：已处于${if (toVideo) "录像" else "拍照"}模式")
+            return
+        }
         if (isRecording) {
             Log.d(TAG, "模式切换被忽略：正在录制")
             return
         }
-        val target = if (isVideoMode) {
-            CameraController.CameraMode.PHOTO
-        } else {
+        val target = if (toVideo) {
             CameraController.CameraMode.VIDEO
+        } else {
+            CameraController.CameraMode.PHOTO
         }
         Log.i(TAG, "切换相机模式 → ${target.desc}")
 
@@ -2204,7 +2217,8 @@ class MainActivity : AppCompatActivity() {
 
     /** 模式切换进行中：暂时关掉会触发重绑的入口，并给出提示（重绑有可见停顿）。 */
     private fun setModeSwitchBusy(busy: Boolean) {
-        binding.btnMode.isEnabled = !busy
+        binding.btnModePhoto.isEnabled = !busy
+        binding.btnModeVideo.isEnabled = !busy
         binding.btnCapture.isEnabled = !busy
         binding.btnSwitchCamera.isEnabled = !busy
         if (busy) {
@@ -2222,18 +2236,24 @@ class MainActivity : AppCompatActivity() {
     private fun updateModeUi() {
         val video = isVideoMode
 
-        // 模式按钮的图标表示「点它会切到什么」：拍照模式下显示摄像机（点了进录像）
-        binding.btnMode.setImageResource(if (video) R.drawable.ic_camera else R.drawable.ic_video)
-        binding.btnMode.contentDescription =
-            getString(if (video) R.string.mode_photo else R.string.mode_video)
+        // 模式标签高亮：当前模式白色加粗，另一个 70% 白（2026-09-30 改版）
+        binding.btnModePhoto.setTextColor(
+            ContextCompat.getColor(this, if (video) R.color.white_70 else R.color.white)
+        )
+        binding.btnModePhoto.setTypeface(null, if (video) android.graphics.Typeface.NORMAL else android.graphics.Typeface.BOLD)
+        binding.btnModeVideo.setTextColor(
+            ContextCompat.getColor(this, if (video) R.color.white else R.color.white_70)
+        )
+        binding.btnModeVideo.setTypeface(null, if (video) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
 
-        // 快门外观：拍照 = 白底相机图标；录像待录 = 红底圆点；录制中 = 红底方块
-        binding.btnCapture.setImageResource(
-            when {
-                !video -> R.drawable.ic_camera
-                isRecording -> R.drawable.ic_stop
-                else -> R.drawable.ic_record
-            }
+        // 快门外观（2026-09-30 改版）：造型由背景 drawable 决定，不再切换图标
+        //   拍照      = 白环 + 白实心圆（bg_shutter）
+        //   录像待录  = 同上但整体变红（backgroundTint）
+        //   录制中    = 红环 + 红圆角方块（bg_shutter_stop）
+        // ★ 原先靠 setImageResource 换 ic_camera / ic_record / ic_stop 三个图标，
+        //   圆形按钮里塞个小图标在真机上很小很难认；经典快门造型一眼就懂。
+        binding.btnCapture.setBackgroundResource(
+            if (video && isRecording) R.drawable.bg_shutter_stop else R.drawable.bg_shutter
         )
         binding.btnCapture.backgroundTintList = ColorStateList.valueOf(
             ContextCompat.getColor(this, if (video) R.color.error else R.color.white)
@@ -2261,6 +2281,9 @@ class MainActivity : AppCompatActivity() {
         // ★ 2026-09-25：改用 setVisible（只停绘制、不改 View 可见性）—— 构图层承担着
         //   「双指捏合变焦 / 点画面收面板」的手势接收，置 GONE 会让录像模式下手势整体失效。
         binding.compositionOverlay.setVisible(!video)
+        // ★ 参数面板（2026-09-30 改版）：录像模式下参数调节无意义（那些参数挂在
+        //   ImageCapture 上），连把手一起藏掉，避免点开一个空壳面板。
+        binding.btnParamsHandle.visibility = if (video) View.GONE else View.VISIBLE
         if (video) {
             binding.paramsPanel.visibility = View.GONE
             binding.beautyDialog.visibility = View.GONE
@@ -2300,7 +2323,8 @@ class MainActivity : AppCompatActivity() {
         Log.i(TAG, if (recording) "录制状态：进行中（已禁用其它入口）" else "录制状态：已结束")
 
         val others = listOf(
-            binding.btnMode, binding.btnSwitchCamera, binding.btnGallery,
+            binding.btnModePhoto, binding.btnModeVideo,
+            binding.btnSwitchCamera, binding.btnGallery,
             binding.btnFilter, binding.btnComposition, binding.btnTimer,
             binding.btnAutoCapture, binding.btnAutoEnhance, binding.btnWatermark
         )

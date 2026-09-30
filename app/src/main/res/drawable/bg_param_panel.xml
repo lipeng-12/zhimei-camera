@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <!-- 参数面板卡片底衬（2026-09-30）：贴屏幕右缘的深色半透明卡片，
+         左侧两角圆润、右侧贴边直角 —— 与画面分层清晰，
+         又不至于像原来那样「一整块浮在画面上」看不清边界。 -->
+    <solid android:color="@color/scrim_85" />
+    <corners
+        android:topLeftRadius="18dp"
+        android:bottomLeftRadius="18dp" />
+</shape>

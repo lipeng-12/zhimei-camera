@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <!-- 顶部渐变压暗（2026-09-30）：主流相机都有 ——
+         取景画面可能很亮（天空、白墙），纯白图标会看不清；
+         加一层自上而下渐隐的黑色遮罩，图标区立刻清晰，又不挡住画面主体。
+         ★ 层级：画在预览之上、构图叠加层之下（见 activity_main.xml 顺序），
+           这样 AI 引导框/提示文字不会被压暗。 -->
+    <gradient
+        android:angle="270"
+        android:startColor="@color/scrim_55"
+        android:endColor="@android:color/transparent"
+        android:type="linear" />
+</shape>

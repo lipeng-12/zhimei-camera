@@ -159,6 +159,12 @@
     <!-- 录像（M8-01） -->
     <string name="mode_photo">切换到拍照</string>
     <string name="mode_video">切换到录像</string>
+    <!-- 模式标签（2026-09-30）：底部「拍照 / 录像」文字按钮的短标签 -->
+    <string name="mode_tab_photo">拍照</string>
+    <string name="mode_tab_video">录像</string>
+    <!-- 参数面板（2026-09-30）：改版后加了标题与贴边把手 -->
+    <string name="params_title">参数</string>
+    <string name="params_toggle">参数调节面板</string>
     <string name="video_time_placeholder">00:00</string>
     <string name="take_video">开始录像</string>
     <string name="stop_video">停止录像</string>

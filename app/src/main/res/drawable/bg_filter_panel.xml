@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <!-- 调色盘面板底衬（2026-09-30 改版）：由「30% 白」改为「深色半透明 + 顶部圆角」。
+         ★ 与参数面板、把手统一为同一套深色玻璃质感，避免浅色横带把画面切一刀。 -->
+    <solid android:color="@color/scrim_55" />
+    <corners
+        android:topLeftRadius="18dp"
+        android:topRightRadius="18dp" />
+</shape>
