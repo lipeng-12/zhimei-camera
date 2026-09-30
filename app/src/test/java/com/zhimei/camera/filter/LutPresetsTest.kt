@@ -25,14 +25,14 @@ class LutPresetsTest {
 
     @Test
     fun `展开图尺寸为 512 乘 512`() {
-        val lut = LutPresets.generate(FilterType.HEIBAI)
+        val lut = LutPresets.generate(FilterType.LEICA_BW)
         assertEquals(LutSampler.IMAGE_SIZE * LutSampler.IMAGE_SIZE, lut.size)
         assertEquals(512, LutSampler.IMAGE_SIZE)
     }
 
     @Test
     fun `非默认级数时尺寸随之变化`() {
-        val lut = LutPresets.generate(FilterType.HEIBAI, lutSize = 32)
+        val lut = LutPresets.generate(FilterType.LEICA_BW, lutSize = 32)
         // 8 瓦片 × 32 = 256
         assertEquals(256 * 256, lut.size)
     }
@@ -78,20 +78,20 @@ class LutPresetsTest {
     @Test
     fun `暖调预设令中性灰偏红`() {
         // 中性灰输入
-        val out = sampleWith(FilterType.NUANYANG, 0.5f, 0.5f, 0.5f)
+        val out = sampleWith(FilterType.ORANGE_FILM, 0.5f, 0.5f, 0.5f)
         assertTrue("暖调应 R>B，实际 R=${out[0]} B=${out[2]}", out[0] > out[2] + 0.03f)
     }
 
     @Test
-    fun `青蓝预设令暗部偏蓝`() {
-        // 暗色输入：阴影抬升(蓝)应体现出来
-        val out = sampleWith(FilterType.GANGFENG, 0.15f, 0.15f, 0.15f)
+    fun `冷白青调令暗部偏蓝`() {
+        // 冷白青调：冷调滤镜，暗部抬蓝 → B 应高于 R
+        val out = sampleWith(FilterType.COOL_CYAN, 0.15f, 0.15f, 0.15f)
         assertTrue("暗部应 B>R，实际 R=${out[0]} B=${out[2]}", out[2] > out[0] + 0.02f)
     }
 
     @Test
     fun `黑白预设输出三通道相等`() {
-        val out = sampleWith(FilterType.HEIBAI, 0.8f, 0.3f, 0.5f)
+        val out = sampleWith(FilterType.LEICA_BW, 0.8f, 0.3f, 0.5f)
         assertEquals(out[0], out[1], 1e-3f)
         assertEquals(out[1], out[2], 1e-3f)
     }
@@ -99,17 +99,17 @@ class LutPresetsTest {
     @Test
     fun `黑白预设提高对比`() {
         // 亮部更亮、暗部更暗
-        val bright = sampleWith(FilterType.HEIBAI, 0.8f, 0.8f, 0.8f)
-        val dark = sampleWith(FilterType.HEIBAI, 0.2f, 0.2f, 0.2f)
+        val bright = sampleWith(FilterType.LEICA_BW, 0.8f, 0.8f, 0.8f)
+        val dark = sampleWith(FilterType.LEICA_BW, 0.2f, 0.2f, 0.2f)
         assertTrue("亮部应 >0.8，实际 ${bright[0]}", bright[0] > 0.8f)
         assertTrue("暗部应 <0.2，实际 ${dark[0]}", dark[0] < 0.2f)
     }
 
     @Test
-    fun `日系预设低饱和且提亮`() {
-        val out = sampleWith(FilterType.RIXI, 0.5f, 0.5f, 0.5f)
-        // gamma 0.90 提亮 → 中灰输出应高于输入
-        assertTrue("日系应提亮，实际 ${out[1]}", out[1] > 0.5f)
+    fun `单色柔和提亮中间调`() {
+        // 单色柔和：gamma 0.95（<1）→ 中间调提亮（暗光人像讨喜）
+        val out = sampleWith(FilterType.MONO_SOFT, 0.5f, 0.5f, 0.5f)
+        assertTrue("应提亮，实际 ${out[1]}", out[1] > 0.5f)
     }
 
     // ===== 风格区分度（验收点：差异肉眼可辨）=====
@@ -127,12 +127,12 @@ class LutPresetsTest {
     }
 
     @Test
-    fun `相邻风格之间也有可辨差异`() {
-        // 柯达(暖) vs 富士(青绿)：暖调 R>B，富士 B 相对更高
-        val kodak = sampleWith(FilterType.SHIGUANG, 0.5f, 0.5f, 0.5f)
-        val fuji = sampleWith(FilterType.QINGXIN, 0.5f, 0.5f, 0.5f)
-        assertTrue("柯达应比富士更暖（R-B 更大）",
-            (kodak[0] - kodak[2]) > (fuji[0] - fuji[2]))
+    fun `暖调与冷调风格差异可辨`() {
+        // 橘调胶片（暖）vs 冷白青调（冷）：暖调的 R-B 应明显大于冷调
+        val warm = sampleWith(FilterType.ORANGE_FILM, 0.5f, 0.5f, 0.5f)
+        val cool = sampleWith(FilterType.COOL_CYAN, 0.5f, 0.5f, 0.5f)
+        assertTrue("暖调应比冷调更暖（R-B 更大）",
+            (warm[0] - warm[2]) > (cool[0] - cool[2]))
     }
 
     // ===== 数值安全 =====
@@ -160,7 +160,7 @@ class LutPresetsTest {
 
     @Test
     fun `越界输入被安全截断`() {
-        val lut = LutPresets.generate(FilterType.NUANYANG)
+        val lut = LutPresets.generate(FilterType.ORANGE_FILM)
         val o = LutSampler.sample(lut, size, -0.5f, 1.8f, 0.5f)
         for (ch in o) assertTrue(ch in 0f..1f)
     }
@@ -175,9 +175,9 @@ class LutPresetsTest {
     @Test
     fun `缓存返回同一实例且内容正确`() {
         LutPresets.clearCache()
-        val first = LutPresets.get(FilterType.HEIBAI)
+        val first = LutPresets.get(FilterType.LEICA_BW)
         assertNotNull(first)
-        val second = LutPresets.get(FilterType.HEIBAI)
+        val second = LutPresets.get(FilterType.LEICA_BW)
         assertTrue("应命中缓存（同一实例）", first === second)
         LutPresets.clearCache()
     }

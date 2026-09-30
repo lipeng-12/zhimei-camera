@@ -68,16 +68,16 @@ class EditAdjustmentsTest {
 
     @Test
     fun `滤镜强度_夹到0到1`() {
-        assertEquals(1f, EditFilter(FilterProcessor.FilterType.RIXI, 5f).clamped().intensity, 1e-6f)
-        assertEquals(0f, EditFilter(FilterProcessor.FilterType.RIXI, -3f).clamped().intensity, 1e-6f)
+        assertEquals(1f, EditFilter(FilterProcessor.FilterType.LEICA_NATURAL, 5f).clamped().intensity, 1e-6f)
+        assertEquals(0f, EditFilter(FilterProcessor.FilterType.LEICA_NATURAL, -3f).clamped().intensity, 1e-6f)
     }
 
     @Test
     fun `滤镜为原图时等同不处理`() {
         assertTrue(EditFilter(FilterProcessor.FilterType.NONE, 1f).isDefault)
         // 强度 0 时即便选了风格也等于不处理（与拍照链路口径一致）
-        assertTrue(EditFilter(FilterProcessor.FilterType.GANGFENG, 0f).isDefault)
-        assertFalse(EditFilter(FilterProcessor.FilterType.GANGFENG, 0.5f).isDefault)
+        assertTrue(EditFilter(FilterProcessor.FilterType.LEICA_CLASSIC, 0f).isDefault)
+        assertFalse(EditFilter(FilterProcessor.FilterType.LEICA_CLASSIC, 0.5f).isDefault)
     }
 
     // ===================== 执行计划 =====================
@@ -117,7 +117,7 @@ class EditAdjustmentsTest {
         // 只做矩阵会让风格"半生不熟"，只做 LUT 会丢掉矩阵带来的基调 —— 两处渲染都得成对做
         assertEquals(
             listOf(EditStep.FILTER_MATRIX, EditStep.FILTER_LUT),
-            EditPlan.of(EditAdjustments(), EditFilter(FilterProcessor.FilterType.JIAOPIAN, 1f))
+            EditPlan.of(EditAdjustments(), EditFilter(FilterProcessor.FilterType.ORANGE_FILM, 1f))
         )
     }
 
@@ -125,7 +125,7 @@ class EditAdjustmentsTest {
     fun `滤镜强度为0_完全不出现在计划里`() {
         assertEquals(
             emptyList<EditStep>(),
-            EditPlan.of(EditAdjustments(), EditFilter(FilterProcessor.FilterType.HEIBAI, 0f))
+            EditPlan.of(EditAdjustments(), EditFilter(FilterProcessor.FilterType.LEICA_BW, 0f))
         )
     }
 
@@ -135,7 +135,7 @@ class EditAdjustmentsTest {
             listOf(EditStep.TONE, EditStep.SHARPEN, EditStep.FILTER_MATRIX, EditStep.FILTER_LUT),
             EditPlan.of(
                 EditAdjustments(brightness = 5, contrast = 5, saturation = -5, sharpness = 5),
-                EditFilter(FilterProcessor.FilterType.NUANYANG, 0.7f)
+                EditFilter(FilterProcessor.FilterType.ORANGE_FILM, 0.7f)
             )
         )
     }
@@ -151,7 +151,7 @@ class EditAdjustmentsTest {
                         orders.add(
                             EditPlan.of(
                                 EditAdjustments(brightness = b, saturation = s, sharpness = sharp),
-                                EditFilter(FilterProcessor.FilterType.RIXI, f)
+                                EditFilter(FilterProcessor.FilterType.LEICA_NATURAL, f)
                             )
                         )
                     }
@@ -170,7 +170,7 @@ class EditAdjustmentsTest {
     @Test
     fun `计划是纯函数_同输入同输出`() {
         val adj = EditAdjustments(brightness = 4, sharpness = 6)
-        val filter = EditFilter(FilterProcessor.FilterType.SHIGUANG, 0.4f)
+        val filter = EditFilter(FilterProcessor.FilterType.LEICA_CLASSIC, 0.4f)
         assertEquals(EditPlan.of(adj, filter), EditPlan.of(adj, filter))
     }
 

@@ -45,75 +45,77 @@ object FilterMatrices {
     fun matrixFor(type: FilterType): FloatArray = when (type) {
         FilterType.NONE -> IDENTITY
 
-        // 繁华如梦：暖金色调，饱和度略降，高光偏暖
-        FilterType.FANHUA -> floatArrayOf(
-            1.1f, 0.1f, 0.0f, 0f, 15f,
-            0.0f, 1.0f, 0.0f, 0f, 8f,
-            0.0f, 0.0f, 0.85f, 0f, 0f,
+        // ===== 徕卡/小米风格（2026-09-30 替换）=====
+
+        // 徕卡生动：色彩自然通透（饱和 1.10 + 轻微提亮）—— 日常、美食、晴天
+        FilterType.LEICA_VIBRANT -> floatArrayOf(
+            1.0701f, -0.0587f, -0.0114f, 0f, 4f,
+            -0.0299f, 1.0413f, -0.0114f, 0f, 4f,
+            -0.0299f, -0.0587f, 1.0886f, 0f, 4f,
             0f, 0f, 0f, 1f, 0f
         )
 
-        // 拾光：复古胶片感，低对比度，偏青绿
-        FilterType.SHIGUANG -> floatArrayOf(
-            0.9f, 0.1f, 0.0f, 0f, 10f,
-            0.05f, 0.95f, 0.05f, 0f, 5f,
-            0.0f, 0.1f, 0.85f, 0f, 15f,
+        // 徕卡经典：色调沉稳、层次柔和（饱和 0.92 + 略压暗）—— 城市、人文、阴天
+        FilterType.LEICA_CLASSIC -> floatArrayOf(
+            0.92f, 0.05f, 0.01f, 0f, -2f,
+            0.03f, 0.94f, 0.01f, 0f, -2f,
+            0.03f, 0.05f, 0.90f, 0f, -2f,
             0f, 0f, 0f, 1f, 0f
         )
 
-        // 胶片：经典胶片色调，偏暖黄，暗部偏绿
-        FilterType.JIAOPIAN -> floatArrayOf(
-            1.05f, 0.15f, 0.0f, 0f, 8f,
-            0.0f, 1.0f, 0.05f, 0f, 4f,
-            0.0f, 0.05f, 0.85f, 0f, 10f,
+        // 徕卡黑白双摄：高反差黑白（灰阶 + 对比 1.35）—— 建筑、街头光影
+        FilterType.LEICA_BW -> floatArrayOf(
+            0.4037f, 0.7925f, 0.1539f, 0f, -44.8f,
+            0.4037f, 0.7925f, 0.1539f, 0f, -44.8f,
+            0.4037f, 0.7925f, 0.1539f, 0f, -44.8f,
             0f, 0f, 0f, 1f, 0f
         )
 
-        // 黑白：经典黑白，保留层次感
-        FilterType.HEIBAI -> floatArrayOf(
-            0.3f, 0.59f, 0.11f, 0f, 0f,
-            0.3f, 0.59f, 0.11f, 0f, 0f,
-            0.3f, 0.59f, 0.11f, 0f, 0f,
+        // 单色柔和：低对比黑白 + 抬亮（对比 0.75 + 提亮）—— 室内人像、暗光
+        FilterType.MONO_SOFT -> floatArrayOf(
+            0.2243f, 0.4403f, 0.0855f, 0f, 50f,
+            0.2243f, 0.4403f, 0.0855f, 0f, 50f,
+            0.2243f, 0.4403f, 0.0855f, 0f, 50f,
             0f, 0f, 0f, 1f, 0f
         )
 
-        // 日系：低饱和、偏青蓝、高亮度、柔和
-        FilterType.RIXI -> floatArrayOf(
-            0.85f, 0.05f, 0.05f, 0f, 15f,
-            0.0f, 0.9f, 0.05f, 0f, 10f,
-            0.05f, 0.1f, 0.95f, 0f, 20f,
+        // 单色硬朗：高对比黑白 + 压暗（对比 1.6）—— 建筑、夜景
+        FilterType.MONO_HARD -> floatArrayOf(
+            0.4784f, 0.9392f, 0.1824f, 0f, -88.8f,
+            0.4784f, 0.9392f, 0.1824f, 0f, -88.8f,
+            0.4784f, 0.9392f, 0.1824f, 0f, -88.8f,
             0f, 0f, 0f, 1f, 0f
         )
 
-        // 港风：高对比度、偏青绿暗部、暖色高光
-        FilterType.GANGFENG -> floatArrayOf(
-            1.15f, 0.05f, 0.0f, 0f, 5f,
-            0.0f, 1.05f, 0.05f, 0f, 3f,
-            0.0f, 0.1f, 0.9f, 0f, 8f,
+        // 徕卡自然：真实还原（接近单位矩阵，仅极轻微提亮）—— 记录类拍摄
+        FilterType.LEICA_NATURAL -> floatArrayOf(
+            1.02f, 0f, 0f, 0f, 1f,
+            0f, 1.02f, 0f, 0f, 1f,
+            0f, 0f, 1.02f, 0f, 1f,
             0f, 0f, 0f, 1f, 0f
         )
 
-        // 清新：高亮度、低对比、偏绿蓝
-        FilterType.QINGXIN -> floatArrayOf(
-            0.95f, 0.05f, 0.0f, 0f, 12f,
-            0.0f, 1.05f, 0.05f, 0f, 10f,
-            0.0f, 0.05f, 0.95f, 0f, 15f,
+        // 徕卡鲜艳：色彩浓郁（饱和 1.35）—— 风光、蓝天
+        FilterType.LEICA_VIVID -> floatArrayOf(
+            1.2453f, -0.2055f, -0.0399f, 0f, 0f,
+            -0.1047f, 1.1445f, -0.0399f, 0f, 0f,
+            -0.1047f, -0.2055f, 1.3101f, 0f, 0f,
             0f, 0f, 0f, 1f, 0f
         )
 
-        // 暖阳：暖色调、高亮度、偏橙黄
-        FilterType.NUANYANG -> floatArrayOf(
-            1.15f, 0.1f, 0.0f, 0f, 12f,
-            0.05f, 1.05f, 0.0f, 0f, 6f,
-            0.0f, 0.0f, 0.8f, 0f, 0f,
+        // 橘调胶片：暖色复古（R 提、B 压、对比略降）—— 日落、街景
+        FilterType.ORANGE_FILM -> floatArrayOf(
+            1.08f, 0.06f, 0.00f, 0f, 14f,
+            0.00f, 1.00f, 0.00f, 0f, 6f,
+            0.00f, 0.04f, 0.84f, 0f, -2f,
             0f, 0f, 0f, 1f, 0f
         )
 
-        // 森系：偏绿、低对比、自然清新
-        FilterType.SENXI -> floatArrayOf(
-            0.9f, 0.05f, 0.0f, 0f, 8f,
-            0.05f, 1.1f, 0.05f, 0f, 8f,
-            0.0f, 0.1f, 0.85f, 0f, 5f,
+        // 冷白青调：冷色干净（R 压、B 提、整体提亮）—— 夜景、城市灯光
+        FilterType.COOL_CYAN -> floatArrayOf(
+            0.93f, 0.00f, 0.02f, 0f, 6f,
+            0.00f, 1.00f, 0.03f, 0f, 8f,
+            0.00f, 0.03f, 1.12f, 0f, 12f,
             0f, 0f, 0f, 1f, 0f
         )
     }

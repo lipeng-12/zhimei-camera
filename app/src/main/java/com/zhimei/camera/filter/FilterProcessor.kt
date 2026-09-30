@@ -22,18 +22,26 @@ class FilterProcessor {
         private const val TAG = "FilterProcessor"
     }
 
-    /** 滤镜类型 */
+    /**
+     * 滤镜类型（2026-09-30 全面替换为**徕卡/小米相机风格**）。
+     *
+     * 原 8 个自研风格（繁华如梦/拾光/胶片/黑白/日系/港风/清新/暖阳/森系）已按用户要求
+     * 替换为小米/徕卡相机上常见的那 9 个，便于与系统相机对照。
+     *
+     * 每个滤镜在 [FilterMatrices]（线性色彩矩阵）与 [LutPresets]（非线性 LUT 参数）
+     * 各有一份定义，两者叠加出最终风格。
+     */
     enum class FilterType(val displayName: String, val iconRes: String) {
         NONE("原图", "⚪"),
-        FANHUA("繁华如梦", "🌸"),
-        SHIGUANG("拾光", "📷"),
-        JIAOPIAN("胶片", "🎞️"),
-        HEIBAI("黑白", "⚫"),
-        RIXI("日系", "🍃"),
-        GANGFENG("港风", "🌆"),
-        QINGXIN("清新", "💧"),
-        NUANYANG("暖阳", "☀️"),
-        SENXI("森系", "🌲")
+        LEICA_VIBRANT("徕卡生动", "🎨"),
+        LEICA_CLASSIC("徕卡经典", "🏙️"),
+        LEICA_BW("徕卡黑白双摄", "⚫"),
+        MONO_SOFT("单色柔和", "🌫️"),
+        MONO_HARD("单色硬朗", "⬛"),
+        LEICA_NATURAL("徕卡自然", "📷"),
+        LEICA_VIVID("徕卡鲜艳", "🌈"),
+        ORANGE_FILM("橘调胶片", "🍊"),
+        COOL_CYAN("冷白青调", "❄️")
     }
 
     /**

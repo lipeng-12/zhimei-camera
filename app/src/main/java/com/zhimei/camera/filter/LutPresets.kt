@@ -63,57 +63,48 @@ object LutPresets {
     fun specFor(type: FilterType): LutSpec = when (type) {
         FilterType.NONE -> LutSpec("原图（恒等）")
 
-        // ===== 胶片系 =====
-        // 柯达：暖黄浓郁，暗部微青（胶片染料特性）
-        FilterType.SHIGUANG -> LutSpec(
-            "胶片系·柯达", gainR = 1.08f, gainG = 1.02f, gainB = 0.93f,
-            liftB = 0.03f, contrast = 1.08f, saturation = 1.12f, crossTalk = 0.05f
-        )
-        // 爱克发：偏红的复古暖调
-        FilterType.JIAOPIAN -> LutSpec(
-            "胶片系·爱克发", gainR = 1.10f, gainG = 0.99f, gainB = 0.90f,
-            liftR = 0.03f, gammaG = 0.97f, contrast = 1.05f, saturation = 1.05f
-        )
-        // 富士：青绿通透，暗部带绿
-        FilterType.QINGXIN -> LutSpec(
-            "胶片系·富士", gainR = 0.96f, gainG = 1.05f, gainB = 1.02f,
-            liftG = 0.02f, gammaG = 0.94f, contrast = 1.06f, saturation = 1.08f
-        )
+        // ===== 徕卡/小米风格（2026-09-30 替换）=====
 
-        // ===== 电影系 =====
-        // 奶油：低对比、整体抬黑、暖而柔
-        FilterType.FANHUA -> LutSpec(
-            "电影系·奶油", gainR = 1.05f, gainG = 1.00f, gainB = 0.97f,
-            liftR = 0.05f, liftG = 0.04f, liftB = 0.04f,
-            gammaG = 0.98f, contrast = 0.90f, saturation = 0.92f
+        // 徕卡生动：通透微增饱和 —— 日常、美食、晴天
+        FilterType.LEICA_VIBRANT -> LutSpec(
+            "徕卡·生动", gainR = 1.02f, gainG = 1.01f, gainB = 0.99f,
+            contrast = 1.03f, saturation = 1.08f
         )
-        // 青蓝：阴影压青蓝、高光回橙（经典电影青橙）
-        FilterType.GANGFENG -> LutSpec(
-            "电影系·青蓝", gainR = 1.06f, gainG = 1.00f, gainB = 1.02f,
-            liftB = 0.07f, liftG = 0.03f, contrast = 1.04f, saturation = 0.98f
+        // 徕卡经典：沉稳柔和，暗部略抬（层次柔）—— 城市、人文、阴天
+        FilterType.LEICA_CLASSIC -> LutSpec(
+            "徕卡·经典", gainR = 1.02f, gainG = 1.00f, gainB = 0.98f,
+            liftR = 0.02f, liftG = 0.02f, liftB = 0.02f,
+            contrast = 0.95f, saturation = 0.92f
         )
-        // 日系：整体提亮、低饱和、微微偏青
-        FilterType.RIXI -> LutSpec(
-            "电影系·日系", gainR = 0.99f, gainG = 1.00f, gainB = 1.04f,
-            gammaR = 0.90f, gammaG = 0.90f, gammaB = 0.90f,
-            contrast = 0.95f, saturation = 0.85f
+        // 徕卡黑白双摄：高反差黑白（对比主要由矩阵承担，LUT 只做温和补充）—— 建筑、街头光影
+        FilterType.LEICA_BW -> LutSpec(
+            "徕卡·黑白双摄", contrast = 1.02f, saturation = 0f
         )
-
-        // ===== 其他 =====
-        // 黑白：去色 + 提对比
-        FilterType.HEIBAI -> LutSpec(
-            "经典黑白", contrast = 1.15f, saturation = 0f
+        // 单色柔和：低对比黑白 + 提亮暗部（gamma<1）—— 室内人像、暗光
+        FilterType.MONO_SOFT -> LutSpec(
+            "单色·柔和", gammaR = 0.95f, gammaG = 0.95f, gammaB = 0.95f,
+            contrast = 0.95f, saturation = 0f
         )
-        // 暖阳：暖调 + 略提亮
-        FilterType.NUANYANG -> LutSpec(
-            "暖阳", gainR = 1.08f, gainG = 1.03f, gainB = 0.92f,
-            gammaR = 0.97f, gammaG = 0.97f, gammaB = 0.97f,
-            saturation = 1.05f
+        // 单色硬朗：高对比黑白 + 压暗（gamma>1，与"柔和"形成明显区分）—— 建筑、夜景
+        FilterType.MONO_HARD -> LutSpec(
+            "单色·硬朗", gammaR = 1.08f, gammaG = 1.08f, gammaB = 1.08f,
+            contrast = 1.05f, saturation = 0f
         )
-        // 森系：绿色调、通透
-        FilterType.SENXI -> LutSpec(
-            "森系", gainR = 0.98f, gainG = 1.06f, gainB = 0.96f,
-            liftG = 0.02f, contrast = 1.03f, saturation = 1.02f
+        // 徕卡自然：真实还原（几乎不做处理）—— 记录类拍摄
+        FilterType.LEICA_NATURAL -> LutSpec("徕卡·自然")
+        // 徕卡鲜艳：浓郁饱和 —— 风光、蓝天
+        FilterType.LEICA_VIVID -> LutSpec(
+            "徕卡·鲜艳", contrast = 1.05f, saturation = 1.30f
+        )
+        // 橘调胶片：暖色复古 + 轻微染料串扰 —— 日落、街景
+        FilterType.ORANGE_FILM -> LutSpec(
+            "橘调胶片", gainR = 1.06f, gainG = 1.00f, gainB = 0.92f,
+            liftB = 0.04f, contrast = 0.97f, saturation = 0.98f, crossTalk = 0.05f
+        )
+        // 冷白青调：冷色干净 + 暗部微蓝 —— 夜景、城市灯光
+        FilterType.COOL_CYAN -> LutSpec(
+            "冷白青调", gainR = 0.96f, gainG = 1.00f, gainB = 1.06f,
+            liftB = 0.03f, contrast = 1.03f, saturation = 0.98f
         )
     }
 

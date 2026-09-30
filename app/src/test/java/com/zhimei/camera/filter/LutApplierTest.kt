@@ -55,7 +55,7 @@ class LutApplierTest {
 
     @Test
     fun `强度0_像素完全不变`() {
-        val lut = LutPresets.generate(FilterType.HEIBAI)
+        val lut = LutPresets.generate(FilterType.LEICA_BW)
         val pixels = testColors.copyOf()
         LutApplier.applyInPlace(pixels, lut, size, 0f)
         assertArrayEquals(testColors, pixels)
@@ -63,7 +63,7 @@ class LutApplierTest {
 
     @Test
     fun `黑白LUT_输出三通道相等`() {
-        val lut = LutPresets.generate(FilterType.HEIBAI)
+        val lut = LutPresets.generate(FilterType.LEICA_BW)
         val pixels = testColors.copyOf()
         LutApplier.applyInPlace(pixels, lut, size, 1f)
         for (p in pixels) {
@@ -78,8 +78,8 @@ class LutApplierTest {
     fun `与LutSampler采样结果一致`() {
         // 抽样若干滤镜，逐个颜色比对 CPU 烘焙与采样器的结果
         val types = listOf(
-            FilterType.SHIGUANG, FilterType.GANGFENG, FilterType.RIXI,
-            FilterType.QINGXIN, FilterType.NUANYANG
+            FilterType.LEICA_CLASSIC, FilterType.LEICA_CLASSIC, FilterType.LEICA_NATURAL,
+            FilterType.LEICA_VIBRANT, FilterType.ORANGE_FILM
         )
         for (type in types) {
             val lut = LutPresets.generate(type)
@@ -111,7 +111,7 @@ class LutApplierTest {
 
     @Test
     fun `半强度_结果位于原色与全强度之间`() {
-        val lut = LutPresets.generate(FilterType.HEIBAI)
+        val lut = LutPresets.generate(FilterType.LEICA_BW)
         val full = testColors.copyOf()
         val half = testColors.copyOf()
         LutApplier.applyInPlace(full, lut, size, 1f)
@@ -131,7 +131,7 @@ class LutApplierTest {
 
     @Test
     fun `分段处理与整块处理结果完全一致`() {
-        val lut = LutPresets.generate(FilterType.GANGFENG)
+        val lut = LutPresets.generate(FilterType.LEICA_CLASSIC)
         // 造一段够长、且长度不被条带整除的数据，覆盖"最后一段不满"的情况
         val colors = IntArray(1000) { argb(it % 256, (it * 7) % 256, (it * 13) % 256) }
 
@@ -154,7 +154,7 @@ class LutApplierTest {
 
     @Test
     fun `count参数_只处理前N个`() {
-        val lut = LutPresets.generate(FilterType.HEIBAI)
+        val lut = LutPresets.generate(FilterType.LEICA_BW)
         val pixels = testColors.copyOf()
         // 只处理前 3 个。注意 testColors[2] 是彩色 (60,90,120)，
         // 黑白化后必然与原色不同 —— 故它是"是否被处理"的可靠判据
@@ -168,7 +168,7 @@ class LutApplierTest {
 
     @Test
     fun `count为0_不做任何事`() {
-        val lut = LutPresets.generate(FilterType.HEIBAI)
+        val lut = LutPresets.generate(FilterType.LEICA_BW)
         val pixels = testColors.copyOf()
         LutApplier.applyInPlace(pixels, lut, size, 1f, count = 0)
         assertArrayEquals(testColors, pixels)
@@ -208,7 +208,7 @@ class LutApplierTest {
 
     @Test
     fun `强度越界_自动截断`() {
-        val lut = LutPresets.generate(FilterType.HEIBAI)
+        val lut = LutPresets.generate(FilterType.LEICA_BW)
         val over = testColors.copyOf()
         val normal = testColors.copyOf()
         LutApplier.applyInPlace(over, lut, size, 5f)
