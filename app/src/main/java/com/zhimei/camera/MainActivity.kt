@@ -27,6 +27,7 @@ import com.zhimei.camera.ai.ModelAssets
 import com.zhimei.camera.ai.ModelRunner
 import com.zhimei.camera.ai.SceneClassifier
 import com.zhimei.camera.ai.SceneCompositionRecommender
+import com.zhimei.camera.ai.SceneFilterMapper
 import com.zhimei.camera.ai.SceneResult
 import com.zhimei.camera.ai.SceneStabilizer
 import com.zhimei.camera.ai.SceneType
@@ -429,6 +430,14 @@ class MainActivity : AppCompatActivity() {
     // 滤镜
     private val filterProcessor = FilterProcessor()
     private var currentFilter = FilterProcessor.FilterType.NONE
+
+    /**
+     * 是否启用「场景自动滤镜」（★ 主线程独占，默认开，2026-09-30）。
+     *
+     * 用户**手动选过**滤镜后置 false —— 本会话不再自动切换，
+     * 避免"我刚调好、场景一变它又给我改回去"。
+     */
+    private var autoFilterEnabled = true
 
     /**
      * 滤镜强度 0~1（M5-03 调色盘滑杆）。
@@ -850,19 +859,69 @@ class MainActivity : AppCompatActivity() {
                 setTextColor(getColor(R.color.white))
                 setPadding(16, 8, 16, 8)
                 setOnClickListener {
-                    currentFilter = filterType
-                    Log.i(TAG, "选择滤镜: ${filterType.iconRes} ${filterType.displayName}")
-                    settingsStore.setFilter(filterType.name)  // 持久化（M1-06）
-                    GlFilterPipeline.setFilter(filterType)    // M5-01：GPU 预览实时变色
-                    Toast.makeText(this@MainActivity, filterType.displayName, Toast.LENGTH_SHORT).show()
-                    // 更新选中状态
-                    updateFilterSelection()
-                    updateFilterIntensityRow()   // M5-03：原图隐藏强度行
+                    applyFilter(filterType, fromUser = true)
                 }
             }
             updateChipSelectedState(chip, filterType)
             container.addView(chip)
         }
+    }
+
+    /**
+     * 应用滤镜（★ 主线程，2026-09-30 抽出，供「用户手动选」与「场景自动套用」共用）。
+     *
+     * @param fromUser true = 用户手动选择 —— 此后本会话**停用自动场景滤镜**，
+     *   避免"用户刚调好、场景一变又被自动改回去"的困惑。
+     */
+    private fun applyFilter(filterType: FilterProcessor.FilterType, fromUser: Boolean) {
+        currentFilter = filterType
+        if (fromUser && autoFilterEnabled) {
+            autoFilterEnabled = false
+            Log.i(TAG, "用户手动选择滤镜，本会话停用自动场景滤镜")
+        }
+        Log.i(
+            TAG,
+            "应用滤镜: ${filterType.iconRes} ${filterType.displayName}" +
+                    if (fromUser) "（手动）" else "（场景自动）"
+        )
+        settingsStore.setFilter(filterType.name)  // 持久化（M1-06）
+        GlFilterPipeline.setFilter(filterType)    // M5-01：GPU 预览实时变色
+        if (fromUser) {
+            Toast.makeText(this, filterType.displayName, Toast.LENGTH_SHORT).show()
+        }
+        updateFilterSelection()
+        updateFilterIntensityRow()   // M5-03：原图隐藏强度行
+    }
+
+    /**
+     * 场景确认变化时自动套用匹配滤镜（★ 主线程，2026-09-30，对齐 Doka/Mola「自动调好滤镜」）。
+     *
+     * ★ 用户手动选过滤镜后**本会话不再自动切换**（见 [applyFilter] 的 fromUser 说明）。
+     */
+    private fun autoApplySceneFilter(scene: SceneType) {
+        if (!autoFilterEnabled) {
+            Log.d(TAG, "自动滤镜已停用（用户手动选过），跳过 ${scene.displayName}")
+            return
+        }
+        val filter = SceneFilterMapper.filterFor(scene)
+        if (filter == null) {
+            Log.d(TAG, "场景 ${scene.displayName} 无推荐滤镜，保持当前「${currentFilter.displayName}」")
+            return
+        }
+        if (filter == currentFilter) {
+            Log.d(
+                TAG,
+                "场景 ${scene.displayName} 推荐「${filter.displayName}」与当前一致，无需切换"
+            )
+            return
+        }
+        Log.i(
+            TAG,
+            "自动套用场景滤镜: ${scene.displayName} → ${filter.displayName}" +
+                    "（原「${currentFilter.displayName}」）"
+        )
+        applyFilter(filter, fromUser = false)
+        SceneFilterMapper.tipFor(scene)?.let { Toast.makeText(this, it, Toast.LENGTH_SHORT).show() }
     }
 
     private fun updateFilterSelection() {
@@ -1265,6 +1324,8 @@ class MainActivity : AppCompatActivity() {
             )
             lastAppliedScene = stable
             parameterManager.applySceneParams(cameraController.camera, stable)
+            // ★ 自动套用场景滤镜（2026-09-30，对齐 Doka/Mola「自动调好滤镜」）
+            autoApplySceneFilter(stable)
         }
     }
 

@@ -201,6 +201,21 @@ class CompositionOverlay @JvmOverloads constructor(
         isAntiAlias = true
     }
 
+    /**
+     * ★ 推荐取景框（2026-09-30，对齐 Doka/Mola「圈出最好拍的那一块」）。
+     * 比主体略大，表示"该拍的范围"；对齐后变绿。
+     */
+    private val framingBoxPaint = Paint().apply {
+        color = COLOR_FRAME_IDLE
+        strokeWidth = 4f
+        style = Paint.Style.STROKE
+        isAntiAlias = true
+        pathEffect = DashPathEffect(floatArrayOf(18f, 12f), 0f)
+    }
+
+    /** 推荐取景框的复用矩形（onDraw 内不分配对象，2026-09-30） */
+    private val framingBoxRect = RectF()
+
     private val arrowPath = Path()
 
     /**
@@ -456,6 +471,14 @@ class CompositionOverlay @JvmOverloads constructor(
         val ty = target.centerY * h
         val ringR = minOf(w, h) * 0.05f
         val dotR = minOf(w, h) * 0.018f
+
+        // ★ 推荐取景框（2026-09-30）：圈出"该拍的那一块"。
+        //   尺寸 = 主体框 × 1.5（留出呼吸空间），并夹到画面 90% 以内避免超出屏幕。
+        val boxW = (target.width * w * 1.5f).coerceAtMost(w * 0.9f)
+        val boxH = (target.height * h * 1.5f).coerceAtMost(h * 0.9f)
+        framingBoxPaint.color = if (guideFrameAligned) COLOR_FRAME_ALIGNED else COLOR_FRAME_IDLE
+        framingBoxRect.set(tx - boxW / 2f, ty - boxH / 2f, tx + boxW / 2f, ty + boxH / 2f)
+        canvas.drawRect(framingBoxRect, framingBoxPaint)
 
         val cur = currentBox
         if (cur != null) {
