@@ -106,50 +106,139 @@
             style="@style/Widget.ZhimeiCamera.IconButtonCamera"
             android:layout_marginStart="6dp" />
 
-        <!-- 定时器按钮 -->
+        <!-- 更多（2026-09-30 改版）：顶部只留 3 个常用按钮，其余（定时/自动拍摄/
+             一键轻修/水印）收进「更多」面板 —— 对齐主流相机做法。
+             好处：① 顶部不再挤成一排 ② 面板里每项都带文字名，比纯图标好懂。 -->
         <ImageButton
-            android:id="@+id/btnTimer"
+            android:id="@+id/btnMore"
             android:layout_width="44dp"
             android:layout_height="44dp"
-            android:src="@drawable/ic_timer"
+            android:src="@drawable/ic_more"
             android:background="@drawable/bg_icon_button_camera"
-            android:contentDescription="@string/timer_off"
+            android:contentDescription="@string/more_functions"
             style="@style/Widget.ZhimeiCamera.IconButtonCamera"
             android:layout_marginStart="6dp" />
+    </LinearLayout>
 
-        <!-- 构图就绪自动拍摄开关（M5-05）：开启时图标全亮，关闭时半透明 -->
-        <ImageButton
-            android:id="@+id/btnAutoCapture"
-            android:layout_width="44dp"
-            android:layout_height="44dp"
-            android:src="@drawable/ic_auto_capture"
-            android:background="@drawable/bg_icon_button_camera"
-            android:contentDescription="@string/auto_capture_off"
-            style="@style/Widget.ZhimeiCamera.IconButtonCamera"
-            android:layout_marginStart="6dp" />
+    <!-- 更多功能面板（2026-09-30）：定时 / 自动拍摄 / 一键轻修 / 水印。
+         ★ 这四个按钮的控件与 id 完全沿用原来的（只换了父容器），
+           所以开关状态外观（alpha）与全部绑定逻辑零改动。 -->
+    <LinearLayout
+        android:id="@+id/morePanel"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:background="@drawable/bg_more_panel"
+        android:orientation="horizontal"
+        android:paddingStart="6dp"
+        android:paddingTop="10dp"
+        android:paddingEnd="6dp"
+        android:paddingBottom="8dp"
+        android:visibility="gone"
+        app:layout_constraintBottom_toTopOf="@id/bottomBar"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toBottomOf="@id/topBar"
+        app:layout_constraintVertical_bias="1.0"
+        tools:visibility="gone">
 
-        <!-- 一键轻修开关（M6-08）：开启时图标全亮，关闭时半透明 -->
-        <ImageButton
-            android:id="@+id/btnAutoEnhance"
-            android:layout_width="44dp"
-            android:layout_height="44dp"
-            android:src="@drawable/ic_auto_enhance"
-            android:background="@drawable/bg_icon_button_camera"
-            android:contentDescription="@string/auto_enhance_off"
-            style="@style/Widget.ZhimeiCamera.IconButtonCamera"
-            android:layout_marginStart="6dp" />
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:gravity="center_horizontal"
+            android:orientation="vertical">
 
-        <!-- 水印开关（M7-02）：点击开/关，长按自定义文字。间距用 4dp —— 顶部已排到第 6 个按钮，
-             小屏（320dp 宽）也要放得下，这里省下的每一 dp 都算数 -->
-        <ImageButton
-            android:id="@+id/btnWatermark"
-            android:layout_width="44dp"
-            android:layout_height="44dp"
-            android:src="@drawable/ic_watermark"
-            android:background="@drawable/bg_icon_button_camera"
-            android:contentDescription="@string/watermark_on"
-            style="@style/Widget.ZhimeiCamera.IconButtonCamera"
-            android:layout_marginStart="4dp" />
+            <ImageButton
+                android:id="@+id/btnTimer"
+                android:layout_width="44dp"
+                android:layout_height="44dp"
+                android:src="@drawable/ic_timer"
+                android:background="@drawable/bg_icon_button_camera"
+                android:contentDescription="@string/timer_off"
+                style="@style/Widget.ZhimeiCamera.IconButtonCamera" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:text="@string/timer"
+                android:textColor="@color/white_70"
+                android:textSize="11sp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:gravity="center_horizontal"
+            android:orientation="vertical">
+
+            <ImageButton
+                android:id="@+id/btnAutoCapture"
+                android:layout_width="44dp"
+                android:layout_height="44dp"
+                android:src="@drawable/ic_auto_capture"
+                android:background="@drawable/bg_icon_button_camera"
+                android:contentDescription="@string/auto_capture_off"
+                style="@style/Widget.ZhimeiCamera.IconButtonCamera" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:text="@string/more_auto_capture"
+                android:textColor="@color/white_70"
+                android:textSize="11sp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:gravity="center_horizontal"
+            android:orientation="vertical">
+
+            <ImageButton
+                android:id="@+id/btnAutoEnhance"
+                android:layout_width="44dp"
+                android:layout_height="44dp"
+                android:src="@drawable/ic_auto_enhance"
+                android:background="@drawable/bg_icon_button_camera"
+                android:contentDescription="@string/auto_enhance_off"
+                style="@style/Widget.ZhimeiCamera.IconButtonCamera" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:text="@string/more_auto_enhance"
+                android:textColor="@color/white_70"
+                android:textSize="11sp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:gravity="center_horizontal"
+            android:orientation="vertical">
+
+            <ImageButton
+                android:id="@+id/btnWatermark"
+                android:layout_width="44dp"
+                android:layout_height="44dp"
+                android:src="@drawable/ic_watermark"
+                android:background="@drawable/bg_icon_button_camera"
+                android:contentDescription="@string/watermark_on"
+                style="@style/Widget.ZhimeiCamera.IconButtonCamera" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:text="@string/more_watermark"
+                android:textColor="@color/white_70"
+                android:textSize="11sp" />
+        </LinearLayout>
     </LinearLayout>
 
     <!-- 性能仪表悬浮层（调试用，默认隐藏；长按顶部信息栏切换显隐） -->
@@ -348,15 +437,21 @@
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintEnd_toEndOf="parent">
 
-        <!-- 相册预览 -->
-        <ImageButton
+        <!-- 相册入口（2026-09-30 改版）：由固定图标改为**显示最近一张照片的圆形缩略图**
+             （主流相机的做法）。没有照片时仍显示图标（降级）。
+             点击 = 看最近一次产出（照片进编辑页、视频交播放器）；长按 = 从相册导入旧照片。
+             ★ 用 ShapeableImageView 是为了圆形裁剪 —— ImageButton 会把方图直接显示成方形。 -->
+        <com.google.android.material.imageview.ShapeableImageView
             android:id="@+id/btnGallery"
             android:layout_width="48dp"
             android:layout_height="48dp"
-            android:src="@drawable/ic_gallery"
             android:background="@drawable/bg_icon_button_camera"
             android:contentDescription="@string/cd_gallery"
-            style="@style/Widget.ZhimeiCamera.IconButtonCamera" />
+            android:scaleType="centerCrop"
+            android:src="@drawable/ic_gallery"
+            app:shapeAppearanceOverlay="@style/ShapeAppearance.ZhimeiCamera.Circle"
+            app:strokeColor="@color/white_30"
+            app:strokeWidth="1dp" />
 
         <View
             android:layout_width="0dp"

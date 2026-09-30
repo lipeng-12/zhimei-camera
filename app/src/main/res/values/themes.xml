@@ -79,6 +79,12 @@
         <item name="cornerSize">50%</item>
     </style>
 
+    <!-- 圆形裁剪（2026-09-30）：相册入口显示"最近一张照片"的缩略图，要裁成圆形 -->
+    <style name="ShapeAppearance.ZhimeiCamera.Circle" parent="">
+        <item name="cornerFamily">rounded</item>
+        <item name="cornerSize">50%</item>
+    </style>
+
     <!-- 场景标签样式 -->
     <style name="Widget.ZhimeiCamera.SceneChip" parent="Widget.Material3.Chip.Assist">
         <item name="chipBackgroundColor">@color/white_30</item>

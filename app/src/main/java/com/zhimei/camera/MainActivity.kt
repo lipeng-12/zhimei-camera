@@ -457,6 +457,20 @@ class MainActivity : AppCompatActivity() {
     private var lastMediaUri: android.net.Uri? = null
     private var lastMediaIsVideo = false
 
+    /**
+     * 相册入口显示的缩略图（2026-09-30，★ **只允许主线程读改**）。
+     *
+     * 相册按钮现在显示"最近一张照片"，像主流相机那样。
+     * 回收责任在本类：换图时回收旧图（不复用会把连拍的内存慢慢吃掉）。
+     */
+    private var galleryThumb: android.graphics.Bitmap? = null
+
+    /** 缩略图当前对应的 Uri：相同则跳过重复解码（★ 主线程独占）。 */
+    private var galleryThumbUri: android.net.Uri? = null
+
+    /** 缩略图解码线程（只在后台解码 + 查相册，不占用相机/分析线程）。 */
+    private var thumbExecutor: java.util.concurrent.ExecutorService? = null
+
     // 构图 - 默认只显示九宫格
     private val compositionTypes = listOf(
         CompositionOverlay.CompositionType.GRID,
@@ -510,6 +524,14 @@ class MainActivity : AppCompatActivity() {
         private const val PERSON_CONFIRM_FRAMES = 2
 
         /**
+         * 相册入口缩略图的目标边长（像素，2026-09-30）。
+         *
+         * 按钮本身只有 48dp（约 130~150px），取 160 足够清晰又不浪费内存
+         * （原图可能是 4000×3000 ≈ 48MB，直接读进来对小内存机型是灾难）。
+         */
+        private const val GALLERY_THUMB_PX = 160
+
+        /**
          * 手动指定主体的保持时长（毫秒，2026-09-30）。
          *
          * 用户点一下画面指定主体后，这段时间内**优先于自动检测**（AI 选错时的人工纠正）。
@@ -557,6 +579,9 @@ class MainActivity : AppCompatActivity() {
         markLaunch("视图 inflate 完成")
 
         cameraExecutor = Executors.newSingleThreadExecutor()
+        // 2026-09-30：相册缩略图解码专用线程 —— 不复用相机线程，
+        // 免得解码一张图把相机回调/帧分析堵在后面
+        thumbExecutor = Executors.newSingleThreadExecutor()
 
         // 相机控制（M1-07 第一步拆出）：把"相机硬件层"独立成类，本类只保留业务与 UI。
         // analyzer 传入本类的 SceneAnalyzer —— 帧分析的业务逻辑仍留在 Activity（第 3 步再收口）。
@@ -601,7 +626,12 @@ class MainActivity : AppCompatActivity() {
             beautyProcessor = beautyProcessor,
             filterProcessor = filterProcessor,
             onCaptureButtonEnabled = { enabled -> binding.btnCapture.isEnabled = enabled },
-            onPhotoSaved = { uri -> lastMediaUri = uri },
+            onPhotoSaved = { uri ->
+                lastMediaUri = uri
+                lastMediaIsVideo = false
+                // 2026-09-30：拍完立刻把相册入口的缩略图换成这张新照片
+                refreshGalleryThumbnail()
+            },
             onToast = { msg -> Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() },
             onCountdownTick = { seconds -> binding.tvTimer.text = seconds.toString() },
             onCountdownVisibility = { visible ->
@@ -766,7 +796,15 @@ class MainActivity : AppCompatActivity() {
         updateWatermarkButton()
 
         // 滤镜按钮
-        binding.btnFilter.setOnClickListener { toggleFilterPanel() }
+        binding.btnFilter.setOnClickListener {
+            // ★ 2026-09-30：两个面板互斥 —— 打开滤镜条时收起「更多」，
+            //   否则两个面板叠在一起，用户会看花
+            if (binding.morePanel.visibility == View.VISIBLE) toggleMorePanel()
+            toggleFilterPanel()
+        }
+
+        // ★ 更多面板（2026-09-30）：顶部收纳后的入口（定时 / 自动拍摄 / 一键轻修 / 水印）
+        binding.btnMore.setOnClickListener { toggleMorePanel() }
 
         // 白平衡按钮
         binding.btnWhiteBalance.setOnClickListener { showWhiteBalanceDialog() }
@@ -941,6 +979,24 @@ class MainActivity : AppCompatActivity() {
         // ★ 2026-09-30：面板展开时让构图提示文字上移 —— 两者原先在同一横带会互相遮挡
         binding.compositionOverlay.setBottomPanelOpen(visible)
         Log.d(TAG, "滤镜面板${if (visible) "展开" else "收起"}")
+    }
+
+    /**
+     * 更多面板（2026-09-30）：定时 / 自动拍摄 / 一键轻修 / 水印。
+     *
+     * 这些功能原先都挤在顶部那排图标里（共 6 个），小屏容易溢出、也不好认。
+     * 现在顶部只留「滤镜 / 九宫格 / 更多」，其余收进本面板，每项都带文字名。
+     */
+    private fun toggleMorePanel() {
+        val visible = binding.morePanel.visibility != View.VISIBLE
+        binding.morePanel.visibility = if (visible) View.VISIBLE else View.GONE
+        // 面板展开时同样把构图提示文字上移，避免与面板叠在一起
+        binding.compositionOverlay.setBottomPanelOpen(visible)
+        // ★ 变焦倍数标签在面板展开时让位：它与面板处在同一横带
+        //   （真机 dump：面板 y=[1800,2019]，而 1x 在 y=[1910,1998]），
+        //   不隐藏会正好压在「一键轻修 / 水印」的文字上。
+        binding.tvZoom.visibility = if (visible) View.GONE else View.VISIBLE
+        Log.d(TAG, "更多面板${if (visible) "展开" else "收起"}")
     }
 
     // ===== 调色盘：滤镜强度（M5-03）=====
@@ -1740,7 +1796,12 @@ class MainActivity : AppCompatActivity() {
                 MotionEvent.ACTION_UP ->
                     if (!gestureWasPinch) {
                         // 单击：面板开着 → 收起（用户诉求）；面板已收起 → 手动指定主体
-                        if (binding.filterPanel.visibility == View.VISIBLE) {
+                        // ★ 2026-09-30：面板有两个（滤镜条 / 更多），谁开着收谁；
+                        //   都收起时才把手势让给"点画面指定主体"。
+                        if (binding.morePanel.visibility == View.VISIBLE) {
+                            Log.d(TAG, "点击预览区：收起更多面板")
+                            toggleMorePanel()
+                        } else if (binding.filterPanel.visibility == View.VISIBLE) {
                             Log.d(TAG, "点击预览区：收起滤镜面板")
                             toggleFilterPanel()
                         } else {
@@ -2284,8 +2345,13 @@ class MainActivity : AppCompatActivity() {
         // ★ 参数面板（2026-09-30 改版）：录像模式下参数调节无意义（那些参数挂在
         //   ImageCapture 上），连把手一起藏掉，避免点开一个空壳面板。
         binding.btnParamsHandle.visibility = if (video) View.GONE else View.VISIBLE
+        // ★ 更多面板（2026-09-30）：里面四项都是拍照专属，录像模式下连入口一起隐藏
+        binding.btnMore.visibility = if (video) View.GONE else View.VISIBLE
         if (video) {
             binding.paramsPanel.visibility = View.GONE
+            binding.morePanel.visibility = View.GONE
+            // 变焦标签可能被「更多面板」隐藏过，这里恢复（录像模式本来就要显示倍数）
+            binding.tvZoom.visibility = View.VISIBLE
             binding.beautyDialog.visibility = View.GONE
             binding.beautyControls.visibility = View.GONE
         }
@@ -2352,6 +2418,77 @@ class MainActivity : AppCompatActivity() {
      *
      * 取图优先级：本次会话刚产出的 → 相册里最新的一张照片。
      */
+    // ===== 相册入口缩略图（2026-09-30）=====
+
+    /**
+     * 刷新相册入口的缩略图（最近一张照片）。
+     *
+     * ★ 查相册 + 解码**全在 [thumbExecutor] 上做**，解完再切回主线程设图 ——
+     *   主线程只负责 `setImageBitmap`，不会因为读一张 4000×3000 的原图卡顿。
+     * ★ 按 [GALLERY_THUMB_PX] 采样解码：为一个 48dp 的小圆点整张读原图是纯浪费内存。
+     * ★ 失败一律静默降级为默认图标：缩略图是锦上添花，不该影响拍照主流程。
+     */
+    private fun refreshGalleryThumbnail() {
+        val executor = thumbExecutor ?: return
+        val shownUri = galleryThumbUri                     // ★ 主线程读，避免跨线程读状态
+        // 刚保存的照片直接用它的 Uri（省一次相册查询）；刚录完视频则回到"查最新照片"
+        val knownUri = if (lastMediaIsVideo) null else lastMediaUri
+        executor.execute {
+            try {
+                val uri = knownUri ?: ImageIo.queryLatestPhoto(this) ?: run {
+                    Log.d(TAG, "相册缩略图：暂无照片，保持默认图标")
+                    return@execute
+                }
+                if (uri == shownUri) {
+                    Log.v(TAG, "相册缩略图已是最新，跳过解码: $uri")
+                    return@execute
+                }
+                val bmp = decodeThumbnail(uri) ?: run {
+                    Log.w(TAG, "相册缩略图解码失败，保持现状: $uri")
+                    return@execute
+                }
+                runOnUiThread { applyGalleryThumbnail(uri, bmp) }
+            } catch (e: Throwable) {
+                Log.w(TAG, "相册缩略图刷新失败（忽略）", e)
+            }
+        }
+    }
+
+    /** 采样解码缩略图（后台线程调用）。返回 null 表示不可解码（文件没了/格式不支持）。 */
+    private fun decodeThumbnail(uri: android.net.Uri): android.graphics.Bitmap? {
+        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        contentResolver.openInputStream(uri)?.use {
+            android.graphics.BitmapFactory.decodeStream(it, null, bounds)
+        }
+        val width = bounds.outWidth
+        val height = bounds.outHeight
+        if (width <= 0 || height <= 0) return null
+        var sample = 1
+        while (width / (sample * 2) >= GALLERY_THUMB_PX && height / (sample * 2) >= GALLERY_THUMB_PX) {
+            sample *= 2
+        }
+        val options = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+        val bitmap = contentResolver.openInputStream(uri)?.use {
+            android.graphics.BitmapFactory.decodeStream(it, null, options)
+        }
+        Log.d(TAG, "缩略图解码: ${width}x$height → inSampleSize=$sample, 结果=${bitmap?.width}x${bitmap?.height}")
+        return bitmap
+    }
+
+    /** 把缩略图设到相册按钮上（★ 主线程），并回收上一张（避免连拍时慢慢吃掉内存）。 */
+    private fun applyGalleryThumbnail(uri: android.net.Uri, bitmap: android.graphics.Bitmap) {
+        if (isFinishing || isDestroyed) {
+            bitmap.recycle()
+            return
+        }
+        val previous = galleryThumb
+        galleryThumb = bitmap
+        galleryThumbUri = uri
+        binding.btnGallery.setImageBitmap(bitmap)
+        if (previous != null && previous !== bitmap && !previous.isRecycled) previous.recycle()
+        Log.d(TAG, "相册缩略图已更新: $uri (${bitmap.width}x${bitmap.height})")
+    }
+
     private fun openLastMedia() {
         Log.d(TAG, "打开最近媒体: uri=$lastMediaUri, isVideo=$lastMediaIsVideo")
         try {
@@ -2407,6 +2544,18 @@ class MainActivity : AppCompatActivity() {
 
     private fun allPermissionsGranted() = REQUIRED_PERMISSIONS.all {
         ContextCompat.checkSelfPermission(baseContext, it) == PackageManager.PERMISSION_GRANTED
+    }
+
+    /**
+     * 回前台时刷新相册缩略图（2026-09-30）。
+     *
+     * 编辑页「另存为新图」、从系统相册导入等操作都在别的界面完成，
+     * 回到取景界面时缩略图应当反映最新一张 —— 这也是唯一需要刷新的时机
+     * （拍照保存后由 [onPhotoSaved] 回调另行触发）。
+     */
+    override fun onResume() {
+        super.onResume()
+        refreshGalleryThumbnail()
     }
 
     override fun onDestroy() {
@@ -2486,6 +2635,13 @@ class MainActivity : AppCompatActivity() {
         }
         perfMonitor?.stop()
         timerManager.release()
+        // 相册缩略图（2026-09-30）：停掉解码线程并回收位图。
+        // ★ 缩略图是"本类自己 new 出来的"，不回收就是一处稳定的内存泄漏。
+        thumbExecutor?.shutdownNow()
+        thumbExecutor = null
+        galleryThumb?.let { if (!it.isRecycled) it.recycle() }
+        galleryThumb = null
+        galleryThumbUri = null
         Log.i(TAG, "资源释放完成（耗时=${SystemClock.elapsedRealtime() - releaseStartedAt}ms）")
     }
 }
