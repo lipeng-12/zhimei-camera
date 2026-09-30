@@ -11,7 +11,9 @@ import android.util.Log
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
+import android.widget.LinearLayout
 import android.widget.SeekBar
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -21,7 +23,6 @@ import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import android.content.res.ColorStateList
 import androidx.core.content.ContextCompat
-import com.google.android.material.button.MaterialButton
 import com.google.android.material.slider.Slider
 import com.zhimei.camera.ai.ModelAssets
 import com.zhimei.camera.ai.ModelRunner
@@ -371,6 +372,14 @@ class MainActivity : AppCompatActivity() {
      */
     private var lastPersonSeenAtMs = 0L
 
+    /**
+     * 「连续检测到人」的帧计数（★ 主线程独占，2026-09-30 二修）。
+     *
+     * 单帧命中不足以判定画面里有人（真机实测人脸/人体检测会偶发单帧误检，
+     * 约每 3 秒蹦一次 → 提示文字反复闪）。需连续 [PERSON_CONFIRM_FRAMES] 帧命中才算有人。
+     */
+    private var personStreak = 0
+
     /** 上次文案切换的单调时间戳（用于 3 秒防抖，★ 主线程独占） */
     private var guideMessageSwitchAtMs = 0L
 
@@ -489,6 +498,16 @@ class MainActivity : AppCompatActivity() {
          * 检测到人后保持这段时间内都算「有人」，让提示稳定不闪。
          */
         private const val PERSON_HOLD_MS = 2500L
+
+        /**
+         * 判定「画面里确实有人」所需的**连续命中帧数**（2026-09-30 二修）。
+         *
+         * 真机日志（09-30）显示人脸/人体检测存在**偶发单帧误检**：单独一帧命中就切换，
+         * 会让构图提示反复闪（实测 13.4s 清空 → 16.1s 恢复 → 16.5s 又清空）。
+         * 要求连续 2 帧（分析间隔 500ms ≈ 1 秒）都命中，偶发误检永远攒不够帧数，
+         * 真人入镜则每帧都命中、约 1 秒内即生效。
+         */
+        private const val PERSON_CONFIRM_FRAMES = 2
 
         /**
          * 手动指定主体的保持时长（毫秒，2026-09-30）。
@@ -840,22 +859,41 @@ class MainActivity : AppCompatActivity() {
         val container = binding.filterChips
         container.removeAllViews()
 
+        // 条目间距（dp → px）
+        val gap = (8 * resources.displayMetrics.density).toInt()
+        val padH = (14 * resources.displayMetrics.density).toInt()
+        val padV = (7 * resources.displayMetrics.density).toInt()
+
         filterProcessor.getAllFilters().forEach { filterType ->
-            val chip = MaterialButton(this).apply {
+            // ★ 用 TextView 而非 MaterialButton（2026-09-30 修正）：
+            //   MaterialButton 自带最小宽度与 inset，滤镜名变长（「徕卡黑白双摄」）时会被压缩，
+            //   与相邻条目文字重叠。TextView + wrap_content 才能保证名字完整显示（外层可横向滚动）。
+            val chip = TextView(this).apply {
                 // ★ 把滤镜类型绑定到 View（体检问题 13）：选中态更新时从 tag 读，
                 // 不再靠"子 View 下标 == 滤镜列表下标"对齐，布局顺序变了也不会错位
                 tag = filterType
                 text = "${filterType.iconRes} ${filterType.displayName}"
                 textSize = 12f
                 setTextColor(getColor(R.color.white))
-                setPadding(16, 8, 16, 8)
-                setOnClickListener {
-                    applyFilter(filterType)
-                }
+                // 单行、不换行、不加字间距 —— 名字必须完整显示
+                maxLines = 1
+                isSingleLine = true
+                gravity = android.view.Gravity.CENTER
+                setPadding(padH, padV, padH, padV)
+                background = getDrawable(R.drawable.bg_filter_chip)
+                // 可点击（TextView 默认不可聚焦，需显式开启才有点击反馈）
+                isClickable = true
+                isFocusable = true
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = gap }
+                setOnClickListener { applyFilter(filterType) }
             }
             updateChipSelectedState(chip, filterType)
             container.addView(chip)
         }
+        Log.d(TAG, "滤镜条目已生成: ${container.childCount} 个")
     }
 
     /**
@@ -874,14 +912,14 @@ class MainActivity : AppCompatActivity() {
     private fun updateFilterSelection() {
         val container = binding.filterChips
         for (i in 0 until container.childCount) {
-            val chip = container.getChildAt(i) as? MaterialButton ?: continue
+            val chip = container.getChildAt(i) as? TextView ?: continue
             val filterType = chip.tag as? FilterProcessor.FilterType ?: continue
             updateChipSelectedState(chip, filterType)
         }
     }
 
     /** 按"当前选中滤镜"刷新单个 chip 的背景色，选中与未选中用同一处逻辑，避免状态分叉。 */
-    private fun updateChipSelectedState(chip: MaterialButton, filterType: FilterProcessor.FilterType) {
+    private fun updateChipSelectedState(chip: TextView, filterType: FilterProcessor.FilterType) {
         chip.backgroundTintList = android.content.res.ColorStateList.valueOf(
             if (filterType == currentFilter) getColor(R.color.white_70)
             else getColor(R.color.white_30)
@@ -893,6 +931,9 @@ class MainActivity : AppCompatActivity() {
         binding.filterPanel.visibility = if (visible) View.VISIBLE else View.GONE
         // M5-03：打开面板时按当前滤镜同步强度行显隐（原图不显示）
         if (visible) updateFilterIntensityRow()
+        // ★ 2026-09-30：面板展开时让构图提示文字上移 —— 两者原先在同一横带会互相遮挡
+        binding.compositionOverlay.setBottomPanelOpen(visible)
+        Log.d(TAG, "滤镜面板${if (visible) "展开" else "收起"}")
     }
 
     // ===== 调色盘：滤镜强度（M5-03）=====
@@ -1306,13 +1347,22 @@ class MainActivity : AppCompatActivity() {
 
         // ★ 景物提示 vs 人物提示**互斥** + **滞回**（2026-09-25 用户反馈"两者重合看不清"）：
         //   画面里有人（人脸或人体）时，景物构图提示让位给人物指导；没人时恢复。
-        //   ★ 滞回：人脸检测逐帧不稳（会"有→无→有"抖动），直接按本帧结果切换会让两套文案
-        //     每 0.5 秒闪一次 —— 检测到人后保持 [PERSON_HOLD_MS] 内都算"有人"，提示才稳定。
+        //   ★ 滞回（2026-09-30 二修）：真机日志发现人脸/人体检测会**偶发单帧误检**
+        //     （约每 3 秒蹦一次），而单帧命中就会把景物提示切走、2.5 秒后再切回来，
+        //     表现为提示文字反复闪（08.8 显示→13.4 空→16.1 显示→16.5 空）。
+        //     修法：**连续 [PERSON_CONFIRM_FRAMES] 帧**都检测到人才算「有人」——
+        //     偶发单帧误检永远攒不够帧数；真人入镜则每帧都命中，约 1 秒内即生效。
         //   setGuideInfo 内部对相同值直接 return，故每帧调用无额外开销。
         val hasPerson = frame.faces.isNotEmpty() || frame.persons.isNotEmpty()
         val nowMs = SystemClock.elapsedRealtime()
-        if (hasPerson) lastPersonSeenAtMs = nowMs
-        val personMode = nowMs - lastPersonSeenAtMs < PERSON_HOLD_MS
+        if (hasPerson) {
+            personStreak++
+            lastPersonSeenAtMs = nowMs
+        } else {
+            personStreak = 0
+        }
+        val personMode = personStreak >= PERSON_CONFIRM_FRAMES ||
+                nowMs - lastPersonSeenAtMs < PERSON_HOLD_MS
         binding.compositionOverlay.setGuideInfo(
             if (personMode) null else sceneGuideText,
             if (personMode) null else sceneGuideTip

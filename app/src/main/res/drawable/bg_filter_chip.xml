@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <!-- 滤镜条目（chip）背景：圆角矩形。运行时由 backgroundTintList 切换选中/未选中颜色。
+         ★ 2026-09-30：从 MaterialButton 换成 TextView + 本背景，
+           因为 MaterialButton 的默认内边距/最小宽度会让变长的滤镜名（如「徕卡黑白双摄」）
+           被压缩并与相邻条目重叠。 -->
+    <solid android:color="@color/white_30" />
+    <corners android:radius="18dp" />
+</shape>

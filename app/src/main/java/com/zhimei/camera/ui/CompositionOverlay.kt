@@ -40,6 +40,12 @@ class CompositionOverlay @JvmOverloads constructor(
          */
         private const val BOTTOM_SAFE_RATIO = 0.75f
 
+        /**
+         * 底部面板（滤镜条）展开时的安全区比例：再上移一档，
+         * 避免提示文字与滤镜条落在同一横带互相遮挡（2026-09-30 真机截图发现）。
+         */
+        private const val BOTTOM_SAFE_RATIO_PANEL = 0.58f
+
         /** 水平校正条的「已摆正」容差（度）：小于它判为平了（变绿） */
         private const val LEVEL_TOLERANCE_DEG = 1.5f
     }
@@ -68,6 +74,12 @@ class CompositionOverlay @JvmOverloads constructor(
     // 动态指引信息
     private var guideText: String? = null
     private var tipText: String? = null
+
+    /**
+     * 提示文字的底部锚定比例（★ 主线程独占）。
+     * 默认 [BOTTOM_SAFE_RATIO]；滤镜面板展开时切到 [BOTTOM_SAFE_RATIO_PANEL]（上移）。
+     */
+    private var bottomSafeRatio = BOTTOM_SAFE_RATIO
 
     // 引导箭头
     private var arrowStartX = 0f
@@ -270,7 +282,9 @@ class CompositionOverlay @JvmOverloads constructor(
             //   本 overlay 是全屏的，而屏幕底部约 1/4 被滤镜条 + 快门按钮等控制 UI 覆盖，
             //   原先固定画在 "h-180~h-110"，文字正好压在快门按钮上（用户看到
             //   "提示线在拍照按钮那"）。改为按比例锚定在滤镜条上方（h * 0.75 处）。
-            val safeBottom = h * BOTTOM_SAFE_RATIO
+            // ★ 2026-09-30：滤镜面板展开时该比例上移到 0.58 —— 否则提示文字与
+            //   滤镜条目（同一横带）叠在一起、互相看不清（见 setBottomPanelOpen）。
+            val safeBottom = h * bottomSafeRatio
             val half = guideTextPaint.measureText(text) / 2 + 16f
             guideTextBgRect.set(w / 2 - half, safeBottom - 52f, w / 2 + half, safeBottom - 4f)
             canvas.drawRoundRect(guideTextBgRect, 8f, 8f, guideTextBgPaint)
@@ -279,7 +293,7 @@ class CompositionOverlay @JvmOverloads constructor(
 
         tipText?.let { text ->
             // 副提示在主提示下方 54px，同样位于安全区之上（见上注释）
-            canvas.drawText(text, w / 2, h * BOTTOM_SAFE_RATIO + 36f, tipTextPaint)
+            canvas.drawText(text, w / 2, h * bottomSafeRatio + 36f, tipTextPaint)
         }
     }
 
@@ -637,6 +651,20 @@ class CompositionOverlay @JvmOverloads constructor(
         if (levelVisible == visible && abs(levelRollDeg - rollDeg) < 0.1f) return
         levelRollDeg = rollDeg
         levelVisible = visible
+        invalidate()
+    }
+
+    /**
+     * 底部面板（滤镜条）是否展开 —— 展开时把构图提示文字上移一档。
+     *
+     * 2026-09-30 真机截图发现：提示文字原先锚定 h×0.75，而滤镜条（条目 + 强度行）
+     * 正好在同一横带，两者叠在一起互相看不清。上移到 [BOTTOM_SAFE_RATIO_PANEL] 后错开。
+     */
+    fun setBottomPanelOpen(open: Boolean) {
+        val ratio = if (open) BOTTOM_SAFE_RATIO_PANEL else BOTTOM_SAFE_RATIO
+        if (bottomSafeRatio == ratio) return
+        bottomSafeRatio = ratio
+        Log.d(TAG, "底部面板${if (open) "展开" else "收起"}，提示文字锚定比例 → $ratio")
         invalidate()
     }
 
