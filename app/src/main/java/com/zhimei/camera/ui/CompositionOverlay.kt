@@ -14,6 +14,9 @@ import android.view.View
 import android.view.animation.LinearInterpolator
 import com.zhimei.camera.R
 import com.zhimei.camera.ai.composition.GeometryRules.SubjectBox
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
 
 class CompositionOverlay @JvmOverloads constructor(
     context: Context,
@@ -36,6 +39,9 @@ class CompositionOverlay @JvmOverloads constructor(
          * 主/副提示统一锚定在 [h × 0.75] 附近（滤镜条上方），与具体机型像素解耦。
          */
         private const val BOTTOM_SAFE_RATIO = 0.75f
+
+        /** 水平校正条的「已摆正」容差（度）：小于它判为平了（变绿） */
+        private const val LEVEL_TOLERANCE_DEG = 1.5f
     }
 
     /**
@@ -79,6 +85,11 @@ class CompositionOverlay @JvmOverloads constructor(
     // 中间连线；移动手机让白点套进圆圈即对齐变绿。
     private var currentBox: SubjectBox? = null
     private var targetBox: SubjectBox? = null
+
+    // ★ 水平校正条（2026-09-30，对齐 Doka/Mola）：
+    // rollDeg = 手机绕镜头光轴的倾斜角（来自 LevelMonitor）；visible=false 时不画。
+    private var levelRollDeg = 0f
+    private var levelVisible = false
 
     // 画笔
     private val linePaint = Paint().apply {
@@ -182,6 +193,14 @@ class CompositionOverlay @JvmOverloads constructor(
         pathEffect = DashPathEffect(floatArrayOf(12f, 10f), 0f)
     }
 
+    /** ★ 水平校正条（2026-09-30）：摆正变绿、歪了琥珀黄 */
+    private val levelLinePaint = Paint().apply {
+        color = COLOR_FRAME_IDLE
+        strokeWidth = 3f
+        style = Paint.Style.STROKE
+        isAntiAlias = true
+    }
+
     private val arrowPath = Path()
 
     /**
@@ -223,6 +242,11 @@ class CompositionOverlay @JvmOverloads constructor(
         // ★ Mola 式「白点套圆圈」引导（2026-09-25）：在构图线之上绘制
         targetBox?.let { target ->
             drawGuideTarget(canvas, target, w, h)
+        }
+
+        // ★ 水平校正条（2026-09-30）：画在构图线之上、提示文字之下
+        if (levelVisible) {
+            drawLevelIndicator(canvas, w, h)
         }
 
         guideText?.let { text ->
@@ -450,6 +474,36 @@ class CompositionOverlay @JvmOverloads constructor(
         }
     }
 
+    /**
+     * 绘制水平校正条（2026-09-30，对齐 Doka/Mola）。
+     *
+     * 线表示「世界水平方向」在屏幕上的呈现：手机倾斜 [levelRollDeg] 时线跟着倾斜；
+     * 摆正（|roll| ≤ [LEVEL_TOLERANCE_DEG]）时线变绿，提示可以按快门。
+     * 两端各画一段**垂直短线**，摆正时它们呈竖直 —— 便于判断"是不是真的平了"。
+     */
+    private fun drawLevelIndicator(canvas: Canvas, w: Float, h: Float) {
+        val cx = w / 2f
+        val cy = h / 2f
+        val halfLen = w * 0.28f
+        val rad = Math.toRadians(levelRollDeg.toDouble())
+        val cosR = cos(rad).toFloat()
+        val sinR = sin(rad).toFloat()
+        val dx = halfLen * cosR
+        val dy = halfLen * sinR
+
+        levelLinePaint.color =
+            if (abs(levelRollDeg) <= LEVEL_TOLERANCE_DEG) COLOR_FRAME_ALIGNED else COLOR_FRAME_IDLE
+
+        // 主线（世界水平方向）
+        canvas.drawLine(cx - dx, cy - dy, cx + dx, cy + dy, levelLinePaint)
+
+        // 两端垂直短线
+        val ndx = -sinR * 14f
+        val ndy = cosR * 14f
+        canvas.drawLine(cx - dx - ndx, cy - dy - ndy, cx - dx + ndx, cy - dy + ndy, levelLinePaint)
+        canvas.drawLine(cx + dx - ndx, cy + dy - ndy, cx + dx + ndx, cy + dy + ndy, levelLinePaint)
+    }
+
     // ===== 公开方法 =====
 
     fun toggleVisibility() {
@@ -548,6 +602,19 @@ class CompositionOverlay @JvmOverloads constructor(
         // View 从窗口移除时停掉动画，避免泄漏
         breatheAnimator?.cancel()
         breatheAnimator = null
+    }
+
+    /**
+     * 设置水平校正条（★ 主线程，数据来自 [com.zhimei.camera.ai.level.LevelMonitor]）。
+     *
+     * @param rollDeg 手机绕镜头光轴的倾斜角（度）
+     * @param visible false = 俯仰过大（读数不可靠）→ 隐藏水平条
+     */
+    fun setLevel(rollDeg: Float, visible: Boolean) {
+        if (levelVisible == visible && abs(levelRollDeg - rollDeg) < 0.1f) return
+        levelRollDeg = rollDeg
+        levelVisible = visible
+        invalidate()
     }
 
     fun setVisible(visible: Boolean) {

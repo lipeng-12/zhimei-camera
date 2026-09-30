@@ -36,10 +36,13 @@ import com.zhimei.camera.ai.composition.FrameRecommender
 import com.zhimei.camera.ai.composition.GeometryRules
 import com.zhimei.camera.ai.composition.GeometryRules.SubjectBox
 import com.zhimei.camera.ai.face.FaceDetector
+import com.zhimei.camera.ai.guidance.ClutterAdvisor
 import com.zhimei.camera.ai.guidance.GuidanceAdvisor
 import com.zhimei.camera.ai.guidance.LightingAdvisor
 import com.zhimei.camera.ai.guidance.PortraitAdvisor
+import com.zhimei.camera.ai.guidance.PoseTips
 import com.zhimei.camera.ai.guidance.ShiftAdvisor
+import com.zhimei.camera.ai.level.LevelMonitor
 import com.zhimei.camera.ai.pose.PoseAdvisor
 import com.zhimei.camera.ai.pose.PoseDetector
 import com.zhimei.camera.ai.rules.SceneRuleEngine
@@ -324,6 +327,28 @@ class MainActivity : AppCompatActivity() {
     /** 「读不到变焦范围」只告警一次，避免每次捏合刷屏（★ 主线程独占） */
     private var zoomUnavailableLogged = false
 
+    /**
+     * 水平仪（2026-09-30，对齐 Doka/Mola 的水平校正条）。
+     * 重力传感器 → 倾斜角 → 构图层画水平线。设备无传感器时为 null（静默降级）。
+     */
+    private var levelMonitor: LevelMonitor? = null
+
+    // ===== 手动指定主体（2026-09-30，对齐 Mola「手动选主体」）=====
+
+    /** 用户手动指定的主体框（★ 主线程独占）；null 表示使用自动检测 */
+    private var manualSubject: SubjectBox? = null
+
+    /** 手动主体的失效时间戳（★ 主线程独占），超时后回落到自动检测 */
+    private var manualSubjectUntilMs = 0L
+
+    // ===== 姿势小贴士轮换（2026-09-30，对齐 Doka「人像姿势库」）=====
+
+    /** 当前贴士序号（★ 主线程独占），循环取自 [PoseTips] */
+    private var poseTipIndex = 0
+
+    /** 上次切换贴士的时间戳（★ 主线程独占） */
+    private var lastPoseTipAtMs = 0L
+
     // ===== M3 集成：指导文案呈现（文案合成 + 防抖 + 淡入淡出）=====
     // 线程分工：文案合成（纯函数）与 UI 呈现都收口到主线程。
 
@@ -466,6 +491,25 @@ class MainActivity : AppCompatActivity() {
         private const val PERSON_HOLD_MS = 2500L
 
         /**
+         * 手动指定主体的保持时长（毫秒，2026-09-30）。
+         *
+         * 用户点一下画面指定主体后，这段时间内**优先于自动检测**（AI 选错时的人工纠正）。
+         * 超时后自动回到自动检测，避免用户忘记取消、主体长期锁在错误位置。
+         */
+        private const val MANUAL_SUBJECT_HOLD_MS = 8000L
+
+        /** 手动指定主体时构造的框边长（占画面比例） */
+        private const val MANUAL_SUBJECT_SIZE = 0.30f
+
+        /**
+         * 姿势小贴士轮换间隔（毫秒，2026-09-30，对齐 Doka「人像姿势库」）。
+         *
+         * 只在「画面里有主体 + 当前无更高优先级建议」时展示，按此间隔换下一条。
+         * 12 秒既能让人读完，又不会频繁变动干扰取景。
+         */
+        private const val POSE_TIP_INTERVAL_MS = 12000L
+
+        /**
          * 面部几何的最长可用时长（毫秒，M6-05 大眼）。
          *
          * 帧分析每 500ms 一次，所以 1500ms 相当于"最近 3 次分析里出现过人脸"。
@@ -600,6 +644,9 @@ class MainActivity : AppCompatActivity() {
 
         // ★ 手动变焦（M4-05，2026-09-25）：双指捏合缩放画面 + 倍数显示（点击复位 1x）
         setupZoomGesture()
+
+        // ★ 水平校正条（2026-09-30）：重力传感器 → 构图层画水平线
+        setupLevelIndicator()
 
         // 模式切换（M8-01）：拍照 ⇄ 录像。切换会重新绑定相机，几百毫秒，期间按钮禁用
         binding.btnMode.setOnClickListener {
@@ -1380,8 +1427,14 @@ class MainActivity : AppCompatActivity() {
      * ④ [CompositionOverlay.setGuideTarget] 绘制（Mola 式白点套圆圈，未对齐黄、对齐绿）
      */
     private fun updateGuideFrame(subjectBox: SubjectBox?) {
+        // ★ 手动指定主体优先（2026-09-30，对齐 Mola「手动选主体」）：
+        //   用户点过目标时，用手动框覆盖自动检测；超时后自动回落，避免长期锁死在错误位置。
+        val nowMs = SystemClock.elapsedRealtime()
+        val manual = manualSubject?.takeIf { nowMs < manualSubjectUntilMs }
+        val effective = manual ?: subjectBox
+
         // ① 追踪
-        trackState = SubjectTracker.update(trackState, subjectBox)
+        trackState = SubjectTracker.update(trackState, effective)
         val tracked = trackState.box
 
         if (tracked == null) {
@@ -1617,10 +1670,14 @@ class MainActivity : AppCompatActivity() {
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> gestureWasPinch = false
                 MotionEvent.ACTION_UP ->
-                    // 单击（本次未发生捏合）→ 收起滤镜面板：用户诉求"点一下画面即可收起"
-                    if (!gestureWasPinch && binding.filterPanel.visibility == View.VISIBLE) {
-                        Log.d(TAG, "点击预览区：收起滤镜面板")
-                        toggleFilterPanel()
+                    if (!gestureWasPinch) {
+                        // 单击：面板开着 → 收起（用户诉求）；面板已收起 → 手动指定主体
+                        if (binding.filterPanel.visibility == View.VISIBLE) {
+                            Log.d(TAG, "点击预览区：收起滤镜面板")
+                            toggleFilterPanel()
+                        } else {
+                            onPreviewTap(event.x, event.y)
+                        }
                     }
             }
             detector.onTouchEvent(event)
@@ -1640,10 +1697,49 @@ class MainActivity : AppCompatActivity() {
         Log.d(TAG, "手动变焦手势已就绪（双指捏合缩放，点击倍数复位）")
     }
 
+    /**
+     * 初始化水平校正条（★ 主线程，2026-09-30）。
+     *
+     * 重力传感器算手机倾斜角 → 构图层画水平线（摆正变绿）。设备无传感器时静默降级。
+     */
+    private fun setupLevelIndicator() {
+        val monitor = LevelMonitor(this) { rollDeg, visible ->
+            // 回调在主线程（注册线程即主线程），可直接刷 UI
+            binding.compositionOverlay.setLevel(rollDeg, visible)
+        }
+        levelMonitor = monitor
+        monitor.start()
+        Log.d(TAG, "水平校正条初始化: 可用=${monitor.isAvailable}")
+    }
+
     /** 更新变焦倍数显示（★ 主线程）：1x 显示整数，其余保留一位小数。 */
     private fun updateZoomLabel(ratio: Float) {
         binding.tvZoom.text =
             if (ratio < 1.05f) "1x" else String.format(Locale.US, "%.1fx", ratio)
+    }
+
+    /**
+     * 预览区单击（★ 主线程，2026-09-30）。
+     *
+     * 「手动指定主体」：把点击位置当作用户想拍的目标，**优先于自动检测** ——
+     * 对齐 Mola 的「AI 选的不合意可自己圈」。超时（[MANUAL_SUBJECT_HOLD_MS]）后自动失效。
+     */
+    private fun onPreviewTap(x: Float, y: Float) {
+        val w = binding.compositionOverlay.width
+        val h = binding.compositionOverlay.height
+        if (w <= 0 || h <= 0) return
+        val nx = (x / w).coerceIn(0f, 1f)
+        val ny = (y / h).coerceIn(0f, 1f)
+        val size = MANUAL_SUBJECT_SIZE
+        val left = (nx - size / 2f).coerceIn(0f, 1f - size)
+        val top = (ny - size / 2f).coerceIn(0f, 1f - size)
+        manualSubject = SubjectBox(left, top, left + size, top + size)
+        manualSubjectUntilMs = SystemClock.elapsedRealtime() + MANUAL_SUBJECT_HOLD_MS
+        Log.i(
+            TAG,
+            "手动指定主体：点击=(${String.format(Locale.US, "%.2f", nx)}, " +
+                    "${String.format(Locale.US, "%.2f", ny)})，保持 ${MANUAL_SUBJECT_HOLD_MS}ms"
+        )
     }
 
     /**
@@ -1730,10 +1826,37 @@ class MainActivity : AppCompatActivity() {
             LightingAdvisor.diagnose(gray, grayWidth, grayHeight, box).advices
         } else emptyList()
 
-        // ④ 合成 + 防抖 + 显示
-        val message = GuidanceAdvisor.compose(shift, portraitAdvices, lightingAdvices, poseAdvices)
+        // ③b 背景杂乱建议（2026-09-30，对齐 Mola）：灰度 + 追踪主体框；
+        //     ★ 无主体时不诊断（见 ClutterAdvisor 的保守策略说明）
+        val clutterAdvices = if (gray != null && grayWidth > 0 && grayHeight > 0) {
+            ClutterAdvisor.diagnose(gray, grayWidth, grayHeight, tracked).advices
+        } else emptyList()
+
+        // ④ 合成
+        val message = GuidanceAdvisor.compose(
+            shift, portraitAdvices, lightingAdvices, poseAdvices, clutterAdvices
+        )
+
+        // ④b 姿势小贴士（2026-09-30，对齐 Doka「人像姿势库」）：
+        //     仅当「画面里有主体 + 当前没有更高优先级的建议」时展示，按 [POSE_TIP_INTERVAL_MS] 轮换；
+        //     未到间隔则**保持当前贴士**（不闪）。有构图/光线/杂乱/姿势建议时自动让位。
+        val hasSubject = person != null || face != null
+        var candidate = message.text
+        if (candidate == null && hasSubject) {
+            val nowTip = SystemClock.elapsedRealtime()
+            if (nowTip - lastPoseTipAtMs >= POSE_TIP_INTERVAL_MS || !PoseTips.isPoseTip(guideMessage)) {
+                lastPoseTipAtMs = nowTip
+                poseTipIndex++
+                candidate = PoseTips.pick(poseTipIndex)
+                Log.i(TAG, "姿势小贴士: $candidate")
+            } else {
+                candidate = guideMessage
+            }
+        }
+
+        // ⑤ 防抖 + 显示
         val now = SystemClock.elapsedRealtime()
-        val shown = GuidanceAdvisor.next(message.text, guideMessage, guideMessageSwitchAtMs, now)
+        val shown = GuidanceAdvisor.next(candidate, guideMessage, guideMessageSwitchAtMs, now)
         if (shown != guideMessage) {
             guideMessageSwitchAtMs = now
             Log.i(TAG, "指导文案切换: ${guideMessage ?: "(无)"} → ${shown ?: "(无)"}")
@@ -2268,6 +2391,9 @@ class MainActivity : AppCompatActivity() {
         }
         // GPU 滤镜管线（M5-01）：停止渲染线程并释放 EGL/纹理等 GL 资源
         GlFilterPipeline.release()
+        // 水平仪（2026-09-30）：注销传感器监听，避免页面销毁后仍回调刷 UI
+        levelMonitor?.stop()
+        levelMonitor = null
         // 拍照管线（M1-07 第 2 步拆出）：停止拍照线程。它与分析线程相互独立，
         // 各自 awaitTermination，互不阻塞。
         if (::captureHandler.isInitialized) {

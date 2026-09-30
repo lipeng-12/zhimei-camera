@@ -110,6 +110,13 @@ object GuidanceAdvisor {
         PoseAdvisor.Advice.BODY_TOO_LARGE -> "离远一点，人物太近"
     }
 
+    /**
+     * 背景杂乱建议 → 中文（2026-09-30，对齐 Mola「剔除杂乱背景」）。
+     */
+    fun clutterText(advice: ClutterAdvisor.Advice): String = when (advice) {
+        ClutterAdvisor.Advice.BACKGROUND_CLUTTERED -> "背景有点乱，换个角度或靠近主体"
+    }
+
     // ===== 优先级 =====
 
     /** 构图（位移）优先级：最基础，最高 */
@@ -117,6 +124,9 @@ object GuidanceAdvisor {
 
     /** 光线优先级：其次 */
     const val PRIORITY_LIGHTING = 10
+
+    /** 背景杂乱优先级（2026-09-30）：光线之后、身体姿势之前 */
+    const val PRIORITY_CLUTTER = 12
 
     /** 身体姿势优先级（M8-03）：身体歪/远近，比脸部微调更重要 */
     const val PRIORITY_POSE = 15
@@ -138,7 +148,8 @@ object GuidanceAdvisor {
         shift: ShiftAdvisor.Shift?,
         portraitAdvices: List<PortraitAdvisor.Advice>,
         lightingAdvices: List<LightingAdvisor.Advice>,
-        poseAdvices: List<PoseAdvisor.Advice> = emptyList()
+        poseAdvices: List<PoseAdvisor.Advice> = emptyList(),
+        clutterAdvices: List<ClutterAdvisor.Advice> = emptyList()
     ): Message {
         var bestText: String? = null
         var bestPriority = Int.MAX_VALUE
@@ -156,6 +167,12 @@ object GuidanceAdvisor {
         if (lightingAdvices.isNotEmpty() && PRIORITY_LIGHTING < bestPriority) {
             bestPriority = PRIORITY_LIGHTING
             bestText = lightingText(lightingAdvices.first())
+        }
+
+        // 背景杂乱（2026-09-30）
+        if (clutterAdvices.isNotEmpty() && PRIORITY_CLUTTER < bestPriority) {
+            bestPriority = PRIORITY_CLUTTER
+            bestText = clutterText(clutterAdvices.first())
         }
 
         // 身体姿势（M8-03）
