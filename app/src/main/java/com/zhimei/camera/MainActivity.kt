@@ -49,7 +49,9 @@ import com.zhimei.camera.ai.pose.PoseDetector
 import com.zhimei.camera.ai.rules.SceneRuleEngine
 import com.zhimei.camera.ai.subject.SubjectDetector
 import com.zhimei.camera.ai.tracking.SubjectTracker
+import com.zhimei.camera.ai.zoom.AutoZoomController
 import com.zhimei.camera.ai.zoom.FocalRecommender
+import com.zhimei.camera.ai.zoom.TargetAlignAdvisor
 import com.zhimei.camera.beauty.BeautyProcessor
 import com.zhimei.camera.beauty.BigEyeWarp
 import com.zhimei.camera.beauty.FaceGeometry
@@ -314,6 +316,27 @@ class MainActivity : AppCompatActivity() {
      */
     private var manualZoomUntilMs = 0L
 
+    // ===== 2026-10-03：Doka 式「对准圆圈 + 自动拉近」=====
+    // 交互模型：用户只做一件事 —— 转动手机把白点（主体中心）套进圆圈（推荐锚点）。
+    // 套准后相机自动逐级推近，直到主体占比合适为止。
+    // 判定在 TargetAlignAdvisor（纯函数），级进决策在 AutoZoomController（纯函数），本类只做编排。
+
+    /** 对准状态（★ 主线程独占） */
+    private var targetAlignState = TargetAlignAdvisor.State.SEARCHING
+
+    /** 上次自动拉近的时间戳（冷却判断用，★ 主线程独占） */
+    private var autoZoomAtMs = 0L
+
+    /** 对准成功的那一刻（用于只播一次脉冲反馈，★ 主线程独占） */
+    private var lastAlignedAtMs = 0L
+
+    /** 当前给用户的顶部对准提示（★ 主线程独占，避免重复下发同一文案） */
+    private var currentTopHint: String? = null
+
+    /** 顶部提示上次切换的时间戳（节流用，★ 主线程独占） */
+    private var topHintAtMs = 0L
+
+
     /** 双指捏合手势检测器（★ 主线程独占），在 [setupUI] 中初始化 */
     private var scaleDetector: ScaleGestureDetector? = null
 
@@ -543,6 +566,23 @@ class MainActivity : AppCompatActivity() {
         private const val MANUAL_SUBJECT_SIZE = 0.30f
 
         /**
+         * 顶部对准提示的文案（2026-10-03，对标 Doka）。
+         *
+         * 只有一句话：告诉用户"把白点转进圆圈"。用户不需要理解构图规则 ——
+         * 这正是 Doka 那套交互最省心的地方。
+         */
+        private const val HINT_ALIGN_TARGET = "请对准彩色圆环"
+
+        /**
+         * 顶部提示的**最小切换间隔**（毫秒，2026-10-03）。
+         *
+         * 对准状态在白点掠过圆圈边缘时会反复翻转（即使有滞回也可能在极端抖动下翻转），
+         * 提示文案若跟着逐帧切换就会闪。加一道节流：同一文案在此时长内不重复下发，
+         * 状态确实稳定变化时才切换（与 PERSON_HOLD_MS 是同一类防抖思路）。
+         */
+        private const val TOP_HINT_THROTTLE_MS = 800L
+
+        /**
          * 姿势小贴士轮换间隔（毫秒，2026-09-30，对齐 Doka「人像姿势库」）。
          *
          * 只在「画面里有主体 + 当前无更高优先级建议」时展示，按此间隔换下一条。
@@ -722,7 +762,7 @@ class MainActivity : AppCompatActivity() {
                     focalSwitchAtMs = SystemClock.elapsedRealtime()
                     // M4-05：手动变焦状态同步复位（相机重新绑定后倍数回到 1.0x）
                     currentZoomRatio = 1f
-                    updateZoomLabel(1f)
+                    updateZoomLabel()
                     Log.d(TAG, "切换镜头后复位焦段档位为 ${focalTier.displayName}")
                 }
             }
@@ -1564,6 +1604,13 @@ class MainActivity : AppCompatActivity() {
                 alignState = AlignmentStateMachine.State.NOT_ALIGNED
                 binding.compositionOverlay.setGuideTarget(null, null, false)
             }
+            // ★ 主体丢失时收起顶部对准提示（没目标可对准，催用户对准反而困惑）
+            //   并复位对准状态，等主体回来重新开始
+            if (targetAlignState != TargetAlignAdvisor.State.SEARCHING) {
+                Log.d(TAG, "主体丢失，对准状态复位")
+                targetAlignState = TargetAlignAdvisor.State.SEARCHING
+            }
+            updateTopAlignHint(null)
             return
         }
 
@@ -1583,7 +1630,107 @@ class MainActivity : AppCompatActivity() {
 
         // ⑤ 智能焦段推荐（M4-04）：主体占比 → 焦段档位（滞回 + 冷却防抖）
         updateFocalTier(tracked)
+
+        // ⑥ ★ Doka 式「对准圆圈 + 自动拉近」（2026-10-03）：
+        //    以**推荐框中心**为圆圈目标，以**当前主体中心**为白点，判定是否套准；
+        //    套准后由 AutoZoomController 逐级推近。
+        updateTargetAlign(tracked, smoothed)
     }
+
+    /**
+     * ★ Doka 式「对准圆圈 + 自动拉近」编排（2026-10-03）。
+     *
+     * 三步：
+     * ① [TargetAlignAdvisor.next] 判定「白点是否套进圆圈」（进入严格 / 退出宽容，带滞回）；
+     * ② 状态**由未对准变已对准**的那一刻播一次脉冲 + 记时间戳（只在跳变时播，不每帧播）；
+     * ③ [AutoZoomController.next] 决定是否推近一级并发下变焦，同时更新顶部提示文案。
+     *
+     * ★ 与 M4-04 焦段推荐的关系：两者都写变焦，但入口互斥 ——
+     *   [AutoZoomController] 只在**已对准**时动手（用户完成动作后才帮忙），
+     *   [updateFocalTier] 则要求「未在手动变焦让位期内」。
+     *   为避免两股力量同时下发，对准成功后本方法会给 [manualZoomUntilMs] 续期，
+     *   让 ④ 那条老路自然让位（用户看到的是"我在对准 → 相机稳稳推近"，而非两个系统抢镜头）。
+     */
+    private fun updateTargetAlign(tracked: SubjectBox, target: SubjectBox) {
+        // ① 判定对准（用画面宽高比校正距离，避免竖屏下纵横向尺度不等价）
+        val aspect = if (binding.previewView.height > 0) {
+            binding.previewView.width.toFloat() / binding.previewView.height
+        } else 1f
+        val dist = TargetAlignAdvisor.alignDistance(tracked, target, aspect)
+        val prevState = targetAlignState
+        targetAlignState = TargetAlignAdvisor.next(targetAlignState, dist)
+        val aligned = TargetAlignAdvisor.isAligned(targetAlignState)
+
+        // ② 刚对准的那一帧：播脉冲 + 记录时间戳
+        if (aligned && prevState != TargetAlignAdvisor.State.ALIGNED) {
+            val nowMs = SystemClock.elapsedRealtime()
+            lastAlignedAtMs = nowMs
+            binding.compositionOverlay.playAlignPulse()
+            Log.i(
+                TAG,
+                "★ 对准成功: 距离=${String.format(Locale.US, "%.3f", dist)}, " +
+                        "主体占比=${String.format(Locale.US, "%.3f", AutoZoomController.subjectRatio(tracked))}"
+            )
+        }
+
+        // ③ 自动拉近决策
+        val now = SystemClock.elapsedRealtime()
+        val bounds = CameraZoomController.zoomBounds(cameraController.camera)
+        val currentZoom = bounds?.current ?: currentZoomRatio
+        val maxZoom = bounds?.max ?: AutoZoomController.MAX_ZOOM
+        val manualActive = now < manualZoomUntilMs
+
+        val plan = AutoZoomController.next(
+            aligned = aligned,
+            subjectBox = tracked,
+            currentZoom = currentZoom,
+            maxZoom = maxZoom,
+            sinceLastStepMs = now - autoZoomAtMs,
+            manualZoomActive = manualActive
+        )
+
+        if (plan.moved && plan.targetRatio != null) {
+            val applied = CameraZoomController.setZoomRatio(cameraController.camera, plan.targetRatio)
+            if (applied != null) {
+                autoZoomAtMs = now
+                currentZoomRatio = applied
+                // ★ 让老路（M4-04 三档焦段）在这段时间内消停，避免与自动拉近抢镜头
+                manualZoomUntilMs = now + AutoZoomController.STEP_COOLDOWN_MS
+                updateZoomLabel()
+                Log.i(
+                    TAG,
+                    "★ 自动拉近: ${String.format(Locale.US, "%.2fx", applied)} " +
+                            "(主体占比=${String.format(Locale.US, "%.3f", AutoZoomController.subjectRatio(tracked))})"
+                )
+            }
+        }
+
+        // ④ 顶部提示：**优先报进度**（"继续拉近 / 已到最大变焦"），这样用户能看到对准后的反应；
+        //    没有进度提示时才显示"请对准圆环"（首次引导、对准后仍偏小但冷却中等）。
+        //    ★ 顺序反了的话，"请对准圆环"会永远盖住进度提示 —— 用户以为对准没生效。
+        val hint = plan.hint ?: if (!aligned) HINT_ALIGN_TARGET else null
+        updateTopAlignHint(hint)
+    }
+
+    /**
+     * 下发顶部对准提示（★ 主线程，带节流防闪，2026-10-03）。
+     *
+     * @param text null 表示隐藏提示
+     */
+    private fun updateTopAlignHint(text: String?) {
+        if (currentTopHint == text) return
+        val now = SystemClock.elapsedRealtime()
+        // ★ 节流：同一文案在 TOP_HINT_THROTTLE_MS 内不重复下发；
+        //   但"变 null（隐藏）"与"从隐藏变显示"必须立刻生效 —— 前者是主体丢了、
+        //   后者是用户需要立刻看到指引，都不该等节流窗口。
+        if (text != null && currentTopHint != null && now - topHintAtMs < TOP_HINT_THROTTLE_MS) {
+            return
+        }
+        currentTopHint = text
+        topHintAtMs = now
+        binding.compositionOverlay.setTopHint(text)
+    }
+
 
     // ===== M5-05：构图就绪自动拍摄（规格 A6）=====
 
@@ -1776,7 +1923,7 @@ class MainActivity : AppCompatActivity() {
                 currentZoomRatio = applied
                 // 让 AI 自动焦段退让，避免「用户刚放大、AI 立刻拽回去」
                 manualZoomUntilMs = SystemClock.elapsedRealtime() + MANUAL_ZOOM_HOLD_MS
-                updateZoomLabel(applied)
+                updateZoomLabel()
                 return true
             }
 
@@ -1819,7 +1966,7 @@ class MainActivity : AppCompatActivity() {
                 ?: return@setOnClickListener
             currentZoomRatio = applied
             manualZoomUntilMs = SystemClock.elapsedRealtime() + MANUAL_ZOOM_HOLD_MS
-            updateZoomLabel(applied)
+            updateZoomLabel()
             Log.i(TAG, "变焦复位到 1x")
         }
 
@@ -1842,7 +1989,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** 更新变焦倍数显示（★ 主线程）：1x 显示整数，其余保留一位小数。 */
-    private fun updateZoomLabel(ratio: Float) {
+    private fun updateZoomLabel() {
+        val ratio = currentZoomRatio
         binding.tvZoom.text =
             if (ratio < 1.05f) "1x" else String.format(Locale.US, "%.1fx", ratio)
     }
@@ -2270,7 +2418,7 @@ class MainActivity : AppCompatActivity() {
             isVideoMode = target == CameraController.CameraMode.VIDEO
             // M4-05：模式切换会重新绑定相机，变焦回到 1.0x —— 同步复位显示与实际值
             currentZoomRatio = 1f
-            updateZoomLabel(1f)
+            updateZoomLabel()
             Log.i(TAG, "已进入${target.desc}模式: ${cameraController.summary()}")
             updateModeUi()
         }
@@ -2342,6 +2490,9 @@ class MainActivity : AppCompatActivity() {
         // ★ 2026-09-25：改用 setVisible（只停绘制、不改 View 可见性）—— 构图层承担着
         //   「双指捏合变焦 / 点画面收面板」的手势接收，置 GONE 会让录像模式下手势整体失效。
         binding.compositionOverlay.setVisible(!video)
+        // ★ 顶部对准提示（2026-10-03）：录像模式不绑帧分析 → 对准判定没有数据源，
+        //   必须连同提示一起清掉，否则会残留一句"请对准彩色圆环"而永远不更新。
+        if (video) updateTopAlignHint(null)
         // ★ 参数面板（2026-09-30 改版）：录像模式下参数调节无意义（那些参数挂在
         //   ImageCapture 上），连把手一起藏掉，避免点开一个空壳面板。
         binding.btnParamsHandle.visibility = if (video) View.GONE else View.VISIBLE

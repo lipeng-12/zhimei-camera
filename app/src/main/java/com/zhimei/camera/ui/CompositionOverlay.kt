@@ -48,6 +48,17 @@ class CompositionOverlay @JvmOverloads constructor(
 
         /** 水平校正条的「已摆正」容差（度）：小于它判为平了（变绿） */
         private const val LEVEL_TOLERANCE_DEG = 1.5f
+
+        /**
+         * ★ 顶部对准提示条的锚定纵坐标比例（2026-10-03，对标 Doka）。
+         *
+         * Doka 把「请对准彩色圆环」固定在画面顶部约 1/8 处 —— 那里是视觉上最不干扰
+         * 取景的位置，且离顶部的相机按钮有距离。用比例而非固定像素，与机型解耦。
+         */
+        private const val TOP_HINT_RATIO = 0.115f
+
+        /** 对准成功后脉冲反馈的时长（毫秒） */
+        private const val ALIGN_PULSE_DURATION_MS = 520L
     }
 
     /**
@@ -225,6 +236,44 @@ class CompositionOverlay @JvmOverloads constructor(
         pathEffect = DashPathEffect(floatArrayOf(18f, 12f), 0f)
     }
 
+    // ===== ★ 顶部对准提示（2026-10-03，对标 Doka「请对准彩色圆环」）=====
+
+    /** 顶部提示文案（null = 不显示）；由上层按对准状态设置 */
+    private var topHintText: String? = null
+
+    private val topHintTextPaint = Paint().apply {
+        color = context.getColor(R.color.white)
+        textSize = 38f
+        isAntiAlias = true
+        textAlign = Paint.Align.CENTER
+    }
+
+    /** 顶部提示的胶囊底（深色半透明，保证亮背景下也读得清） */
+    private val topHintBgPaint = Paint().apply {
+        color = 0xB3000000.toInt()
+        isAntiAlias = true
+    }
+
+    /** 顶部提示胶囊的复用矩形（onDraw 内不分配对象） */
+    private val topHintRect = RectF()
+
+    /**
+     * ★ 对准成功脉冲（2026-10-03）：0~1 的进度，1 = 刚对准那一刻。
+     *
+     * 用一圈从圆圈边缘向外扩散的描边表达"锁定成功"，比单纯变色更有"咔嚓"的确认感
+     * （Doka 在套准时也有一圈扫过的反馈）。
+     */
+    private var alignPulseProgress = 1f
+    private var alignPulseAnimator: ValueAnimator? = null
+
+    /** 脉冲描边的画笔（透明度随进度衰减） */
+    private val alignPulsePaint = Paint().apply {
+        color = COLOR_FRAME_ALIGNED
+        strokeWidth = 5f
+        style = Paint.Style.STROKE
+        isAntiAlias = true
+    }
+
     /** 推荐取景框的复用矩形（onDraw 内不分配对象，2026-09-30） */
     private val framingBoxRect = RectF()
 
@@ -274,6 +323,19 @@ class CompositionOverlay @JvmOverloads constructor(
         // ★ 水平校正条（2026-09-30）：画在构图线之上、提示文字之下
         if (levelVisible) {
             drawLevelIndicator(canvas, w, h)
+        }
+
+        // ★ 顶部对准提示（2026-10-03，对标 Doka）：
+        //   画在构图提示文字**之前**，固定在画面顶部 —— 它是一句"操作指令"（请对准圆环），
+        //   不随底部安全区移动，位置稳定才容易被扫到。
+        topHintText?.let { text ->
+            val cx = w / 2f
+            val cy = h * TOP_HINT_RATIO
+            val half = topHintTextPaint.measureText(text) / 2 + 24f
+            val halfH = 30f
+            topHintRect.set(cx - half, cy - halfH, cx + half, cy + halfH)
+            canvas.drawRoundRect(topHintRect, halfH, halfH, topHintBgPaint)
+            canvas.drawText(text, cx, cy + 13f, topHintTextPaint)
         }
 
         guideText?.let { text ->
@@ -509,6 +571,15 @@ class CompositionOverlay @JvmOverloads constructor(
         } else {
             canvas.drawCircle(tx, ty, ringR, targetRingIdlePaint)
         }
+
+        // ★ 对准成功脉冲（2026-10-03）：一圈从圆圈边缘向外扩散并淡出的描边。
+        //   alignPulseProgress 从 0 → 1；半径随之从 ringR 扩到 ringR × 1.9，透明度 255 → 0。
+        if (alignPulseProgress < 1f) {
+            val p = alignPulseProgress.coerceIn(0f, 1f)
+            alignPulsePaint.alpha = ((1f - p) * 220f).toInt().coerceIn(0, 255)
+            alignPulsePaint.strokeWidth = 5f * (1f - p * 0.5f)
+            canvas.drawCircle(tx, ty, ringR * (1f + p * 0.9f), alignPulsePaint)
+        }
     }
 
     /**
@@ -639,6 +710,45 @@ class CompositionOverlay @JvmOverloads constructor(
         // View 从窗口移除时停掉动画，避免泄漏
         breatheAnimator?.cancel()
         breatheAnimator = null
+        alignPulseAnimator?.cancel()
+        alignPulseAnimator = null
+    }
+
+    /**
+     * 设置顶部对准提示文字（2026-10-03，对标 Doka「请对准彩色圆环」）。
+     *
+     * @param text 提示文案；null 表示隐藏（例如未检测到主体时不该催用户对准）
+     */
+    fun setTopHint(text: String?) {
+        if (topHintText == text) return
+        Log.d(TAG, "顶部对准提示: ${text ?: "(隐藏)"}")
+        topHintText = text
+        invalidate()
+    }
+
+    /**
+     * 触发一次「对准成功」脉冲反馈（2026-10-03）。
+     *
+     * 只在状态**由未对准变为已对准**的那一刻调用（由上层判断，不要每帧调用，
+     * 否则会变成持续闪烁）。
+     */
+    fun playAlignPulse() {
+        // ★ 已脱离窗口时不启动动画（同呼吸动画的教训：唯一取消点已过，动画将无人能停）
+        if (!isAttachedToWindow) {
+            Log.d(TAG, "已脱离窗口，跳过对准脉冲")
+            return
+        }
+        alignPulseAnimator?.cancel()
+        alignPulseAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = ALIGN_PULSE_DURATION_MS
+            interpolator = LinearInterpolator()
+            addUpdateListener { anim ->
+                alignPulseProgress = anim.animatedValue as Float
+                invalidate()
+            }
+            start()
+        }
+        Log.d(TAG, "播放对准成功脉冲")
     }
 
     /**
