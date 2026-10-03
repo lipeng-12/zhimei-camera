@@ -64,7 +64,8 @@
     <!-- 构图就绪自动拍摄（M5-05） -->
     <string name="auto_capture_off">自动拍摄：关</string>
     <string name="auto_capture_on">自动拍摄：开</string>
-    <string name="auto_capture_counting">构图就绪 · %d 秒后自动拍</string>
+    <string name="auto_capture_counting">%d 秒后自动拍摄</string>
+    <string name="auto_capture_counting_detail">构图已就绪，保持手机别动</string>
 
     <!-- 一键轻修（M6-08，规格 B3） -->
     <string name="auto_enhance_off">一键轻修：关</string>
@@ -183,9 +184,12 @@
     <string name="video_time_placeholder">00:00</string>
     <string name="take_video">开始录像</string>
     <string name="stop_video">停止录像</string>
-    <string name="video_switching">正在切换相机模式…</string>
-    <string name="video_mode_hint">录像模式 · 点圆点开始录制（最长 %d 分钟）</string>
-    <string name="video_recording_hint">正在录制 · 点方块停止并保存</string>
+    <string name="video_switching">正在切换相机模式</string>
+    <string name="video_switching_detail">需要重新绑定相机，请稍候</string>
+    <string name="video_mode_hint">点圆点开始录制</string>
+    <string name="video_mode_hint_detail">录像模式 · 最长 %d 分钟</string>
+    <string name="video_recording_hint">点方块停止并保存</string>
+    <string name="video_recording_hint_detail">正在录制中</string>
     <string name="video_play_failed">无法播放这段视频</string>
     <string name="video_switch_failed">切换模式失败，请重试</string>
     <string name="video_no_audio_hint">未授权麦克风，将录制无声视频（可在系统设置中开启）</string>

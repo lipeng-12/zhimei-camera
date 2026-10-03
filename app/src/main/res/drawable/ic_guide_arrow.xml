@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    指引卡片的方向箭头（2026-10-03）。
+
+    ★ 画成"朝右"的箭头（0°），运行时由 MainActivity 通过 rotation 属性转到目标方向
+      （见 GuidanceCard.Card.arrowDegrees）。这样**只需一张图**就能表示八个方向，
+      不必为 8 个朝向各存一份 drawable。
+
+    ★ 用白色填充（配合深色卡片底），viewBox 24x24 便于按任意尺寸缩放。
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M4,11h11.17l-4.88,-4.88L11.7,4.7l7.3,7.3l-7.3,7.3l-1.41,-1.42L15.17,13H4V11z" />
+</vector>

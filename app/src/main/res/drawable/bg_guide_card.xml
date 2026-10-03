@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    底部操作指引卡片背景（2026-10-03 改版）。
+
+    ★ 与旧的 bg_guide_text（white_30 半透明浅灰）的区别：
+    旧的在明亮画面（比如大太阳下的雪地/水边）几乎看不见字；
+    改成**深色半透明 + 大圆角**后，浅色画面下成"深底白字"、暗光下也能靠白字与边缘描边维持可读性。
+    这与相机页整体改深色底衬（IconButtonCamera）是同一套视觉语言。
+
+    圆角取 20dp（接近胶囊但保留"卡片"感）—— 因为要容纳两行文字，
+    纯胶囊（半径 = 高度一半）在内容高度变化时会显得比例失调。
+-->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <solid android:color="#B3000000" />
+    <corners android:radius="20dp" />
+    <stroke
+        android:width="0.5dp"
+        android:color="#33FFFFFF" />
+</shape>

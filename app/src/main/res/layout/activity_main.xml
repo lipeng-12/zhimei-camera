@@ -792,19 +792,72 @@
             android:thumbTint="@color/pink_light" />
     </LinearLayout>
 
-    <!-- 操作指引文字 -->
-    <TextView
+    <!--
+        操作指引卡片（2026-10-03 改版，对标 Doka 底部版式）
+
+        ★ 原来是单个 TextView 硬塞一整句话，观感差（老表反馈"不是很好"）。
+          现改为两行结构：
+          - 主行：图标 + 动作短语（短、显眼，回答"做什么"）
+          - 副行：一行小字说明（回答"挪多少 / 为什么"），无说明时自动隐藏
+
+        ★ tvGuide 这个名字**保留**（改版前就叫它，MainActivity 的调用点很多），
+          但现在它是**外层容器**（LinearLayout），内部才是两行 TextView。
+          这样调用方只需改成新方法，不需要认识新 id，也不影响既有约束锚点。
+    -->
+    <LinearLayout
         android:id="@+id/tvGuide"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:textColor="@color/white_70"
-        android:textSize="14sp"
-        android:background="@drawable/bg_guide_text"
-        android:padding="8dp"
+        android:orientation="vertical"
+        android:gravity="center_horizontal"
+        android:background="@drawable/bg_guide_card"
+        android:paddingStart="14dp"
+        android:paddingEnd="14dp"
+        android:paddingTop="9dp"
+        android:paddingBottom="9dp"
+        android:minWidth="150dp"
         android:visibility="gone"
         app:layout_constraintBottom_toTopOf="@id/tvZoom"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintEnd_toEndOf="parent"
-        android:layout_marginBottom="10dp" />
+        android:layout_marginBottom="10dp">
+
+        <!-- 主行：动作 -->
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
+
+            <ImageView
+                android:id="@+id/ivGuideIcon"
+                android:layout_width="17dp"
+                android:layout_height="17dp"
+                android:layout_marginEnd="7dp"
+                android:contentDescription="@null"
+                android:src="@drawable/ic_guide_arrow" />
+
+            <TextView
+                android:id="@+id/tvGuideAction"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:textColor="@color/white"
+                android:textSize="15sp"
+                android:textStyle="bold"
+                tools:text="向左边移动" />
+        </LinearLayout>
+
+        <!-- 副行：说明（无说明时整行隐藏，卡片自动变紧凑） -->
+        <TextView
+            android:id="@+id/tvGuideDetail"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:textColor="@color/white_70"
+            android:textSize="11sp"
+            android:visibility="gone"
+            tools:text="只需微调一点点" />
+    </LinearLayout>
+
 
 </androidx.constraintlayout.widget.ConstraintLayout>

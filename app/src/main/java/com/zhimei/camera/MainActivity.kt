@@ -42,6 +42,7 @@ import com.zhimei.camera.ai.composition.HoldSteadyTrigger
 import com.zhimei.camera.ai.face.FaceDetector
 import com.zhimei.camera.ai.guidance.ClutterAdvisor
 import com.zhimei.camera.ai.guidance.GuidanceAdvisor
+import com.zhimei.camera.ai.guidance.GuidanceCard
 import com.zhimei.camera.ai.guidance.LightingAdvisor
 import com.zhimei.camera.ai.guidance.PortraitAdvisor
 import com.zhimei.camera.ai.guidance.PoseTips
@@ -2105,13 +2106,16 @@ class MainActivity : AppCompatActivity() {
             AutoCaptureTrigger.Action.COUNTING -> {
                 val remain = autoCaptureTrigger.remainingMs(now)
                 val seconds = ((remain + 999L) / 1000L).toInt().coerceAtLeast(1)
-                val hint = getString(R.string.auto_capture_counting, seconds)
-                // 只在文案变化时更新（每帧重设 text 会让 TextView 无谓重绘）
-                if (binding.tvGuide.text != hint || binding.tvGuide.visibility != View.VISIBLE) {
-                    binding.tvGuide.animate().cancel()   // 取消可能残留的淡出动画
-                    binding.tvGuide.alpha = 1f
-                    binding.tvGuide.text = hint
-                    binding.tvGuide.visibility = View.VISIBLE
+                val action = getString(R.string.auto_capture_counting, seconds)
+                // 只在秒数变化时重绘（每帧重设 text 会让 TextView 无谓重绘）
+                if (binding.tvGuideAction.text != action || binding.tvGuide.visibility != View.VISIBLE) {
+                    showGuideCard(
+                        GuidanceCard.Card(
+                            action = action,
+                            detail = getString(R.string.auto_capture_counting_detail),
+                            icon = GuidanceCard.Icon.INFO
+                        )
+                    )
                 }
             }
 
@@ -2383,26 +2387,81 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 把指导文案显示到 [ActivityMainBinding.tvGuide]，带淡入淡出（M3-05）。
+     * 把指导文案显示到指引卡片（2026-10-03 改版），带淡入淡出。
      *
-     * ★ 只在主线程调用。文案为 null 时淡出隐藏，否则淡入显示。
+     * ★ 改版要点：以前这里直接 `tvGuide.text = text`（单个 TextView 塞一整句）。
+     * 现在 tvGuide 是**卡片容器**，内部两行：
+     * - 主行 `tvGuideAction`：图标 + 动作短语
+     * - 副行 `tvGuideDetail`：一行说明（无则隐藏，卡片自动变紧凑）
+     *
+     * 文案 → 卡片三要素的翻译**全部交给 [GuidanceCard]**（纯函数、有单测），
+     * 本方法只管"画出来"—— 保持"逻辑与渲染分离"的老规矩。
+     *
+     * @param text null 表示隐藏卡片
      */
     private fun showGuideMessage(text: String?) {
-        val tv = binding.tvGuide
-        if (text == null) {
-            if (tv.visibility == View.VISIBLE) {
-                tv.animate().alpha(0f).setDuration(200).withEndAction {
-                    tv.visibility = View.GONE
+        showGuideCard(GuidanceCard.cardOf(text))
+    }
+
+    /**
+     * 直接把一张卡片画出来（★ 主线程）。
+     *
+     * 拆出这一层是为了让 [updateAutoCapture] 的倒计时能绕过文案翻译、
+     * 直接给出一张"自己造"的卡片（倒计时文案不在 [GuidanceCard] 的映射表里，
+     * 走 [GuidanceCard.fallbackCard] 也能显示，但用专门构造的更贴切）。
+     *
+     * ★ 图标旋转：只有 [GuidanceCard.Icon.ARROW] 才应用 `rotation`；
+     * 其余图标必须显式归零，否则会**继承上一次箭头留下的角度**
+     * （ImageView 的 rotation 是控件属性，不随 drawable 变化复位）。
+     * 这正是"两个东西叠在一起"类问题的变种，故在此显式处理。
+     */
+    private fun showGuideCard(card: GuidanceCard.Card?) {
+        val container = binding.tvGuide
+        if (card == null || card.action.isEmpty()) {
+            if (container.visibility == View.VISIBLE) {
+                container.animate().alpha(0f).setDuration(200).withEndAction {
+                    container.visibility = View.GONE
                 }.start()
             }
             return
         }
-        tv.text = text
-        if (tv.visibility != View.VISIBLE) {
-            tv.alpha = 0f
-            tv.visibility = View.VISIBLE
-            tv.animate().alpha(1f).setDuration(200).start()
+
+        // ① 主行：图标 + 动作
+        binding.tvGuideAction.text = card.action
+        binding.ivGuideIcon.setImageResource(iconResOf(card.icon))
+        binding.ivGuideIcon.rotation =
+            if (card.icon == GuidanceCard.Icon.ARROW) card.arrowDegrees else 0f
+
+        // ② 副行：说明（为空则整行隐藏，卡片变紧凑）
+        val detail = card.detail
+        if (detail.isNullOrBlank()) {
+            binding.tvGuideDetail.visibility = View.GONE
+        } else {
+            binding.tvGuideDetail.text = detail
+            binding.tvGuideDetail.visibility = View.VISIBLE
         }
+
+        // ③ 淡入
+        if (container.visibility != View.VISIBLE) {
+            container.alpha = 0f
+            container.visibility = View.VISIBLE
+            container.animate().alpha(1f).setDuration(200).start()
+        }
+    }
+
+    /**
+     * [GuidanceCard.Icon] → drawable 资源。
+     *
+     * ★ 这个映射放在 UI 层（而非 GuidanceCard 内）是刻意的：
+     * 纯函数层不能依赖 Android 资源，否则 JVM 单测跑不起来。
+     */
+    private fun iconResOf(icon: GuidanceCard.Icon): Int = when (icon) {
+        GuidanceCard.Icon.ARROW -> R.drawable.ic_guide_arrow
+        GuidanceCard.Icon.ZOOM -> R.drawable.ic_guide_zoom
+        GuidanceCard.Icon.POSE -> R.drawable.ic_guide_pose
+        GuidanceCard.Icon.LIGHT -> R.drawable.ic_guide_light
+        GuidanceCard.Icon.BACKGROUND -> R.drawable.ic_guide_background
+        GuidanceCard.Icon.INFO -> R.drawable.ic_guide_info
     }
 
     // ===== 拍照快照（M1-07 第 2 步）=====
@@ -2682,8 +2741,13 @@ class MainActivity : AppCompatActivity() {
         binding.btnCapture.isEnabled = !busy
         binding.btnSwitchCamera.isEnabled = !busy
         if (busy) {
-            binding.tvGuide.text = getString(R.string.video_switching)
-            binding.tvGuide.visibility = View.VISIBLE
+            showGuideCard(
+                GuidanceCard.Card(
+                    action = getString(R.string.video_switching),
+                    detail = getString(R.string.video_switching_detail),
+                    icon = GuidanceCard.Icon.INFO
+                )
+            )
         }
     }
 
@@ -2762,15 +2826,26 @@ class MainActivity : AppCompatActivity() {
         // 提示行：录像模式给专用文案；拍照模式交还给 AI 引导
         when {
             isRecording -> {
-                binding.tvGuide.text = getString(R.string.video_recording_hint)
-                binding.tvGuide.visibility = View.VISIBLE
+                showGuideCard(
+                    GuidanceCard.Card(
+                        action = getString(R.string.video_recording_hint),
+                        detail = getString(R.string.video_recording_hint_detail),
+                        icon = GuidanceCard.Icon.INFO
+                    )
+                )
             }
             video -> {
-                binding.tvGuide.text = getString(
-                    R.string.video_mode_hint,
-                    VideoRecordingHandler.MAX_DURATION_MS / 60_000L
+                showGuideCard(
+                    GuidanceCard.Card(
+                        // ★ 占位符 %d 已挪到副行（detail）—— 主行只留动作短语
+                        action = getString(R.string.video_mode_hint),
+                        detail = getString(
+                            R.string.video_mode_hint_detail,
+                            VideoRecordingHandler.MAX_DURATION_MS / 60_000L
+                        ),
+                        icon = GuidanceCard.Icon.INFO
+                    )
                 )
-                binding.tvGuide.visibility = View.VISIBLE
             }
             else -> Log.v(TAG, "已切回拍照模式：取景提示交还 AI 引导")
         }

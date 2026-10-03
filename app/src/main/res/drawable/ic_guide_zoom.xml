@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 放大/缩小类提示的图标（近/远）。双箭头向外，表示"距离要调"。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M15.5,14l-1.1,1.1L17,17.7V8.3l-2.6,2.6L13.3,9.8L18.2,4.9l4.9,4.9l-1.1,1.1L19.4,8.3v9.4l2.6,-2.6l1.1,1.1L18.2,24.1L13.3,19.2z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M8.5,10L9.6,8.9L7,6.3v9.4l2.6,-2.6L10.7,14.2L5.8,19.1L0.9,14.2l1.1,-1.1L4.6,15.7V6.3L2,8.9L0.9,7.8L5.8,2.9L8.5,10z" />
+</vector>

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 背景杂乱类提示的图标：一摞"层"，暗指画面里东西太多。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M12,2L2,7.5l10,5.5l10,-5.5L12,2zM12,4.3l6.2,3.4L12,11.1L5.8,7.7L12,4.3z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M2,12.2l10,5.5l10,-5.5l-1.7,-0.9L12,15.8l-8.3,-4.5L2,12.2z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M2,16.5l10,5.5l10,-5.5l-1.7,-0.9L12,20.1l-8.3,-4.5L2,16.5z" />
+</vector>
