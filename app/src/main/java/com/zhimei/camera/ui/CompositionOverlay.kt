@@ -338,25 +338,14 @@ class CompositionOverlay @JvmOverloads constructor(
             canvas.drawText(text, cx, cy + 13f, topHintTextPaint)
         }
 
-        guideText?.let { text ->
-            // ★ 复用预分配对象，只改值不新建（2026-09-23 体检 🟠-10）：见字段区说明
-            // ★ 提示文字必须画在底部安全区之上（2026-09-24 真机反馈修复）：
-            //   本 overlay 是全屏的，而屏幕底部约 1/4 被滤镜条 + 快门按钮等控制 UI 覆盖，
-            //   原先固定画在 "h-180~h-110"，文字正好压在快门按钮上（用户看到
-            //   "提示线在拍照按钮那"）。改为按比例锚定在滤镜条上方（h * 0.75 处）。
-            // ★ 2026-09-30：滤镜面板展开时该比例上移到 0.58 —— 否则提示文字与
-            //   滤镜条目（同一横带）叠在一起、互相看不清（见 setBottomPanelOpen）。
-            val safeBottom = h * bottomSafeRatio
-            val half = guideTextPaint.measureText(text) / 2 + 16f
-            guideTextBgRect.set(w / 2 - half, safeBottom - 52f, w / 2 + half, safeBottom - 4f)
-            canvas.drawRoundRect(guideTextBgRect, 8f, 8f, guideTextBgPaint)
-            canvas.drawText(text, w / 2, safeBottom - 18f, guideTextPaint)
-        }
-
-        tipText?.let { text ->
-            // 副提示在主提示下方 54px，同样位于安全区之上（见上注释）
-            canvas.drawText(text, w / 2, h * bottomSafeRatio + 36f, tipTextPaint)
-        }
+        // ★ 场景构图建议文字已移出本层（2026-10-03）：
+        //   原来这里画两行（主提示 guideText + 副提示 tipText），锚在 h * bottomSafeRatio。
+        //   但底部改版后新增了「两行卡片」（MainActivity.tvGuide），两者**位置重叠** ——
+        //   真机实测卡片区间 y=[1710,1884]，而主提示画在 1748~1796、副提示 1836 附近，
+        //   正好糊成一团（老表截图确认）。
+        //   → 决策：**底部只留一处说话**。场景建议改由 MainActivity 走同一张卡片渲染
+        //     （guideText→动作行、tip→说明行，结构天然同构）。
+        //   ★ 保留 setGuideInfo 方法本身（外部调用点不必改），但本层不再绘制。
     }
 
     // ===== 12种构图绘制 =====

@@ -414,6 +414,18 @@ class MainActivity : AppCompatActivity() {
     private var sceneGuideTip: String? = null
 
     /**
+     * 本帧待显示的场景构图卡片（★ 主线程独占，2026-10-03）。
+     *
+     * ★ 为什么要单独存一张卡片、而不在 onFrameAnalyzed 里直接显示：
+     * 帧内的显示优先级是 **AI 引导（构图/光线/姿势）> 场景构图建议**。
+     * 而 [updateGuidanceMessage] 是在设置本字段**之后**才跑的，
+     * 它若算出了 AI 建议就会覆盖显示；算不出（返回 null）时才轮到场景建议。
+     * 把这个"谁优先"的判断留给显示层（[showGuideMessage]），
+     * 而不是在两个方法之间来回判断 —— 避免又出现"两个地方各判一次、结论不一致"的老问题。
+     */
+    private var pendingSceneGuide: GuidanceCard.Card? = null
+
+    /**
      * 最近一次"检测到人"的单调时间戳（★ 主线程独占）。
      * 配合 [PERSON_HOLD_MS] 做滞回，避免人脸检测抖动导致提示文案来回闪。
      */
@@ -810,6 +822,8 @@ class MainActivity : AppCompatActivity() {
             val type = compositionTypes[currentCompositionIndex]
             Log.d(TAG, "构图切换 → ${type.displayName} (索引 $currentCompositionIndex/${compositionTypes.size - 1})")
             binding.compositionOverlay.setCompositionType(type)
+            // ★ setGuideInfo 自 2026-10-03 起已不在叠加层绘制（底部提示统一走卡片），
+            //   保留调用只是明确"切构图时清掉上一次的场景建议文本"，避免旧文案残留在字段里。
             binding.compositionOverlay.setGuideInfo(null, null)
             binding.compositionOverlay.hideGuideArrow()
             settingsStore.setCompositionType(type.name)  // 持久化（M1-06）
@@ -1491,6 +1505,16 @@ class MainActivity : AppCompatActivity() {
         //   而唯一的取消点（onDetachedFromWindow）早已执行过 → 动画永不停止 + 强引用持有 Activity。
         if (isFinishing || isDestroyed) return
 
+        // ★ 录像模式：取景引导整条链路不参与（2026-10-03 真机实测发现的问题）。
+        //   现象：切到录像模式后，卡片先被 updateModeUi 写成"点圆点开始录制"，
+        //   紧接着**下一帧**本方法就把卡片又改回了场景构图建议（"地平线放在下方…"），
+        //   用户看到的是"录像提示被风景建议顶掉了"。
+        //   根因：合并底部提示后，场景建议改由本方法的链路下发，而它没考虑"录像模式"。
+        //   → 录像时 AI 构图/姿势/光线建议**本来就无意义**（用户在录视频，不是拍照），
+        //     故整条链路直接跳过，让 updateModeUi 独占提示位。
+        //   ★ 顺带收益：录像时也省掉了每帧的引导计算开销。
+        if (isVideoMode) return
+
         // ★ M4-01：模型降级兜底。SceneClassifier 依赖的 scene_model.tflite 尚未下载，
         //   恒返回 UNKNOWN（或推理失败返回 null），此时改用规则引擎的结果，
         //   让人像/夜景/美食/风景能真正被识别出来，而不是一律 UNKNOWN。
@@ -1523,10 +1547,20 @@ class MainActivity : AppCompatActivity() {
         }
         val personMode = personStreak >= PERSON_CONFIRM_FRAMES ||
                 nowMs - lastPersonSeenAtMs < PERSON_HOLD_MS
-        binding.compositionOverlay.setGuideInfo(
-            if (personMode) null else sceneGuideText,
-            if (personMode) null else sceneGuideTip
-        )
+        // ★ 场景构图建议（2026-10-03 改版）：原来喂给 compositionOverlay 由它画在底部，
+        //   但底部已改由「两行卡片」统一承载（见 showGuideCard）—— 两套都画会重叠。
+        //   → 这里改为喂给卡片：guideText 进动作行、tip 进说明行（结构天然同构）。
+        //   ★ 人像模式（personMode）时让位：有真人时以姿势/光线建议为主，
+        //     场景构图建议会与之抢位置（沿用原有策略，只是换了个显示通道）。
+        val sceneAction = if (personMode) null else sceneGuideText
+        val sceneDetail = if (personMode) null else sceneGuideTip
+        pendingSceneGuide = if (sceneAction != null) {
+            GuidanceCard.Card(
+                action = sceneAction,
+                detail = sceneDetail,
+                icon = GuidanceCard.Icon.INFO
+            )
+        } else null
 
         updateGuidanceMessage(frame.faces, frame.gray, frame.grayWidth, frame.grayHeight, frame.persons)
 
@@ -2361,6 +2395,9 @@ class MainActivity : AppCompatActivity() {
         // ④b 姿势小贴士（2026-09-30，对齐 Doka「人像姿势库」）：
         //     仅当「画面里有主体 + 当前没有更高优先级的建议」时展示，按 [POSE_TIP_INTERVAL_MS] 轮换；
         //     未到间隔则**保持当前贴士**（不闪）。有构图/光线/杂乱/姿势建议时自动让位。
+        //   ★ 与场景构图建议的关系（2026-10-03）：两者**天然互斥**，不会打架 ——
+        //     场景建议只在"无人"时有值（见 pendingSceneGuide 的赋值处），
+        //     而姿势贴士只在 hasSubject（有人/有人脸）时才可能被选中。
         val hasSubject = person != null || face != null
         var candidate = message.text
         if (candidate == null && hasSubject) {
@@ -2397,9 +2434,18 @@ class MainActivity : AppCompatActivity() {
      * 文案 → 卡片三要素的翻译**全部交给 [GuidanceCard]**（纯函数、有单测），
      * 本方法只管"画出来"—— 保持"逻辑与渲染分离"的老规矩。
      *
-     * @param text null 表示隐藏卡片
+     * ★ 优先级（2026-10-03 合并底部提示时明确）：
+     * **AI 引导（构图/光线/姿势）> 场景构图建议**。
+     * 老表选的是"底部只留一处说话"，故 AI 引导算不出内容时才退回显示场景构图建议。
+     *
+     * @param text null 表示 AI 引导本帧无话可说 → 让位给场景构图建议
      */
     private fun showGuideMessage(text: String?) {
+        if (text == null) {
+            // AI 无建议 → 轮到场景构图建议（可能也为 null，那就什么都不显示）
+            showGuideCard(pendingSceneGuide)
+            return
+        }
         showGuideCard(GuidanceCard.cardOf(text))
     }
 
@@ -2800,6 +2846,16 @@ class MainActivity : AppCompatActivity() {
             binding.btnStableShot
         )
         for (button in photoOnly) button.isEnabled = !video && !isRecording
+
+        // ★ 切到录像时，把「稳定选优」的在途状态收尾（2026-10-03）：
+        //   帧分析在录像模式下整条跳过（见 onFrameAnalyzed 的 isVideoMode 守卫），
+        //   意味着 collectShotCandidate 不会再被调用 —— 若此刻正处在"收帧中"，
+        //   选择流程会**永远等不到凑齐 3 帧**，卡在 selectingShot=true 且卡片停在
+        //   "AI 正在选取最佳区域"上。切回来拍照时就会莫名立刻拍一张。
+        //   （与易错点 55 同源：开关/模式切换必须显式复位在途状态，不能指望下一帧清理。）
+        if (video && (selectingShot || holdSteadyTrigger.isCounting())) {
+            abortStableShot("切换到录像模式")
+        }
 
         // 取景遮罩与参数/美颜面板：录像时不绑帧分析（没有新数据），留着旧框只会误导。
         // 滤镜面板**刻意保留**：它就是「录制时实时套用调色盘」的入口。
