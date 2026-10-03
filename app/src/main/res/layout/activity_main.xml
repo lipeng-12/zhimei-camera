@@ -213,6 +213,35 @@
                 android:text="@string/more_auto_enhance"
                 android:textColor="@color/white_70"
                 android:textSize="11sp" />
+
+        </LinearLayout>
+
+        <!-- 稳定选优（2026-10-03，对标 Doka「AI 正在选取最佳区域」）：
+             对准并举稳后自动收帧挑最优的一帧出片；默认关（与「自动拍摄」同为"自动出片"类能力，
+             绝不擅自替用户按快门）。 -->
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:gravity="center_horizontal"
+            android:orientation="vertical">
+
+            <ImageButton
+                android:id="@+id/btnStableShot"
+                android:layout_width="44dp"
+                android:layout_height="44dp"
+                android:src="@drawable/ic_stable_shot"
+                android:background="@drawable/bg_icon_button_camera"
+                android:contentDescription="@string/stable_shot_off"
+                style="@style/Widget.ZhimeiCamera.IconButtonCamera" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:text="@string/more_stable_shot"
+                android:textColor="@color/white_70"
+                android:textSize="11sp" />
         </LinearLayout>
 
         <LinearLayout

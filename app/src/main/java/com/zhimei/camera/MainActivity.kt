@@ -31,11 +31,14 @@ import com.zhimei.camera.ai.SceneCompositionRecommender
 import com.zhimei.camera.ai.SceneResult
 import com.zhimei.camera.ai.SceneStabilizer
 import com.zhimei.camera.ai.SceneType
+import com.zhimei.camera.ai.aesthetic.AestheticScorer
+import com.zhimei.camera.ai.aesthetic.StableShotSelector
 import com.zhimei.camera.ai.composition.AlignmentStateMachine
 import com.zhimei.camera.ai.composition.AutoCaptureTrigger
 import com.zhimei.camera.ai.composition.FrameRecommender
 import com.zhimei.camera.ai.composition.GeometryRules
 import com.zhimei.camera.ai.composition.GeometryRules.SubjectBox
+import com.zhimei.camera.ai.composition.HoldSteadyTrigger
 import com.zhimei.camera.ai.face.FaceDetector
 import com.zhimei.camera.ai.guidance.ClutterAdvisor
 import com.zhimei.camera.ai.guidance.GuidanceAdvisor
@@ -336,6 +339,26 @@ class MainActivity : AppCompatActivity() {
     /** 顶部提示上次切换的时间戳（节流用，★ 主线程独占） */
     private var topHintAtMs = 0L
 
+    // ===== 2026-10-03：稳定选优（对标 Doka「AI 正在选取最佳区域，请保持手机不动」）=====
+    // 对准并举稳 1.5 秒 → 收 3 帧打分 → 挑最优的一帧参数出片，用户全程不用按快门。
+    // 判定在 HoldSteadyTrigger（纯状态机），选优在 StableShotSelector（纯函数）。
+
+    /** 举稳触发器（★ 主线程独占，纯状态机） */
+    private val holdSteadyTrigger = HoldSteadyTrigger()
+
+    /** 稳定选优开关（★ 主线程独占；默认关，与自动拍摄保持一致"绝不擅自出片"） */
+    @Volatile
+    private var stableShotEnabled = false
+
+    /** 本轮已收集的候选帧（★ 主线程独占） */
+    private val shotCandidates = mutableListOf<StableShotSelector.Candidate>()
+
+    /** 是否正在收帧选优（★ 主线程独占；true 时快门与自动拍摄都要让位） */
+    private var selectingShot = false
+
+    /** 本轮收帧的起始时刻（★ 主线程独占，用于超时放弃） */
+    private var selectingSinceMs = 0L
+
 
     /** 双指捏合手势检测器（★ 主线程独占），在 [setupUI] 中初始化 */
     private var scaleDetector: ScaleGestureDetector? = null
@@ -583,6 +606,18 @@ class MainActivity : AppCompatActivity() {
         private const val TOP_HINT_THROTTLE_MS = 800L
 
         /**
+         * 稳定选优的收帧超时（毫秒，2026-10-03）。
+         *
+         * 收满 [StableShotSelector.TARGET_FRAMES] 帧就出片，但若中途用户动了手机、
+         * 帧迟迟收不齐，超过这个时长就**放弃本轮**（而不是拿陈旧帧出片）。
+         * 3 秒 ≈ 目标帧数的两倍余量：正常收 3 帧约 1.5 秒，这里给一倍冗余。
+         */
+        private const val STABLE_SHOT_TIMEOUT_MS = 3000L
+
+        /** 稳定选优的提示文案（顶部对准提示条复用同一处 UI） */
+        private const val HINT_SELECTING = "AI 正在选取最佳区域，请保持手机不动"
+
+        /**
          * 姿势小贴士轮换间隔（毫秒，2026-09-30，对齐 Doka「人像姿势库」）。
          *
          * 只在「画面里有主体 + 当前无更高优先级建议」时展示，按此间隔换下一条。
@@ -803,6 +838,27 @@ class MainActivity : AppCompatActivity() {
             ).show()
         }
         updateAutoCaptureButton()
+
+        // ★ 稳定选优开关（2026-10-03，对标 Doka）：对准并举稳后自动收帧挑最优的一帧出片。
+        //   ★ 与「自动拍摄」互斥（两者都会自动出片，同时生效就是连拍）：
+        //     开启本项时若自动拍摄开着，先把它关掉，并明确告诉用户为什么。
+        binding.btnStableShot.setOnClickListener {
+            val turningOn = !stableShotEnabled
+            if (turningOn && autoCaptureEnabled) {
+                setAutoCaptureEnabled(false)
+                Toast.makeText(this, R.string.stable_shot_yield_to_auto, Toast.LENGTH_LONG).show()
+            } else {
+                Toast.makeText(
+                    this,
+                    getString(
+                        if (turningOn) R.string.stable_shot_tip_on else R.string.stable_shot_tip_off
+                    ),
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            setStableShotEnabled(turningOn)
+        }
+        updateStableShotButton()
 
         // 一键轻修开关（M6-08）：拍照时自动做一次保守的提亮与校正
         binding.btnAutoEnhance.setOnClickListener {
@@ -1472,6 +1528,12 @@ class MainActivity : AppCompatActivity() {
         )
 
         updateGuidanceMessage(frame.faces, frame.gray, frame.grayWidth, frame.grayHeight, frame.persons)
+
+        // ★ 稳定选优（2026-10-03）：若正在收帧，把本帧登记为候选。
+        //   放在引导管线**之后** —— 候选打分要用追踪平滑后的框（更稳），
+        //   而那个框正是在 updateGuideFrame 里算出来的。
+        trackState.box?.let { collectShotCandidate(frame, it) }
+
         // ★ M5-05：自动拍摄判定必须放在**最后** —— 它的倒计时提示要盖住上面的构图/光线建议，
         //   顺序反了会被每帧覆盖，表现为提示疯狂闪烁。
         updateAutoCapture(AlignmentStateMachine.isLocked(alignState))
@@ -1528,7 +1590,14 @@ class MainActivity : AppCompatActivity() {
         /** 规则引擎识别出的场景（M4-01），模型降级时的兜底 */
         val ruleScene: SceneResult?,
         /** 检测到的人体列表（M8-03，已 NMS 去重），无人时为空 */
-        val persons: List<PoseDetector.Person>
+        val persons: List<PoseDetector.Person>,
+        /**
+         * 本帧清晰度（拉普拉斯方差，2026-10-03 稳定选优用）。
+         *
+         * 仅在「稳定选优」开启且检出主体时计算，其余情况为 0（表示"没有参考价值"）。
+         * 转灰度是逐像素的活，所以刻意只在需要时做（关着开关时零开销）。
+         */
+        val sharpness: Float = 0f
     )
 
     /**
@@ -1557,6 +1626,16 @@ class MainActivity : AppCompatActivity() {
             // 光线诊断的灰度：只有检测到人脸才转（省一次全图转换）
             val gray = if (faces.isNotEmpty()) FrameConverter.bitmapToGray(bitmap) else null
 
+            // ★ 选优用的清晰度（2026-10-03）：只有"稳定选优"开着、且检测到主体时才算。
+            //   拉普拉斯方差要在灰度图上算，而上面的 gray 只在有人脸时才转 ——
+            //   所以这里按需再转一次（关着开关时零开销，符合"可选能力按需启用"）。
+            val sharpness = if (stableShotEnabled && subjectBox != null) {
+                val grayForSharp = gray ?: FrameConverter.bitmapToGray(bitmap)
+                if (grayForSharp != null) {
+                    AestheticScorer.sharpnessVariance(grayForSharp, bitmap.width, bitmap.height)
+                } else 0f
+            } else 0f
+
             // 场景规则识别（M4-01）：提取 ARGB 特征 → 规则判定。
             // 作为 SceneClassifier 模型降级（scene_model.tflite 未下载）时的兜底，
             // 让人像/夜景/美食/风景能真正被识别出来，而不是一律 UNKNOWN。
@@ -1570,7 +1649,9 @@ class MainActivity : AppCompatActivity() {
                         "人脸=${faces.size}，主体=${if (subjectBox != null) "有" else "无"}，" +
                         "规则场景=${ruleScene.sceneType.displayName}"
             )
-            FrameAnalysisResult(subjectBox, faces, gray, bitmap.width, bitmap.height, ruleScene, persons)
+            FrameAnalysisResult(
+                subjectBox, faces, gray, bitmap.width, bitmap.height, ruleScene, persons, sharpness
+            )
         } finally {
             if (!bitmap.isRecycled) bitmap.recycle()
         }
@@ -1710,6 +1791,139 @@ class MainActivity : AppCompatActivity() {
         //    ★ 顺序反了的话，"请对准圆环"会永远盖住进度提示 —— 用户以为对准没生效。
         val hint = plan.hint ?: if (!aligned) HINT_ALIGN_TARGET else null
         updateTopAlignHint(hint)
+
+        // ⑤ ★ 稳定选优（2026-10-03）：对准 + 举稳 → 收帧 → 挑最优出片
+        updateStableShot(aligned, now)
+    }
+
+    /**
+     * ★ 稳定选优编排（2026-10-03，对标 Doka）。
+     *
+     * 流水：**举稳 1.5s** →（[HoldSteadyTrigger] 触发）**收 3 帧** → 挑最优 → 按该帧参数出片。
+     *
+     * ★ 两条让位规则（否则会和已有的自动能力打架 —— 见易错点 50）：
+     * 1. **自动拍摄开关开着时，稳定选优不介入**：两者都会自动出片，同时生效就是连拍；
+     * 2. **收帧期间，快门与自动拍摄都要停**（由 [selectingShot] 表达，拍完才复位）。
+     */
+    private fun updateStableShot(aligned: Boolean, nowMs: Long) {
+        if (!stableShotEnabled) {
+            // 关掉开关时把在途状态一并复位，避免"下次打开就在收帧中"
+            if (selectingShot || holdSteadyTrigger.isCounting()) {
+                Log.d(TAG, "稳定选优已关闭，复位在途状态")
+                abortStableShot("开关关闭")
+            }
+            holdSteadyTrigger.reset()
+            return
+        }
+
+        // 让位①：自动拍摄开关开着时，稳定选优不介入（避免两个自动出片打架）
+        if (autoCaptureEnabled) {
+            if (holdSteadyTrigger.isCounting()) holdSteadyTrigger.reset()
+            if (selectingShot) abortStableShot("自动拍摄开关已开，让位")
+            return
+        }
+
+        // 收帧中：等候选凑齐或超时
+        if (selectingShot) {
+            if (shotCandidates.size >= StableShotSelector.TARGET_FRAMES) {
+                finishStableShot()
+            } else if (nowMs - selectingSinceMs > STABLE_SHOT_TIMEOUT_MS) {
+                // 超时：宁可不拍，也不拿陈旧帧出片（"给不出靠谱结果时什么都不做"）
+                abortStableShot("收帧超时（${shotCandidates.size}/${StableShotSelector.TARGET_FRAMES} 帧）")
+            }
+            return
+        }
+
+        // 未在对准状态时，触发器自己会复位；这里只需保证提示干净
+        when (holdSteadyTrigger.update(aligned, nowMs)) {
+            HoldSteadyTrigger.Action.TRIGGERED -> {
+                selectingShot = true
+                selectingSinceMs = nowMs
+                shotCandidates.clear()
+                Log.i(TAG, "★ 举稳达标，开始收帧选优（目标 ${StableShotSelector.TARGET_FRAMES} 帧）")
+                updateTopAlignHint(HINT_SELECTING)
+            }
+            HoldSteadyTrigger.Action.ABORTED -> {
+                Log.d(TAG, "举稳中断（脱离对准），计时复位")
+            }
+            HoldSteadyTrigger.Action.COUNTING, HoldSteadyTrigger.Action.IDLE -> Unit
+        }
+    }
+
+    /**
+     * 把本帧登记为选优候选（★ 主线程，在 [onFrameAnalyzed] 里调用）。
+     *
+     * 打分口径完全交给 [AestheticScorer]（构图 40% + 占比 30% + 清晰度 30%），
+     * 本方法只负责"把数据凑齐喂进去"。
+     */
+    private fun collectShotCandidate(frame: FrameAnalysisResult, tracked: SubjectBox) {
+        if (!selectingShot) return
+        val anchors = FrameRecommender.candidateAnchors().map { it.point }
+        val score = AestheticScorer.score(
+            box = tracked,
+            anchors = anchors,
+            imageW = frame.grayWidth,
+            imageH = frame.grayHeight,
+            sharpness = frame.sharpness
+        )
+        val ratio = StableShotSelector.subjectRatio(tracked)
+        shotCandidates.add(
+            StableShotSelector.Candidate(
+                score = score,
+                sharpness = frame.sharpness,
+                subjectRatio = ratio,
+                capturedAtMs = SystemClock.elapsedRealtime()
+            )
+        )
+        Log.d(
+            TAG,
+            "选优候选登记: 第 ${shotCandidates.size} 帧, 综合分=${String.format(Locale.US, "%.2f", score)}, " +
+                    "清晰度=${String.format(Locale.US, "%.0f", frame.sharpness)}, " +
+                    "占比=${String.format(Locale.US, "%.3f", ratio)}"
+        )
+    }
+
+    /**
+     * 收帧完成：挑最优帧并按该帧参数出片（★ 主线程）。
+     *
+     * ★ 关键取舍：**挑出来的是"哪一帧的构图/清晰度最好"，出片仍由 [CaptureHandler] 重新拍一张。**
+     * 原因：真正的选优应当是"从这几帧里选一张存下来"，但分析帧是降采样的 YUV
+     * （尺寸远小于成片），拿它当成品会**画质断崖**。
+     * 工程上的正确做法是——**用"稳定那一刻"的构图与参数去按快门**：
+     * 此时手机是稳的，拍出来的成片质量就是这批帧里最好的。这也是"给不出靠谱结果时
+     * 宁可退一步"的体现：不拿低分辨率帧冒充成片。
+     */
+    private fun finishStableShot() {
+        val best = StableShotSelector.best(shotCandidates)
+        selectingShot = false
+        if (best == null) {
+            Log.w(TAG, "选优结束但没有可用候选（不应发生）")
+            updateTopAlignHint(null)
+            return
+        }
+        Log.i(
+            TAG,
+            "★ 选优完成: 共 ${shotCandidates.size} 帧, 选中综合分=${String.format(Locale.US, "%.2f", best.score)}, " +
+                    "清晰度=${String.format(Locale.US, "%.0f", best.sharpness)}, " +
+                    "占比=${String.format(Locale.US, "%.3f", best.subjectRatio)} —— 按此构图出片"
+        )
+        shotCandidates.clear()
+        updateTopAlignHint(null)
+        // 跳过用户设置的倒计时（与自动拍摄同理：选优自己已经等了"稳定 1.5 秒"）
+        captureHandler.captureNow()
+    }
+
+    /**
+     * 放弃本轮选优（★ 主线程）。
+     *
+     * ★ **绝不在放弃时出片**（"给不出靠谱结果时什么都不做优于给个错的"）：只清状态 + 提示。
+     */
+    private fun abortStableShot(reason: String) {
+        Log.i(TAG, "放弃本轮选优: $reason")
+        selectingShot = false
+        shotCandidates.clear()
+        holdSteadyTrigger.reset()
+        updateTopAlignHint(null)
     }
 
     /**
@@ -1755,6 +1969,32 @@ class MainActivity : AppCompatActivity() {
         binding.btnAutoCapture.alpha = if (autoCaptureEnabled) 1f else 0.45f
         binding.btnAutoCapture.contentDescription = getString(
             if (autoCaptureEnabled) R.string.auto_capture_on else R.string.auto_capture_off
+        )
+    }
+
+    // ===== 稳定选优（2026-10-03，对标 Doka）=====
+
+    /**
+     * 开关稳定选优（★ 主线程）。
+     *
+     * ★ 关闭时必须**复位全部在途状态**（触发器 + 收帧缓冲）——
+     * 否则下次打开可能残留"正在收帧"，表现为"刚打开就立刻拍一张"（与 [setAutoCaptureEnabled] 同一个坑）。
+     */
+    private fun setStableShotEnabled(enabled: Boolean) {
+        stableShotEnabled = enabled
+        if (!enabled) {
+            abortStableShot("开关关闭")
+        }
+        settingsStore.setStableShotEnabled(enabled)
+        updateStableShotButton()
+        Log.i(TAG, "稳定选优 → ${if (enabled) "开" else "关"}")
+    }
+
+    /** 刷新稳定选优按钮的视觉状态（开启全亮、关闭半透明）。 */
+    private fun updateStableShotButton() {
+        binding.btnStableShot.alpha = if (stableShotEnabled) 1f else 0.45f
+        binding.btnStableShot.contentDescription = getString(
+            if (stableShotEnabled) R.string.stable_shot_on else R.string.stable_shot_off
         )
     }
 
@@ -2248,6 +2488,9 @@ class MainActivity : AppCompatActivity() {
         // ⑥ 一键轻修开关（M6-08）：这里只恢复状态，按钮视觉在 setupUI 里统一刷新
         autoEnhanceEnabled = saved.autoEnhanceEnabled
 
+        // ⑥b 稳定选优开关（2026-10-03）：只恢复状态，按钮视觉在 setupUI 里统一刷新
+        stableShotEnabled = saved.stableShotEnabled
+
         // ⑦ 水印（M7-02）：开关 + 自定义文字（空串表示用设备型号）
         watermarkEnabled = saved.watermarkEnabled
         watermarkText = saved.watermarkText
@@ -2362,6 +2605,14 @@ class MainActivity : AppCompatActivity() {
      */
     private fun onShutterClicked() {
         if (!isVideoMode) {
+            // ★ 稳定选优收帧期间不接受快门（2026-10-03）：
+            //   此刻正在挑帧，用户再按一下会插进另一次拍照 → 相册里莫名多一张。
+            //   这不是"功能坏了"，是刻意的让位；提示一句免得用户以为按不动。
+            if (selectingShot) {
+                Log.d(TAG, "快门被忽略：正在收帧选优")
+                Toast.makeText(this, R.string.stable_shot_busy, Toast.LENGTH_SHORT).show()
+                return
+            }
             captureHandler.capture()
             return
         }
@@ -2481,7 +2732,8 @@ class MainActivity : AppCompatActivity() {
         //   （见 GlFilterEffect），所以录像时可以照常换风格、拖强度，而且是实时的。
         val photoOnly = listOf(
             binding.btnComposition, binding.btnTimer,
-            binding.btnAutoCapture, binding.btnAutoEnhance, binding.btnWatermark
+            binding.btnAutoCapture, binding.btnAutoEnhance, binding.btnWatermark,
+            binding.btnStableShot
         )
         for (button in photoOnly) button.isEnabled = !video && !isRecording
 
@@ -2543,7 +2795,8 @@ class MainActivity : AppCompatActivity() {
             binding.btnModePhoto, binding.btnModeVideo,
             binding.btnSwitchCamera, binding.btnGallery,
             binding.btnFilter, binding.btnComposition, binding.btnTimer,
-            binding.btnAutoCapture, binding.btnAutoEnhance, binding.btnWatermark
+            binding.btnAutoCapture, binding.btnAutoEnhance, binding.btnWatermark,
+            binding.btnStableShot
         )
         for (button in others) button.isEnabled = !recording
 

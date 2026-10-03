@@ -80,6 +80,15 @@ data class Settings(
     val autoEnhanceEnabled: Boolean = false,
 
     /**
+     * 稳定选优开关（2026-10-03，对标 Doka「AI 正在选取最佳区域」）。
+     *
+     * ★ 默认**关闭**：与 [autoCaptureEnabled] 同属"机器替用户按快门"的侵入性行为。
+     * 打开后：对准圆环并举稳约 1.5 秒 → 自动收 3 帧打分 → 按最优帧的构图出片。
+     * ★ 两者**互斥**（同时开启就是连拍）：开启本项时会自动关掉自动拍摄，反之亦然不做自动处理。
+     */
+    val stableShotEnabled: Boolean = false,
+
+    /**
      * 水印开关（M7-02，规格 D3）。
      *
      * ★ 默认**开启** —— 规格原文是「机身/自定义水印，默认可在设置关闭」：
@@ -135,6 +144,7 @@ class SettingsStore private constructor(private val appContext: Context) {
         private val KEY_FILTER_INTENSITY = intPreferencesKey("filter_intensity")
         private val KEY_AUTO_CAPTURE = booleanPreferencesKey("auto_capture_enabled")
         private val KEY_AUTO_ENHANCE = booleanPreferencesKey("auto_enhance_enabled")
+        private val KEY_STABLE_SHOT = booleanPreferencesKey("stable_shot_enabled")
         private val KEY_WATERMARK_ENABLED = booleanPreferencesKey("watermark_enabled")
         private val KEY_WATERMARK_TEXT = stringPreferencesKey("watermark_text")
 
@@ -190,6 +200,7 @@ class SettingsStore private constructor(private val appContext: Context) {
                         "倒计时=${loaded.timerSeconds}s, 滤镜强度=${loaded.filterIntensity}%, " +
                         "自动拍摄=${if (loaded.autoCaptureEnabled) "开" else "关"}, " +
                         "一键轻修=${if (loaded.autoEnhanceEnabled) "开" else "关"}, " +
+                        "稳定选优=${if (loaded.stableShotEnabled) "开" else "关"}, " +
                         "水印=${if (loaded.watermarkEnabled) "开" else "关"}" +
                         "（文字=${if (loaded.watermarkText.isBlank()) "机身型号" else "「${loaded.watermarkText}」"}）"
             )
@@ -249,6 +260,9 @@ class SettingsStore private constructor(private val appContext: Context) {
     /** 开/关构图就绪自动拍摄（M5-05）。 */
     fun setAutoCaptureEnabled(enabled: Boolean) = update { it.copy(autoCaptureEnabled = enabled) }
 
+    /** 稳定选优开关（2026-10-03）：见 [Settings.stableShotEnabled] */
+    fun setStableShotEnabled(enabled: Boolean) = update { it.copy(stableShotEnabled = enabled) }
+
     /** 开/关一键轻修（M6-08）。 */
     fun setAutoEnhanceEnabled(enabled: Boolean) = update { it.copy(autoEnhanceEnabled = enabled) }
 
@@ -284,6 +298,9 @@ class SettingsStore private constructor(private val appContext: Context) {
         if (before.autoEnhanceEnabled != after.autoEnhanceEnabled) {
             changes += "一键轻修 ${before.autoEnhanceEnabled} → ${after.autoEnhanceEnabled}"
         }
+        if (before.stableShotEnabled != after.stableShotEnabled) {
+            changes += "稳定选优 ${before.stableShotEnabled} → ${after.stableShotEnabled}"
+        }
         if (before.watermarkEnabled != after.watermarkEnabled) {
             changes += "水印 ${before.watermarkEnabled} → ${after.watermarkEnabled}"
         }
@@ -301,6 +318,7 @@ class SettingsStore private constructor(private val appContext: Context) {
         filterIntensity = this[KEY_FILTER_INTENSITY] ?: DEFAULT.filterIntensity,
         autoCaptureEnabled = this[KEY_AUTO_CAPTURE] ?: DEFAULT.autoCaptureEnabled,
         autoEnhanceEnabled = this[KEY_AUTO_ENHANCE] ?: DEFAULT.autoEnhanceEnabled,
+        stableShotEnabled = this[KEY_STABLE_SHOT] ?: DEFAULT.stableShotEnabled,
         watermarkEnabled = this[KEY_WATERMARK_ENABLED] ?: DEFAULT.watermarkEnabled,
         watermarkText = this[KEY_WATERMARK_TEXT] ?: DEFAULT.watermarkText
     )
@@ -313,6 +331,7 @@ class SettingsStore private constructor(private val appContext: Context) {
         this[KEY_FILTER_INTENSITY] = settings.filterIntensity
         this[KEY_AUTO_CAPTURE] = settings.autoCaptureEnabled
         this[KEY_AUTO_ENHANCE] = settings.autoEnhanceEnabled
+        this[KEY_STABLE_SHOT] = settings.stableShotEnabled
         this[KEY_WATERMARK_ENABLED] = settings.watermarkEnabled
         this[KEY_WATERMARK_TEXT] = settings.watermarkText
     }

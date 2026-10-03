@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  稳定选优（2026-10-03，对标 Doka「AI 正在选取最佳区域」）的图标：
+  三层同心结构 + 顶部对勾 —— 语义 = "从多帧里挑出最合适的那一帧"。
+
+  与 ic_auto_capture（靶心）刻意画得不同：两者都在「更多」面板里，
+  图标一样的话用户根本分不清哪个是哪个。
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M4,4h4v2H6v2H4V4zM16,4h4v4h-2V6h-2V4zM4,16h2v2h2v2H4V16zM18,16h2v4h-4v-2h2V16z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M12,8.5c-1.93,0 -3.5,1.57 -3.5,3.5s1.57,3.5 3.5,3.5 3.5,-1.57 3.5,-3.5 -1.57,-3.5 -3.5,-3.5zM12,13.6c-0.88,0 -1.6,-0.72 -1.6,-1.6s0.72,-1.6 1.6,-1.6 1.6,0.72 1.6,1.6 -0.72,1.6 -1.6,1.6z" />
+</vector>

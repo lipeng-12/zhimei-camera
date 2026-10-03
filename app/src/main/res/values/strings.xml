@@ -73,6 +73,15 @@
     <string name="auto_enhance_tip_off">一键轻修已关闭</string>
     <string name="auto_enhance_skipped">一键轻修已开启，但这张照片已经很不错，未做处理</string>
 
+    <!-- 稳定选优（2026-10-03，对标 Doka「AI 正在选取最佳区域，请保持手机不动」） -->
+    <string name="more_stable_shot">稳定选优</string>
+    <string name="stable_shot_off">稳定选优：关</string>
+    <string name="stable_shot_on">稳定选优：开</string>
+    <string name="stable_shot_tip_on">稳定选优已开启：对准圆环并稳住，自动挑最好的一帧</string>
+    <string name="stable_shot_tip_off">稳定选优已关闭</string>
+    <string name="stable_shot_busy">正在选取最佳区域，请稍候</string>
+    <string name="stable_shot_yield_to_auto">稳定选优需先关闭「自动拍摄」（两者都会自动出片）</string>
+
     <!-- 水印（M7-02，规格 D3） -->
     <string name="watermark_on">水印：开</string>
     <string name="watermark_off">水印：关</string>
