@@ -200,6 +200,25 @@
     这与易错点 8（`setAutoCaptureEnabled` 关闭时复位触发器）是同一个坑的第二次出现 ——
     **凡是"开关 + 跨帧状态机"的组合，关闭路径必须显式复位**。
 
+56. ★★ **"匹配失败走兜底" 是最危险的失败模式：它不报错，只是悄悄少做一件事**（2026-10-03 做底部卡片时）：
+    `GuidanceCard` 要把 `"向下移一些"` 反解成方向 + 档位。第一版方向表只配了短式（`"下"`），
+    而 `removeSuffix("移一些")` 得到的是 `"向下"` → 查表失败 → **静默退化成兜底卡片**。
+    后果不是崩溃、不是异常、不是空白，而是**"这张卡片少了个箭头"** ——
+    肉眼扫一眼根本看不出，可能上线很久都没人发现。
+    → 两个动作：
+    ① **兜底分支必须能"把原文原样显示"**（降级但不丢信息），这样最坏情况用户仍能看到提示；
+    ② **补穷举测试**（8 方向 × 3 档位 = 24 种真实组合逐一断言），把"静默退化"钉死。
+    教训推广：**凡是 `when/getOrDefault/?:` 这类"有兜底"的分支，都要问一句
+    "走到兜底时用户会损失什么，这个损失能被察觉吗"**。察觉不到的损失必须靠测试抓。
+
+57. ★ **挪动 `%d` 这类占位符时，必须同步挪调用方的参数**（2026-10-03，lint 抓到）：
+    把 `video_mode_hint` 的 `%d` 挪到新串 `video_mode_hint_detail` 后，代码里仍在
+    `getString(R.string.video_mode_hint, 分钟数)` → `String.format` 收到**没有占位符的格式串**，
+    直接抛异常（**是崩溃，不是显示异常**）。
+    这类问题的特点是"**资源文件与代码分处两地，编译器管不着**"。
+    → 幸运的是 lint 的 **`StringFormatInvalid`** 正是为此存在，`lintDebug` 一定能抓到。
+    ★ 与易错点 32（文案里写 `%` 要转义）同源：**改动格式串 = 改动代码契约，必须两处一起看**。
+
 ---
 
 ## 二、关键组件索引
@@ -238,6 +257,15 @@
   编排在 `MainActivity.updateStableShot/collectShotCandidate/finishStableShot/abortStableShot`。
   ★ **出片是重新按快门、不是拿分析帧存**（易错点 53）；★ **与「自动拍摄」互斥**（易错点 54）；
   ★ **关开关必须清在途状态**（易错点 55）。开关持久化在 `SettingsStore.stableShotEnabled`。
+
+- **取景提示（2026-10-03 改版为两行卡片）**：`ai/guidance/GuidanceCard.kt` = **文案 → 卡片**的翻译层
+  （动作短语 + 一行说明 + 图标 + 箭头角度，纯函数、无 Android 依赖）。
+  渲染在 `MainActivity.showGuideCard()`，映射 `GuidanceCard.Icon` → drawable 在 `iconResOf()`。
+  ★ **`GuidanceAdvisor` 一个字没改** —— 它同时是"防抖比对基准"，改它会牵连一大批测试（易错点旁挂设计）。
+  ★ 卡片容器沿用 id `tvGuide`（内部才是 `ivGuideIcon` / `tvGuideAction` / `tvGuideDetail`），
+  这样调用方不必认识新 id，既有约束锚点也不动。
+  ★ 箭头**只存一张朝右的图**，靠 `ImageView.rotation` 转 8 个方向；非箭头图标必须**显式归零**
+  （rotation 是控件属性，不随 drawable 复位）。
 
 - **拍照** `capture/CaptureHandler.kt`：快门→相册编排 + 倒计时；独立单线程 executor。
 - **录像（M8-01）**：`camera/CameraController.kt` 的 `CameraMode`（PHOTO/VIDEO）+ `start(targetMode)`
@@ -356,4 +384,4 @@
 ---
 
 *本文件与 `.workbuddy/memory/MEMORY.md` 配套：记忆文件只留"最高频必守项 + 指路"，完整清单在此。*
-*最后更新：2026年10月3日（+ 稳定选优；新增易错点 53~55）*
+*最后更新：2026年10月3日（底部提示改两行卡片；新增易错点 56~57）*
