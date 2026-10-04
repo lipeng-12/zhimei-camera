@@ -68,6 +68,30 @@ object InterestFinder {
     const val MIN_BOX_FRACTION = 0.10f
 
     /**
+     * ★★ 看点框最大边长（占画面比例，2026-10-05 真机补上）。
+     *
+     * 为什么必须有上限：能量图较均匀时（夜景、室内、大片纹理）连通区域会长得很大，
+     * 真机实测拿到过 `[0.00,0.27,0.81,0.64]` 这种"半幅以上、还贴着左边缘"的框 ——
+     * 那说明**整幅都挺热闹，挑不出"最值得拍的一块"**，而不是真的有一块大看点。
+     *
+     * 更糟的是它会让下游**彻底不敢动**：`SmartFramer` 的安全闸要求主体完整落在
+     * 放大后的可见窗内，而任何窗都装不下一个贴着画面边缘的大框 → 一个候选档都过不了 →
+     * 永远是 `IDLE`（"自动取景没反应"）。
+     *
+     * 取 0.5：既能保证给出的确实是一块"子区域"，又能让它在 z≈1.4~1.8 的窗里装得下
+     * （需要 `0.5 + 2×0.02 ≤ 1/z` → z ≤ 1.85），从而留有真正动手的余地。
+     */
+    const val MAX_BOX_FRACTION = 0.50f
+
+    /**
+     * 连通生长的阈值比例：`阈值 = 全局均值 + (峰值 − 全局均值) × 该比例`。
+     *
+     * 0.6 比原来的 0.5（中点）更严 —— 只把"接近峰值"的格子算进看点区域，
+     * 避免区域顺着"中等热闹"的格子蔓延成一大片（这是框过大的直接来源之一）。
+     */
+    const val GROWTH_RATIO = 0.6f
+
+    /**
      * 一次看点检测的结果。
      *
      * @param box 归一化看点包围框（0~1）
@@ -132,8 +156,8 @@ object InterestFinder {
         val confidence = peak / globalMean
         if (confidence < minConfidence) return null
 
-        // ⑦ 从峰值格连通生长（阈值取"均值~峰值"的中点，比固定倍数更自适应）
-        val threshold = (globalMean + peak) / 2f
+        // ⑦ 从峰值格连通生长（阈值取"均值 → 峰值"之间的 [GROWTH_RATIO] 处，比中点更严）
+        val threshold = globalMean + (peak - globalMean) * GROWTH_RATIO
         val region = growRegion(smoothed, grid, peakIdx, threshold)
         if (region.isEmpty()) return null
 
@@ -172,6 +196,23 @@ object InterestFinder {
             top = (top - grow).coerceAtLeast(0f)
             bottom = (bottom + grow).coerceAtMost(1f)
         }
+
+        // ⑩ ★★ 上限：看点框必须**确实是一块子区域**（2026-10-05 真机补上）。
+        //    连通区域长得过大时（能量图均匀，如夜景/室内/大片纹理），以**峰值格**为中心
+        //    裁到 [MAX_BOX_FRACTION]。为什么以峰值格而不是框中心裁：区域是**长歪的**
+        //    （可能从左边缘蔓延到画面中部），按框中心裁会把真正的看点挤到边上；
+        //    按峰值格裁才能保证"最有看点的那一格"留在框内。
+        val pcx = (peakIdx % grid + 0.5f) / grid
+        val pcy = (peakIdx / grid + 0.5f) / grid
+        if (right - left > MAX_BOX_FRACTION) {
+            left = (pcx - MAX_BOX_FRACTION / 2f).coerceIn(0f, 1f - MAX_BOX_FRACTION)
+            right = left + MAX_BOX_FRACTION
+        }
+        if (bottom - top > MAX_BOX_FRACTION) {
+            top = (pcy - MAX_BOX_FRACTION / 2f).coerceIn(0f, 1f - MAX_BOX_FRACTION)
+            bottom = top + MAX_BOX_FRACTION
+        }
+
         if (right <= left || bottom <= top) return null
 
         return Interest(SubjectBox(left, top, right, bottom), confidence)

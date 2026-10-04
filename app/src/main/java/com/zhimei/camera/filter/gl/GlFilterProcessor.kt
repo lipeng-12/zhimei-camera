@@ -424,6 +424,42 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
         }
         egl = e
 
+        // ★★ 先把输出表面接进来并 makeCurrent，**再**建着色器与纹理（2026-10-05 真机修复）。
+        //
+        // 为什么顺序不能反：GL 的绝大多数调用（`glCreateShader` / `glGenTextures` / `glTexImage2D` …）
+        // 都要求当前线程"有 current 的 context **和** surface"。
+        // - 旧版 `EglEnv.init(surface)` 是在 init 内部就 `eglMakeCurrent` 了，所以紧接着建 program 没问题；
+        // - 2026-10-04 改成支持多输出后 `init()` 不再建 surface（因为两路输出的到达顺序不保证），
+        //   但这里仍然先建 program → 就是在**没有 current surface** 的情况下编译着色器。
+        //
+        // 真机症状极具特征（照这个特征一眼就能认出来）：
+        //   顶点与片元着色器**同时**失败，且 info log **为空** ——
+        //   空 log 说明编译根本没真正发生，而不是"着色器代码写错了"。
+        //
+        // ★★ 后果远不止"没滤镜"，而是**整个取景功能全废**：
+        //   本处理器拿不到可用的 GL 管线就不会 `provideSurface`（提前 cleanup 返回）→
+        //   CameraX 等够 5 秒报 `Cannot complete surfaceList within 5000` →
+        //   相机配置超时 → **预览黑屏 + ImageAnalysis 一帧都不来**（AI 引导/主体检测全部停摆）。
+        //   排查时容易误判成"模型坏了/分析器没注册"，其实是相机压根没配起来。
+        for (output in outputs) {
+            attachOutput(output)
+        }
+        if (!e.makeCurrentAt(0)) {
+            Log.e(TAG, "eglMakeCurrent 失败，GPU 滤镜不可用")
+            cleanupGl()
+            return
+        }
+        // ★ 冒烟自检：确认 context 真的生效了。
+        //   `glGetString(GL_VERSION)` 在"没有 current context"时返回 null ——
+        //   一行判空就能把上面那类问题在源头拦住，比等到 CameraX 报超时早得多。
+        val glVersion = GLES20.glGetString(GLES20.GL_VERSION)
+        if (glVersion == null) {
+            Log.e(TAG, "GL 上下文未生效（glGetString(GL_VERSION)=null），GPU 滤镜不可用")
+            cleanupGl()
+            return
+        }
+        Log.d(TAG, "EGL 已就绪：${e.targetCount} 路输出，第 0 路已设为 current，GL=$glVersion")
+
         program = createProgram(VERTEX_SHADER, FRAGMENT_SHADER)
         if (program == 0) {
             Log.e(TAG, "着色器编译链接失败，GPU 滤镜不可用")
@@ -496,12 +532,9 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
         val inSurface = Surface(st)
         inputSurface = inSurface
 
-        // ★ 逐路接入输出表面（2026-10-04）：效果目标含预览+录像时这里会有 2 个。
-        //   每一路都记下它的尺寸，渲染时按各自尺寸设 viewport（两路分辨率可能不同：
-        //   预览 1080x1920、录像 3840x2160/1920x1080）。
-        for (output in outputs) {
-            attachOutput(output)
-        }
+        // ★ 逐路输出表面**已在前面接入**（必须先于着色器与纹理创建，见上方那段注释）。
+        //   这里不再重复接入：`addTarget` 虽然对同一 Surface 幂等，但重复调用会让代码
+        //   看上去"两处都在接线"，后人改一处漏一处就会踩坑。
         input.provideSurface(inSurface, executor) { result ->
             Log.d(TAG, "输入 Surface 已提供: resultCode=${result.resultCode}, " +
                     "输入尺寸=${inSize.width}x${inSize.height}, 输出路数=${egl?.targetCount}")

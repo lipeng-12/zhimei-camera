@@ -397,6 +397,9 @@ class MainActivity : AppCompatActivity() {
     /** 上一次决策的倍数（与本次比较，判断是否"同一个窗"） */
     private var smartFramerLastZoom = 0f
 
+    /** 上一次自动取景的决策结论（★ 主线程独占）；只用于"结论变化时打一条日志"，避免每帧刷屏 */
+    private var smartFramerVerdict = ""
+
     /** 「读不到变焦范围」只告警一次，避免每帧刷屏（★ 主线程独占） */
     private var smartFramerZoomUnavailableLogged = false
 
@@ -1939,7 +1942,7 @@ class MainActivity : AppCompatActivity() {
                 TAG,
                 "主体+人脸+灰度+场景检测耗时=${SystemClock.elapsedRealtime() - startedAt}ms，" +
                         "人脸=${faces.size}，主体=${if (subjectBox != null) "有" else "无"}，" +
-                        "风景看点=${if (interestBox != null) "有" else "无"}，" +
+                        "风景看点=${box2(interestBox)}，" +
                         "规则场景=${ruleScene.sceneType.displayName}"
             )
             FrameAnalysisResult(
@@ -1976,13 +1979,24 @@ class MainActivity : AppCompatActivity() {
         val nowMs = SystemClock.elapsedRealtime()
         val manual = manualSubject?.takeIf { nowMs < manualSubjectUntilMs }
 
-        // ★ 风景模式 = "既没有人工选的主体、也没有人像主体，但有风景看点"。
+        // ★★ 主体框可信度守卫（2026-10-05 真机补上 —— 原来只守了一半）
+        //   同一道 [FocalRecommender.isTrustworthySubject] 早在 [updateFocalTier] 里用了，
+        //   但**引导/对准这条链路一直没用**。真机日志抓到了后果：
+        //     引导目标更新: 当前=SubjectBox(top=0.96, bottom=0.97)   ← 占画面 1%、贴在底边的条带
+        //     顶部对准提示: 请对准彩色圆环
+        //   于是屏幕上一会儿冒出「请对准彩色圆环」催用户去对准一块**地面/桌面纹理**，
+        //   下一帧那个框又没了、提示跟着消失 —— 而且它还会让"拍人模式/拍风景模式"来回跳
+        //   （有框=拍人、无框=拍风景），两套引导在用户眼里就是"一直在乱指挥"。
+        //   ★ 判据：守卫要挡在**所有消费者**前面，而不是"用在一个地方就算加过了"。
+        val personBox = subjectBox?.takeIf { FocalRecommender.isTrustworthySubject(it) }
+
+        // ★ 风景模式 = "既没有人工选的主体、也没有**可信的**人像主体，但有风景看点"。
         //   手点选出来的主体一律按**拍人模式**处理 —— 用户已经明确指定了主体，
         //   行为要和以前完全一致，不因为他点了风景就换一套逻辑。
-        val sceneMode = manual == null && subjectBox == null && interestBox != null
+        val sceneMode = manual == null && personBox == null && interestBox != null
 
         // 主体优先级：人工 > 人像 > 风景看点
-        val effective = manual ?: subjectBox ?: interestBox
+        val effective = manual ?: personBox ?: interestBox
 
         // ① 追踪
         trackState = SubjectTracker.update(trackState, effective)
@@ -2141,6 +2155,21 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
+     * 把主体框格式化成日志用短串（归一化两位小数）；null 显示"(无)"。
+     *
+     * 抽出来是因为它现在有三处要用（帧分析日志、自动取景的决策日志、撤销日志），
+     * 而"每次手写一遍 String.format"很容易在某处漏掉 Locale.US ——
+     * 那样在小数点用逗号的语言下日志会变成 `0,42`，反而更难读。
+     */
+    private fun box2(b: SubjectBox?): String =
+        b?.let {
+            "[" + String.format(Locale.US, "%.2f", it.left) + "," +
+                    String.format(Locale.US, "%.2f", it.top) + "," +
+                    String.format(Locale.US, "%.2f", it.right) + "," +
+                    String.format(Locale.US, "%.2f", it.bottom) + "]"
+        } ?: "(无)"
+
+    /**
      * ★ 智能自动取景编排（2026-10-04，对标 Doka「AI 自动选取最佳区域」）。
      *
      * 与 [updateTargetAlign] 的**本质区别**（两件事别混）：
@@ -2205,6 +2234,21 @@ class MainActivity : AppCompatActivity() {
             currentZoom = currentZoom,
             maxZoom = maxZoom
         )
+
+        // ★ 决策日志（只在**结论变化**时打，避免每帧刷屏）。
+        //   为什么需要它：不动作时原来是完全静默的，"为什么没自动拉近"无从判断 ——
+        //   而这条路的失败模式（主体框太大 / 提升不够 / 会切到主体）都长得一样。
+        val verdict = if (plan.shouldAct) {
+            "可动 zoom=${String.format(Locale.US, "%.2f", plan.zoom)} " +
+                    "分=${String.format(Locale.US, "%.3f", plan.score)}/" +
+                    String.format(Locale.US, "%.3f", plan.baseline)
+        } else {
+            "不动 主体=${box2(tracked)} 当前=${String.format(Locale.US, "%.2f", currentZoom)}x"
+        }
+        if (verdict != smartFramerVerdict) {
+            smartFramerVerdict = verdict
+            Log.d(TAG, "自动取景决策：$verdict（连续帧 ${smartFramerStreak}）")
+        }
 
         // ⑥ 没有更优的档 → 不动。★ 这里**不撤销已有提示框**（见第 ③ 步的说明）
         if (!plan.shouldAct || plan.window == null) {

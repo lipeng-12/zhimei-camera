@@ -219,7 +219,53 @@ class InterestFinderTest {
         assertNull(InterestFinder.cellEnergies(IntArray(10), w, h, 8))
     }
 
-    // ===== 常量自洽 =====
+    // ===== 上限（★ 2026-10-05 真机补上：框太大 → 下游一个候选档都过不了 → 永远不动） =====
+
+    @Test
+    fun `看点框不会超过上限（大到没有引导价值就没有意义）`() {
+        // 造一个"能量图接近均匀"的画面：整幅都有中等噪点，只在某处略强 → 区域会长得很大
+        val rnd = Lcg(41L)
+        val gray = frame { x, y ->
+            val base = rnd.nextByte() % 40 + 100          // 中等噪点（不是纯噪点，避免置信度不足）
+            if (x > w / 2 && y > h / 2) base + 90 else base  // 右下略强 → 峰值在那里
+        }
+        val r = InterestFinder.find(gray, w, h)
+        if (r != null) {
+            val b = r.box
+            assertTrue(
+                "框宽 ${b.width} 不得超过 MAX_BOX_FRACTION=${InterestFinder.MAX_BOX_FRACTION}",
+                b.width <= InterestFinder.MAX_BOX_FRACTION + 1e-4f
+            )
+            assertTrue(
+                "框高 ${b.height} 不得超过 MAX_BOX_FRACTION=${InterestFinder.MAX_BOX_FRACTION}",
+                b.height <= InterestFinder.MAX_BOX_FRACTION + 1e-4f
+            )
+        }
+    }
+
+    @Test
+    fun `任意场景下看点框都在最小与最大尺寸之间`() {
+        val cases = listOf(
+            frameWithInterest(),
+            frameWithInterest(fl = 0.48f, ft = 0.48f, fr = 0.52f, fb = 0.52f),
+            frameWithInterest(fl = 0.0f, ft = 0.0f, fr = 0.95f, fb = 0.95f),  // 几乎铺满
+            frameWithInterest(fl = 0.0f, ft = 0.0f, fr = 0.15f, fb = 0.15f)
+        )
+        for ((i, gray) in cases.withIndex()) {
+            val r = InterestFinder.find(gray, w, h) ?: continue
+            val b = r.box
+            for ((axis, size) in listOf("宽" to b.width, "高" to b.height)) {
+                assertTrue(
+                    "#$i $axis=$size 小于下限 ${InterestFinder.MIN_BOX_FRACTION}",
+                    size >= InterestFinder.MIN_BOX_FRACTION - 1e-4f
+                )
+                assertTrue(
+                    "#$i $axis=$size 超过上限 ${InterestFinder.MAX_BOX_FRACTION}",
+                    size <= InterestFinder.MAX_BOX_FRACTION + 1e-4f
+                )
+            }
+        }
+    }
 
     @Test
     fun `量程常量自洽`() {
@@ -228,6 +274,14 @@ class InterestFinderTest {
         assertTrue(InterestFinder.FLAT_EPS > 0f)
         assertTrue(InterestFinder.MIN_BOX_FRACTION > 0f)
         assertTrue(InterestFinder.BOX_PADDING >= 0f)
+        assertTrue(
+            "最小必须小于最大，否则两个夹取会互相打架",
+            InterestFinder.MIN_BOX_FRACTION < InterestFinder.MAX_BOX_FRACTION
+        )
+        assertTrue(
+            "生长阈值比例必须在 (0,1)：0 = 中点以下全收（框会过大），1 = 只留峰值一格",
+            InterestFinder.GROWTH_RATIO > 0f && InterestFinder.GROWTH_RATIO < 1f
+        )
     }
 
     @Test
