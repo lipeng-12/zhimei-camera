@@ -18,8 +18,20 @@ import android.view.Surface
  * GPU 渲染不是"调用一个 API 就画好了"，必须先建立 EGL 环境（相当于给 GPU 开一块工作区），
  * 把要渲染的目标 Surface 绑上去，画完再 `eglSwapBuffers` 提交。这套样板代码集中在此。
  *
+ * ## ★★ 为什么支持**多个**绘制表面（2026-10-04 修「视频无法拍」）
+ * 当 CameraEffect 的目标是 `PREVIEW | VIDEO_CAPTURE` 时，CameraX 会为**两路**输出
+ * 分别回调 `onOutputSurface`（官方文档原文："CameraX provides the output **Surface(s)**"，
+ * 见 [androidx.camera.core.SurfaceProcessor#onOutputSurface]）。
+ * 只有一个 `EGLSurface` 时，渲染循环只能把帧画进先到的那个 surface，
+ * 后到的录像 surface **一帧都收不到** → 编码器拿不到数据 →
+ * 停止时 Finalize 报 `ERROR_NO_VALID_DATA`，用户看到"录制时间太短，未生成视频"
+ * （但界面上红点与计时器都正常，极具迷惑性）。
+ *
+ * 正解：**一个 EGLContext 可以绑定多个 EGLSurface**，逐帧对每路各画一次、各交换一次。
+ * 因此本类持有 `List<Pair<Surface, EGLSurface>>`，对外提供 [makeCurrentAt] / [swapBuffersAt]。
+ *
  * ## 日志级别
- * - `d`：创建成功
+ * - `d`：创建成功、新增/移除绘制表面
  * - `e`：任一步失败（EGL 各调用用返回值报错而非抛异常，必须逐个判）
  */
 class EglEnv {
@@ -30,15 +42,29 @@ class EglEnv {
 
     private var display: EGLDisplay = EGL14.EGL_NO_DISPLAY
     private var context: EGLContext = EGL14.EGL_NO_CONTEXT
-    private var surface: EGLSurface = EGL14.EGL_NO_SURFACE
     private var config: EGLConfig? = null
 
     /**
-     * 初始化 EGL，并把 [outputSurface] 作为绘制目标。
+     * 绘制目标表面列表（★ 可能是 2 个：预览 + 录像）。
+     *
+     * 用 `Pair<Surface, EGLSurface>`：`second` 是 EGL 包装，`first` 是原始 Surface ——
+     * 需要它来判定"同一个 Surface 是否已包装过"（EGL14 没有反查 API）。
+     */
+    private val targets = mutableListOf<Pair<Surface, EGLSurface>>()
+
+    /** 已创建 EGL 表面的数量 */
+    val targetCount: Int get() = targets.size
+
+    /**
+     * 初始化 EGL 上下文（**不建绘制表面**）。
+     *
+     * ★ 与旧版 `init(outputSurface)` 的区别：以前必须在初始化时就知道唯一的输出表面；
+     *   现在上下文先建好，输出表面由 [addTarget] 按 CameraX 的回调顺序逐个加进来
+     *   —— 因为两路输出的到达顺序是不保证的。
      *
      * @return 是否成功；失败时已释放中间资源，可安全重试或放弃
      */
-    fun init(outputSurface: Surface): Boolean {
+    fun init(): Boolean {
         display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
         if (display == EGL14.EGL_NO_DISPLAY) {
             Log.e(TAG, "eglGetDisplay 失败")
@@ -80,38 +106,57 @@ class EglEnv {
             return false
         }
 
-        val surfaceAttribs = intArrayOf(EGL14.EGL_NONE)
-        surface = EGL14.eglCreateWindowSurface(display, config, outputSurface, surfaceAttribs, 0)
-        if (surface == EGL14.EGL_NO_SURFACE) {
-            Log.e(TAG, "eglCreateWindowSurface 失败 (error=0x${Integer.toHexString(EGL14.eglGetError())})")
-            release()
-            return false
-        }
-
-        if (!makeCurrent()) {
-            release()
-            return false
-        }
-
-        Log.d(TAG, "EGL 初始化成功 (ES2)")
+        Log.d(TAG, "EGL 上下文初始化成功 (ES2)")
         return true
     }
 
-    /** 把本环境的 context 与绘制表面绑为当前线程的当前环境。 */
-    fun makeCurrent(): Boolean {
-        if (display == EGL14.EGL_NO_DISPLAY || surface == EGL14.EGL_NO_SURFACE) return false
-        val ok = EGL14.eglMakeCurrent(display, surface, surface, context)
-        if (!ok) Log.e(TAG, "eglMakeCurrent 失败 (error=0x${Integer.toHexString(EGL14.eglGetError())})")
+    /**
+     * 新增一个绘制目标表面。返回它在 [targets] 中的下标；失败返回 -1。
+     *
+     * ★ 同一个 Surface 重复调用是**幂等**的（返回既有下标）——
+     *   CameraX 在管线重配时可能对同一个输出再回调一次，
+     *   不判重会重复 `eglCreateWindowSurface`，既浪费又可能让旧表面泄漏。
+     */
+    fun addTarget(outputSurface: Surface): Int {
+        if (display == EGL14.EGL_NO_DISPLAY) return -1
+        targets.indexOfFirst { it.first == outputSurface }.let { if (it >= 0) return it }
+
+        val cfg = config
+        if (cfg == null) {
+            Log.e(TAG, "新增绘制目标失败：EGLConfig 未就绪")
+            return -1
+        }
+        val surfaceAttribs = intArrayOf(EGL14.EGL_NONE)
+        val eglSurface = EGL14.eglCreateWindowSurface(display, cfg, outputSurface, surfaceAttribs, 0)
+        if (eglSurface == EGL14.EGL_NO_SURFACE) {
+            Log.e(TAG, "eglCreateWindowSurface 失败 (error=0x${Integer.toHexString(EGL14.eglGetError())})")
+            return -1
+        }
+        targets.add(outputSurface to eglSurface)
+        Log.d(TAG, "新增绘制目标：当前共 ${targets.size} 路")
+        return targets.size - 1
+    }
+
+    /** 把第 [index] 个绘制目标绑为当前线程的当前环境，并设好该路的 viewport 尺寸由调用方负责。 */
+    fun makeCurrentAt(index: Int): Boolean {
+        if (display == EGL14.EGL_NO_DISPLAY || context == EGL14.EGL_NO_CONTEXT) return false
+        val eglSurface = targets.getOrNull(index)?.second ?: return false
+        val ok = EGL14.eglMakeCurrent(display, eglSurface, eglSurface, context)
+        if (!ok) Log.e(TAG, "eglMakeCurrent($index) 失败 (error=0x${Integer.toHexString(EGL14.eglGetError())})")
         return ok
     }
 
-    /** 提交绘制结果（双缓冲交换）。 */
-    fun swapBuffers(): Boolean {
-        if (display == EGL14.EGL_NO_DISPLAY || surface == EGL14.EGL_NO_SURFACE) return false
-        val ok = EGL14.eglSwapBuffers(display, surface)
-        if (!ok) Log.w(TAG, "eglSwapBuffers 失败 (error=0x${Integer.toHexString(EGL14.eglGetError())})")
+    /** 提交第 [index] 个绘制目标的绘制结果（双缓冲交换）。 */
+    fun swapBuffersAt(index: Int): Boolean {
+        if (display == EGL14.EGL_NO_DISPLAY) return false
+        val eglSurface = targets.getOrNull(index)?.second ?: return false
+        val ok = EGL14.eglSwapBuffers(display, eglSurface)
+        if (!ok) Log.w(TAG, "eglSwapBuffers($index) 失败 (error=0x${Integer.toHexString(EGL14.eglGetError())})")
         return ok
     }
+
+    /** 是否已有可用绘制目标（渲染循环据此决定能否开画）。 */
+    fun hasTarget(): Boolean = targets.isNotEmpty() && display != EGL14.EGL_NO_DISPLAY
 
     /** 释放全部 EGL 资源。幂等。 */
     fun release() {
@@ -119,10 +164,12 @@ class EglEnv {
             EGL14.eglMakeCurrent(
                 display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT
             )
-            if (surface != EGL14.EGL_NO_SURFACE) {
-                EGL14.eglDestroySurface(display, surface)
-                surface = EGL14.EGL_NO_SURFACE
+            for ((_, eglSurface) in targets) {
+                if (eglSurface != EGL14.EGL_NO_SURFACE) {
+                    EGL14.eglDestroySurface(display, eglSurface)
+                }
             }
+            targets.clear()
             if (context != EGL14.EGL_NO_CONTEXT) {
                 EGL14.eglDestroyContext(display, context)
                 context = EGL14.EGL_NO_CONTEXT

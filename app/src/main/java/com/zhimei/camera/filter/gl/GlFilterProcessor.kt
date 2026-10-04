@@ -174,7 +174,16 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
     // ===== 跨线程状态 =====
     private val stateLock = Any()
     private var pendingInput: SurfaceRequest? = null
-    private var pendingOutput: SurfaceOutput? = null
+
+    /**
+     * 待接入的**所有**输出表面（★ 可能不止一个，见 2026-10-04 修「视频无法拍」）。
+     *
+     * 当 effect 目标是 `PREVIEW | VIDEO_CAPTURE` 时，CameraX 对两路输出**各回调一次**
+     * `onOutputSurface`。旧实现只存一个字段，第二次回调把第一次覆盖掉（或反之），
+     * 导致**后到的那路一帧都收不到** → 录像写出 `ERROR_NO_VALID_DATA`。
+     */
+    private var pendingOutputs: MutableList<SurfaceOutput> = mutableListOf()
+
     private var started = false
 
     // ===== 色彩矩阵状态（M5-01；强度由 M5-03 引入）=====
@@ -239,11 +248,26 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
     private var textureId = 0
     private var surfaceTexture: SurfaceTexture? = null
     private var inputSurface: Surface? = null
-    private var outputWidth = 0
-    private var outputHeight = 0
 
-    /** 本次会话绑定的输出 Surface（渲染线程读取；用于每帧复合 CameraX 变换矩阵） */
-    private var boundOutput: SurfaceOutput? = null
+    /**
+     * 一路输出表面（★ 2026-10-04 引入，替代原来的单个 boundOutput/outputWidth/outputHeight）。
+     *
+     * @param source    CameraX 给的 SurfaceOutput，每帧要用它 `updateTransformMatrix` 复合该路变换
+     * @param surface   从 source 取出的原始 Surface（EGL 已包装，此处仅留引用便于排查）
+     * @param eglIndex  在 [EglEnv] 里的绘制目标下标（makeCurrent / swapBuffers 用）
+     */
+    private class OutputSlot(
+        val source: SurfaceOutput,
+        @Suppress("unused") val surface: Surface,
+        val eglIndex: Int
+    ) {
+        val width: Int get() = source.size.width
+        val height: Int get() = source.size.height
+    }
+
+    /** 当前已接入的输出路（预览 1 路、录像时 2 路）。渲染线程写读，另用 [outputLock] 保护跨线程读。 */
+    private val boundOutputs = mutableListOf<OutputSlot>()
+    private val outputLock = Any()
 
     /**
      * 纹理采样矩阵（每帧刷新，预分配避免分配对象）：
@@ -323,44 +347,72 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
         maybeStart()
     }
 
+    /**
+     * ★★ 注意本方法**可能被调用多次**（2026-10-04 修「视频无法拍」的根因所在）。
+     *
+     * 官方文档原文：`onOutputSurface` 的说明是 "Invoked when CameraX provides output
+     * **Surface(s)** for drawing processed frames"，且"CameraX may provide new output
+     * Surface before requesting to close the existing one"。
+     *
+     * 也就是说：**effect 目标含几路输出，本方法就被回调几次**（预览 1 次 + 录像 1 次）。
+     * 我们把每一次都收进 [pendingOutputs] —— 渲染循环会**逐路各画一帧**，
+     * 保证预览与录像两条路都能拿到处理后的画面。
+     *
+     * 旧实现只保留最后一个（或第一个）表面，是"录像能录、但录出来是空的"的直接原因。
+     */
     override fun onOutputSurface(surfaceOutput: SurfaceOutput) {
-        synchronized(stateLock) { pendingOutput = surfaceOutput }
-        Log.d(TAG, "收到输出 Surface: ${surfaceOutput.size}")
-        maybeStart()
+        val alreadyStarted: Boolean
+        synchronized(stateLock) {
+            alreadyStarted = started
+            // ★ 无论渲染是否已启动，都先收进 pendingOutputs：
+            //   - 未启动：maybeStart() 会连它一起带走；
+            //   - 已启动：渲染循环的 drainPendingLateOutputs() 会补接它。
+            //   这样即使"渲染线程的 handler 尚未就绪"这段极小窗口内到达，也不会丢。
+            if (pendingOutputs.none { it === surfaceOutput }) {
+                pendingOutputs.add(surfaceOutput)
+            }
+        }
+        Log.d(TAG, "收到输出 Surface: ${surfaceOutput.size}（已启动=$alreadyStarted）")
+        if (!alreadyStarted) {
+            maybeStart()
+        } else {
+            // ★ 渲染已启动后才到的输出（典型的第二路：录像 surface）：
+            //   唤醒渲染循环去补接 —— EGL 表面只能在渲染线程创建。
+            synchronized(frameLock) { frameLock.notifyAll() }
+        }
     }
 
-    /** 输入/输出都到齐时，启动渲染线程。 */
+    /**
+     * 输入/输出都到齐时，启动渲染线程。
+     *
+     * ★ 注意：这里只要"输入 + **至少一路**输出"就够启动，**不等第二路**。
+     *   因为两路输出的到达顺序不保证，若死等两路会把启动时机推迟到不可预期；
+     *   而先到的那路立刻开画没有副作用 —— 第二路到达后会由 [attachLateOutput] 补接上。
+     */
     private fun maybeStart() {
         val input: SurfaceRequest
-        val output: SurfaceOutput
+        val outputs: List<SurfaceOutput>
         synchronized(stateLock) {
             if (started) return
             val i = pendingInput ?: return
-            val o = pendingOutput ?: return
+            if (pendingOutputs.isEmpty()) return
             started = true
             input = i
-            output = o
+            outputs = pendingOutputs.toList()
             pendingInput = null
-            pendingOutput = null
+            pendingOutputs = mutableListOf()
         }
-        Log.i(TAG, "输入/输出就绪，启动 GPU 渲染线程")
+        Log.i(TAG, "输入/${outputs.size} 路输出就绪，启动 GPU 渲染线程")
         val t = HandlerThread("GlFilterRender").apply { start() }
         thread = t
         handler = Handler(t.looper)
-        handler?.post { setupAndRun(input, output) }
+        handler?.post { setupAndRun(input, outputs) }
     }
 
     /** 渲染线程入口：建 EGL → 编译着色器 → 建纹理 → 提供输入 Surface → 进渲染循环。 */
-    private fun setupAndRun(input: SurfaceRequest, output: SurfaceOutput) {
-        val outSurface = output.getSurface(executor) { event ->
-            if (event.eventCode == SurfaceOutput.Event.EVENT_REQUEST_CLOSE) {
-                Log.d(TAG, "输出请求关闭，停止 GPU 渲染")
-                stop()
-            }
-        }
-
+    private fun setupAndRun(input: SurfaceRequest, outputs: List<SurfaceOutput>) {
         val e = EglEnv()
-        if (!e.init(outSurface)) {
+        if (!e.init()) {
             Log.e(TAG, "EGL 初始化失败，GPU 滤镜不可用（预览将无滤镜，App 正常运行）")
             // ★ 必须走 cleanupGl() 而不是直接 return（2026-09-23 体检 🟠-5）：
             //   `thread?.quitSafely()` 只写在 cleanupGl() 里，而 cleanupGl() 原本只在
@@ -444,32 +496,62 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
         val inSurface = Surface(st)
         inputSurface = inSurface
 
-        // ★ viewport 必须用**输出 Surface** 的尺寸（2026-09-24 真机黑屏修复，🔴）：
-        //   `input.resolution` 是"**相机**输出给我们的尺寸"（本机实测 1920x1080，横屏），
-        //   而输出 Surface 是**预览**的尺寸（1080x1920，竖屏）—— 两者宽高相反。
-        //   原先用 input 的尺寸设 glViewport，等于把画面按 1920 宽映射到一个只有 1080 宽的
-        //   surface 上：超出部分被裁掉、剩余部分落在可见区域之外 → 用户看到的就是**全黑预览**。
-        //   （照片与分析不受影响，因为它们不经过这条 SurfaceProcessor 链路 ——
-        //    这正是"能拍到正常照片、却看不到预览"的原因。）
-        val outSize = output.size
-        outputWidth = outSize.width
-        outputHeight = outSize.height
-        // ★ 保存输出 Surface 引用（渲染线程每帧用它的 updateTransformMatrix 复合旋转/裁剪，
-        //   见 renderLoop 与 2026-09-24 比例修复注释）
-        boundOutput = output
-        val res = input.resolution
+        // ★ 逐路接入输出表面（2026-10-04）：效果目标含预览+录像时这里会有 2 个。
+        //   每一路都记下它的尺寸，渲染时按各自尺寸设 viewport（两路分辨率可能不同：
+        //   预览 1080x1920、录像 3840x2160/1920x1080）。
+        for (output in outputs) {
+            attachOutput(output)
+        }
         input.provideSurface(inSurface, executor) { result ->
             Log.d(TAG, "输入 Surface 已提供: resultCode=${result.resultCode}, " +
-                    "输入尺寸=${res.width}x${res.height}, 输出尺寸=${outSize.width}x${outSize.height}")
+                    "输入尺寸=${inSize.width}x${inSize.height}, 输出路数=${egl?.targetCount}")
         }
 
         running = true
         renderLoop()
     }
 
-    /** 渲染循环：等新帧 → 更新纹理 → 绘制 → 提交。 */
+    /**
+     * 把一个输出表面接入渲染（可在渲染循环运行中调用，用于补接后到的输出）。
+     *
+     * 渲染线程内调用。每路输出存进 [boundOutputs] 的一个 [OutputSlot]：
+     * - `source`（SurfaceOutput 引用）：每帧用它的 `updateTransformMatrix` 复合该路旋转/裁剪；
+     * - `eglIndex`：在 [EglEnv] 里的绘制目标下标，渲染该路时用它 makeCurrent / swapBuffers；
+     * - 尺寸直接从 `source.size` 取，按各自尺寸设 viewport。
+     */
+    private fun attachOutput(output: SurfaceOutput) {
+        val outSurface = output.getSurface(executor) { event ->
+            if (event.eventCode == SurfaceOutput.Event.EVENT_REQUEST_CLOSE) {
+                Log.d(TAG, "某路输出请求关闭（渲染继续，其它路不受影响）")
+            }
+        }
+        val idx = egl?.addTarget(outSurface) ?: -1
+        if (idx < 0) {
+            Log.e(TAG, "输出表面接入 EGL 失败，该路将收不到画面")
+            return
+        }
+        synchronized(outputLock) {
+            boundOutputs.add(OutputSlot(output, outSurface, idx))
+        }
+        Log.i(TAG, "输出已接入（第 ${idx + 1} 路，尺寸=${output.size.width}x${output.size.height}）")
+    }
+
+    /**
+     * 补接渲染启动后**才到达**的输出（典型的第二路）。
+     *
+     * 由 `onOutputSurface` 在 `started == true` 时投递到渲染线程执行 ——
+     * 必须在渲染线程加，因为要操作 EGL 表面（GL 资源只能在渲染线程访问）。
+     */
+    private fun attachLateOutput(output: SurfaceOutput) {
+        synchronized(outputLock) {
+            if (boundOutputs.any { it.source === output }) return
+        }
+        attachOutput(output)
+    }
+
+    /** 渲染循环：等新帧 → 更新纹理 → 逐路各绘制一次 → 提交。 */
     private fun renderLoop() {
-        Log.i(TAG, "GPU 渲染循环开始: 输出 ${outputWidth}x$outputHeight")
+        Log.i(TAG, "GPU 渲染循环开始: 输出路数=${egl?.targetCount}")
         while (running) {
             synchronized(frameLock) {
                 var waited = 0L
@@ -486,33 +568,52 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
             }
             if (!running) break
 
+            // ★ 渲染期间新到的输出（第二路）在这里补接 —— 保证录像那条路一定被接上
+            drainPendingLateOutputs()
+
             try {
                 surfaceTexture?.updateTexImage()
             } catch (e: Throwable) {
                 Log.w(TAG, "updateTexImage 失败，跳过本帧", e)
                 continue
             }
-            // ★ 每帧复合纹理变换矩阵（2026-09-24 比例修复）：
-            //   ① SurfaceTexture.getTransformMatrix 给出 GLConsumer 要求的基础采样矩阵（y 翻转等）；
-            //   ② SurfaceOutput.updateTransformMatrix 把 CameraX 计算的额外变换
-            //      （sensor→buffer 的 90° 旋转、ViewPort 裁剪等）复合进去 ——
-            //      与 CameraX 内置 DefaultSurfaceProcessor 的用法完全一致。
-            //   缺了这一步，横向的相机帧会被直接铺进竖屏 → 画面拉伸变形。
+
             val st = surfaceTexture
-            val out = boundOutput
-            if (st != null && out != null) {
+            if (st == null) continue
+            val slots = synchronized(outputLock) { boundOutputs.toList() }
+            if (slots.isEmpty()) continue
+            // ★ 逐路各画一帧、各交换一次（2026-10-04 修「视频无法拍」）：
+            //   ① 纹理采样矩阵**逐路分开算** —— 预览与录像的分辨率/裁剪不同，
+            //      SurfaceOutput.updateTransformMatrix 给出的复合变换也不同，
+            //      共用一份会让其中一路拉伸变形（2026-09-24 比例修复的同类坑）。
+            //   ② viewport 用**该路自己的**输出尺寸（预览 1080x1920、录像可能 3840x2160）。
+            //   ③ EGL 是单上下文多表面：makeCurrentAt 切到该路 → 画 → swapBuffersAt 提交。
+            for (slot in slots) {
+                val e = egl ?: break
+                if (!e.makeCurrentAt(slot.eglIndex)) continue
+                GLES20.glViewport(0, 0, slot.width.coerceAtLeast(1), slot.height.coerceAtLeast(1))
                 st.getTransformMatrix(texMatrix)
-                out.updateTransformMatrix(finalTexMatrix, texMatrix)
+                slot.source.updateTransformMatrix(finalTexMatrix, texMatrix)
+                drawFrame()
+                e.swapBuffersAt(slot.eglIndex)
             }
-            drawFrame()
-            egl?.swapBuffers()
         }
         cleanupGl()
     }
 
-    /** 画一帧：全屏四边形 + 外部纹理 + 色彩矩阵。 */
+    /** 把渲染启动后新到的输出接到渲染链路上（渲染线程内调用）。 */
+    private fun drainPendingLateOutputs() {
+        val late: List<SurfaceOutput>
+        synchronized(stateLock) {
+            if (pendingOutputs.isEmpty()) return
+            late = pendingOutputs.toList()
+            pendingOutputs = mutableListOf()
+        }
+        for (o in late) attachLateOutput(o)
+    }
+
+    /** 画一帧：全屏四边形 + 外部纹理 + 色彩矩阵。调用前须已 makeCurrent 并设好 viewport。 */
     private fun drawFrame() {
-        GLES20.glViewport(0, 0, outputWidth.coerceAtLeast(1), outputHeight.coerceAtLeast(1))
         GLES20.glClearColor(0f, 0f, 0f, 1f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
         GLES20.glUseProgram(program)
@@ -573,7 +674,7 @@ class GlFilterProcessor(private val executor: Executor) : SurfaceProcessor {
     /** 渲染循环退出后的 GL 清理（渲染线程内调用）。 */
     private fun cleanupGl() {
         try {
-            boundOutput = null
+            synchronized(outputLock) { boundOutputs.clear() }
             surfaceTexture?.setOnFrameAvailableListener(null)
             surfaceTexture?.release()
             surfaceTexture = null
