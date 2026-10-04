@@ -245,6 +245,53 @@
     前两次是"关开关"，这次是"切换模式导致帧循环停摆"。
     **通用判据：凡是"由帧驱动推进"的状态机，只要有一条路径会让帧不再来，就必须在那里收尾。**
 
+60. ★★ **相机变焦只能"居中放大"，没有任何平移 API —— 这一条决定了"自动取景"的正确形态**（2026-10-04）：
+    本 App 唯一能驱动画面的手段是 `CameraControl.setZoomRatio`，而它永远是
+    **以画面中心为基准放大**（想切镜头也只是"变焦到某倍数，由 HAL 决定是否换物理镜头"）。
+    第一版 `SmartFramer` 按"在画面里**滑动**找一块最好的窗、再按窗宽算倍数"来写 ——
+    **从根上就是错的**：窗在左边、我们却只能居中放大，实际看到的根本不是那块窗，
+    主体甚至会被放大**挤出画面**。
+    → 正解：候选窗**只能是居中的**。放大 z 倍后可见区域就是画面正中央的 1/z
+      （归一化坐标下两轴同比缩放，所以**不要**再叠 16:9 换算，那会算错）。
+      于是"选最佳区域"在本工程里 = **"选一个恰到好处的放大倍数"**。
+    → 且必须有**安全闸**：主体要完整落在可见窗内、且不贴边，该档才允许被选中；
+      否则直接淘汰（穷举 564 个主体位置验证：凡动手的决策，"切到主体" **0 次**）。
+    ★ 推广：**动手写算法前先确认"我的执行器到底能做什么"**。约束决定算法形态，
+      搞反了就会写出"看起来聪明、实际做不到"的逻辑 —— 而且单测还全绿（因为纯函数没撒谎）。
+    ★ 主体"位置"偏了不归它管（拉不了），仍由「请对准圆环 / 向左移动」那套引导负责。
+
+61. ★★ **"动作一旦生效，下一帧的决策必然变 IDLE" —— 别拿这个 IDLE 去撤销刚上屏的反馈**（2026-10-04）：
+    智能自动取景下发变焦后，下一帧 `plan` 会因为"建议倍数 ≈ 当前倍数"必然返回 `IDLE`。
+    第一版把"本次决策是 IDLE"理解成"没有更优区域了"，顺手去撤销提示框 →
+    **提示框只闪一帧就消失**（这种"闪一下"在真机上极易被当成"功能没做"）。
+    同理，`IDLE` 分支里还把"连续帧计数"清零了 → 防抖永远攒不够。
+    → 正解：**提示的撤销只由独立的到期时间控制**（`now - actAtMs > FEEDBACK_MS`），
+      与"本次决策是什么"**解耦**；`IDLE` 只负责"本帧不下发"，不负责"撤掉显示"。
+    ★ 判据：**"这一次的决策结果"与"上一次动作的展示寿命"是两件事**，别用前者驱动后者。
+
+62. ★★ **CameraX 多目标特效会多次调用 `onOutputSurface`**（2026-10-04，录像失败的根因）：
+    录制时 `CameraEffect` 的目标是 `PREVIEW | VIDEO_CAPTURE`，CameraX 会**多次**回调
+    `onOutputSurface`（官方文档原话：CameraX provides output **Surface(s)**）。
+    原实现只留了一个 `pendingOutput` 字段 → 第二次调用被覆盖、或因为 `started` 已为 true 被忽略
+    → 视频那路 Surface **永远拿不到帧** → 停止录制时报 `ERROR_NO_VALID_DATA`，
+    界面表现为"录制时间太短，未生成视频"。
+    → 正解：`EGLContext` 一个就够，但要绑定**多个** `EGLSurface`；
+      每帧对每一路 `makeCurrent(i)` → `glViewport` → **各自的** `updateTransformMatrix` → `swapBuffers(i)`。
+    ★ 关键细节：**每路必须用各自的 `updateTransformMatrix`** —— 预览与视频的分辨率/裁剪不同，
+      共用一份矩阵会画歪。症状极具迷惑性："**预览完全正常，只有视频是坏的**"。
+    ★ 同族：易错点 0（GLES 2.0 的坑）与 50（两套自动抢同一硬件）——
+      凡"一路代码服务多路输出"，先确认**每路的参数是不是真的各自算过**。
+
+63. ★ **换滑杆量程前先归零；被拖动过的滑杆要给"一键复位"**（2026-10-04）：
+    ① `Material Slider` 要求 `valueFrom < valueTo` **且当前 `value` 在区间内**，
+       `(to-from) % step != 0` 也会抛异常 → **切换参数量程前先把 value 置 0**
+       （本项目所有参数量程都含 0，置 0 一定安全），再改 `valueFrom/valueTo/stepSize`。
+       多参数共用一个 Slider 实例时，这一步漏了就**必崩**。
+    ② 拖动过的滑杆很难精确回到 0（曝光是 0.5 步长，靠手感蹭不回去）→ 给一个"复位"更实际。
+    ★ 附带一条测试经验：**别把浮点阈值写成"刚好等于"**。
+      `isSafelyInside` 的边界用 `0.32f >= 0.3f + 0.02f` 断言会因 1 个 ULP 失败 ——
+      改成测"明显在内侧 / 明显在外侧"两侧，稳定性远好于钉死边界。
+
 ---
 
 ## 二、关键组件索引
@@ -284,6 +331,30 @@
   ★ **出片是重新按快门、不是拿分析帧存**（易错点 53）；★ **与「自动拍摄」互斥**（易错点 54）；
   ★ **关开关必须清在途状态**（易错点 55）。开关持久化在 `SettingsStore.stableShotEnabled`。
 
+- **智能自动取景（2026-10-04，Doka 式）**：`ai/composition/SmartFramer.kt`
+  （纯函数：枚举放大档 → **安全闸** → 三项加权打分 → 保守门槛）。
+  ★★ **本项只有"变焦"、没有"位移"** —— 唯一执行器是 `setZoomRatio`，而它只能**居中放大**（易错点 60）：
+  所以候选窗只能是**居中的**，"选最佳区域"在本工程 = **"选一个恰到好处的放大倍数"**；
+  主体"位置"偏了不归它管，交给「请对准圆环 / 向左移动」那套引导去催用户移动。
+  ★ **安全闸** `isSafelyInside`：主体要完整落在可见窗内**且不贴边**，该档才允许被选中，
+  否则直接淘汰（放大是居中的，主体超出可见窗就会被切掉）。
+  编排在 `MainActivity.updateSmartFramer()`；提示在 `CompositionOverlay.setSmartFramerWindow()`
+  （裁切窗青色虚线边框 + **窗外压暗**，用四条矩形拼，不用 PorterDuff 挖洞）。
+  ★ 三道守卫：**连续 4 帧同一档才采纳**（防抖）/ 1.8s 冷却 / **提示只显示 2.5s**
+  （常驻的话取景画面会永远暗一块，见易错点 61）。
+  ★ **与「稳定选优」互斥**（一个改变焦、一个自动出片，都属"相机自己动"）。开关 `SettingsStore.smartFramerEnabled`（默认关）。
+
+- **参数面板（2026-10-04 改版为「点参数 → 底部横向滑杆」）**：`params/ParamPanel.kt` = 参数表纯函数
+  （量程 `from/to/step` + 数值显示口径 `formatValue` + 越界防护 `sliderPosition`）。
+  渲染：`activity_main.xml` 的 `paramsPanel`（贴底）= `paramChips`（参数名横滚）+ **唯一一条** `paramSlider`
+  + `tvParamValue` + `btnParamReset` + `btnParamClose`。
+  ★ **只保留一个 Slider 实例**，切换参数时改它的 `valueFrom/valueTo/stepSize`；
+  **换量程前必须先置 0**，否则旧值超出新量程会**直接崩**（易错点 63）。
+  ★ 与滤镜条**互斥**：抽出 `setFilterPanelVisible()`，以保留 `CompositionOverlay.setBottomPanelOpen` 的副作用
+  （直接置 `GONE` 会让底部提示文字不复位 → 又变成两处说话，见易错点 58）。
+  ★ 白平衡不是滑杆：`selectParam(WHITE_BALANCE)` 提前 `return` 去弹列表，
+  所以 `selectedParam` 恒为"有滑杆"的那几个参数（复位按钮据此不必再判类型）。
+
 - **取景提示（2026-10-03 改版为两行卡片）**：`ai/guidance/GuidanceCard.kt` = **文案 → 卡片**的翻译层
   （动作短语 + 一行说明 + 图标 + 箭头角度，纯函数、无 Android 依赖）。
   渲染在 `MainActivity.showGuideCard()`，映射 `GuidanceCard.Icon` → drawable 在 `iconResOf()`。
@@ -305,6 +376,13 @@
   无麦克风权限录无声）；UI 在 `MainActivity`（`btnMode` 切模式、快门按模式分流、`recordingIndicator` 显示时长）。
   ★ 录像模式**不绑 ImageAnalysis**（不需要 AI 取景，少一路流更稳更省电）→ 录像时 AI 引导/AI 面板都停用。
   ★ 相册入口按类型分流（照片进编辑页、视频交播放器），靠 `lastMediaIsVideo` 记类型。
+  ★★ **GL 管线必须支持多路输出 Surface**（2026-10-04 修，易错点 62）：
+  录像时 `CameraEffect` 目标为 `PREVIEW | VIDEO_CAPTURE`，CameraX 会**多次**回调
+  `GlFilterProcessor.onOutputSurface`。旧实现只有一个 `pendingOutput` 字段 →
+  视频那路永远没帧 → 停止录制报 `ERROR_NO_VALID_DATA`（界面显示"录制时间太短，未生成视频"）。
+  现为 `pendingOutputs` 列表 + `OutputSlot`（每路一份 transform 矩阵与 viewport），
+  每帧对每一路 `makeCurrent(i)` → `glViewport` → **各自的** `updateTransformMatrix` → `swapBuffers(i)`；
+  `EglEnv` 相应改为一个 context 绑**多个** surface（`addTarget/makeCurrentAt/swapBuffersAt`）。
 
 - **A1 取景引导** `ai/composition/`（GeometryRules / FrameRecommender / AlignmentStateMachine）+ `ai/subject/` + `ui/CompositionOverlay.kt`
   ★ **Doka 式「对准圆圈 + 自动拉近」（2026-10-03）**：`ai/zoom/TargetAlignAdvisor.kt`（对准判定，白点 vs 圆圈，
