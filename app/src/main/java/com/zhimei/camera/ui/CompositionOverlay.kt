@@ -43,6 +43,15 @@ class CompositionOverlay @JvmOverloads constructor(
         private val COLOR_SMART_FRAMER = 0xFF00E5FF.toInt()
 
         /**
+         * 对准圆圈半径（占画面短边的比例，2026-10-04）。
+         *
+         * ★★ 必须与 `TargetAlignAdvisor.ENTER_RADIUS`（0.12）保持一致 ——
+         *   "点进了圆圈"和"判定已对准"要是同一件事，否则用户会觉得
+         *   "我明明套进去了它却说没对准"（或反过来）。两处都是 0.12。
+         */
+        private const val ALIGN_RING_RATIO = 0.12f
+
+        /**
          * 底部安全区比例（2026-09-24 真机反馈修复）：预览是全屏铺到底的，
          * 但屏幕底部约 1/4（滤镜选择条 + 相册缩略图 + 快门按钮 + 模式切换）是控制 UI，
          * AI 构图提示文字若按全 overlay 高度靠底排布会与快门按钮重叠。
@@ -584,7 +593,12 @@ class CompositionOverlay @JvmOverloads constructor(
     private fun drawGuideTarget(canvas: Canvas, target: SubjectBox, w: Float, h: Float) {
         val tx = target.centerX * w
         val ty = target.centerY * h
-        val ringR = minOf(w, h) * 0.05f
+        // ★★ 圆圈半径 = 短边的 10%，**与 TargetAlignAdvisor.ENTER_RADIUS 严格对应**（2026-10-04）。
+        //   原来只有 5%，而"算对准"的门槛也是 5% —— 等于要求用户把点**精确**送进一个小圈里。
+        //   真机录像实测：老表只差约 29px 就没够着，自动拉近一次都没触发。
+        //   现在把圆圈放大到与判定门槛同值：**"点落进圆圈"就是"已对准"**，
+        //   用户看到的就是判定本身，不再有"看不见的隐藏门槛"。
+        val ringR = minOf(w, h) * ALIGN_RING_RATIO
         val dotR = minOf(w, h) * 0.018f
 
         // ★ 推荐取景框（2026-09-30）：圈出"该拍的那一块"。

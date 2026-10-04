@@ -159,4 +159,40 @@ class TargetAlignAdvisorTest {
         s = TargetAlignAdvisor.next(s, 0.3f)
         assertEquals(State.SEARCHING, s)
     }
+
+    // ===== ★ 真机回归（2026-10-04）=====
+
+    @Test
+    fun `真机实测的那次偏移现在必须判为已对准`() {
+        // 数据来源：老表 2026-10-04 录屏的其中一帧（576×1280）。
+        // 白点（主体中心）在像素 (245,403)，圆圈（目标锚点）在像素 (185,425)。
+        // 这是"自动拉近一次都没触发"的直接现场 —— 修复前它被判为 SEARCHING。
+        val ar = 576f / 1280f                       // 竖屏宽高比 → 纵向要做校正
+        val cur = box(245f / 576f, 403f / 1280f)     // ≈ (0.4253, 0.3148)
+        val tgt = box(185f / 576f, 425f / 1280f)     // ≈ (0.3212, 0.3320)
+
+        val d = TargetAlignAdvisor.alignDistance(cur, tgt, ar)
+        assertEquals("复现实测距离应约为 0.111", 0.111f, d, 0.005f)
+
+        assertEquals(
+            "修复前测得的 0.111 > 旧 EXIT(0.10) → 永远 SEARCHING；" +
+                    "现 ENTER(0.12) 必须把它判为 ALIGNED，否则等于没修",
+            State.ALIGNED,
+            TargetAlignAdvisor.next(State.SEARCHING, d)
+        )
+    }
+
+    @Test
+    fun `进入阈值必须明显宽于圆圈之外的正常手抖幅度`() {
+        // 防回归：阈值不能再被调回"够不着"的水平。
+        // 人的手臂持机稳定度大约在短边 3%~8% 之间，门槛若 ≤0.08 就等于要求超人级稳定。
+        assertTrue(
+            "ENTER_RADIUS=${TargetAlignAdvisor.ENTER_RADIUS} 太小，用户够不着（老表就卡在这）",
+            TargetAlignAdvisor.ENTER_RADIUS >= 0.10f
+        )
+        assertTrue(
+            "EXIT_RADIUS 必须明显宽于 ENTER_RADIUS 才有滞回意义",
+            TargetAlignAdvisor.EXIT_RADIUS >= TargetAlignAdvisor.ENTER_RADIUS * 1.4f
+        )
+    }
 }

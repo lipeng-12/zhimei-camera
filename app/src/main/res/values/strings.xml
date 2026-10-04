@@ -81,13 +81,15 @@
     <string name="stable_shot_tip_on">稳定选优已开启：对准圆环并稳住，自动挑最好的一帧</string>
     <string name="stable_shot_tip_off">稳定选优已关闭</string>
 
-    <!-- 智能自动取景（2026-10-04，对标 Doka「AI 自动选取最佳区域」） -->
+    <!-- 智能自动取景（2026-10-04，对标 Doka「AI 自动选取最佳区域」）
+         ★ 它只管**拍风景**（画面里没有人）那一半；画面里有人时走「对准圆圈 + 自动拉近」。
+         ★ 默认开（老表要"打开就会自动"），这个开关是给他一个关掉它的退路。 -->
     <string name="more_smart_framer">自动取景</string>
-    <string name="smart_framer_off">智能自动取景：关</string>
-    <string name="smart_framer_on">智能自动取景：开</string>
-    <string name="smart_framer_tip_on">智能自动取景已开启：相机会自己找到最好的一块画面并拉近</string>
-    <string name="smart_framer_tip_off">智能自动取景已关闭</string>
-    <!-- ★ 与「稳定选优」互斥：两者都会自动改变画面状态，同时开会让用户搞不清是谁在动 -->
+    <string name="smart_framer_off">风景自动取景：关</string>
+    <string name="smart_framer_on">风景自动取景：开</string>
+    <string name="smart_framer_tip_on">风景自动取景已开启：拍风景时相机会自己找到看点并拉近</string>
+    <string name="smart_framer_tip_off">风景自动取景已关闭：拍风景时不再自动拉近</string>
+    <!-- ★ 与「稳定选优」互斥：两者都在自动改变画面状态，同时开用户搞不清谁在动镜头 -->
     <string name="smart_framer_yield_to_stable">已让位「稳定选优」：两者都会自动调整，请二选一</string>
     <string name="stable_shot_busy">正在选取最佳区域，请稍候</string>
     <string name="stable_shot_yield_to_auto">稳定选优需先关闭「自动拍摄」（两者都会自动出片）</string>

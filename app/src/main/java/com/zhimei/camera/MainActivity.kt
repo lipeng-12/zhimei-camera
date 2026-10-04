@@ -52,6 +52,7 @@ import com.zhimei.camera.ai.level.LevelMonitor
 import com.zhimei.camera.ai.pose.PoseAdvisor
 import com.zhimei.camera.ai.pose.PoseDetector
 import com.zhimei.camera.ai.rules.SceneRuleEngine
+import com.zhimei.camera.ai.subject.InterestFinder
 import com.zhimei.camera.ai.subject.SubjectDetector
 import com.zhimei.camera.ai.tracking.SubjectTracker
 import com.zhimei.camera.ai.zoom.AutoZoomController
@@ -1761,7 +1762,8 @@ class MainActivity : AppCompatActivity() {
         if (effective != null) {
             onSceneAnalyzed(effective)
         }
-        updateGuideFrame(frame.subjectBox)
+        // ★ 两个主体一起传：有人像主体走拍人模式，只有风景看点走风景模式（见 updateGuideFrame）
+        updateGuideFrame(frame.subjectBox, frame.interestBox)
         updateFaceGeometry(frame)
 
         // ★ 景物提示 vs 人物提示**互斥** + **滞回**（2026-09-25 用户反馈"两者重合看不清"）：
@@ -1867,7 +1869,16 @@ class MainActivity : AppCompatActivity() {
          * 仅在「稳定选优」开启且检出主体时计算，其余情况为 0（表示"没有参考价值"）。
          * 转灰度是逐像素的活，所以刻意只在需要时做（关着开关时零开销）。
          */
-        val sharpness: Float = 0f
+        val sharpness: Float = 0f,
+        /**
+         * 风景「看点」框（2026-10-04，归一化），无人像主体时的替代主体。
+         *
+         * ★ 存在的理由：主体检测用的是 selfie 分割模型（**只认人**），画面里没有人时必然 null，
+         *   导致整套取景引导不启动。老表的原话是"需要我手点一下画面中的某一个地方，他才提示"。
+         *   本字段由 [InterestFinder] 在"无人脸/无人像主体"时算出，让拍风景也有主体可用。
+         *   有人时恒为 null（**有主要人物就拍人**，两套主体不并存）。
+         */
+        val interestBox: SubjectBox? = null
     )
 
     /**
@@ -1893,8 +1904,19 @@ class MainActivity : AppCompatActivity() {
             // 人体姿态检测（M8-03）：模型不可用或无人时返回空列表
             val persons = poseDetector?.detect(bitmap) ?: emptyList()
 
-            // 光线诊断的灰度：只有检测到人脸才转（省一次全图转换）
-            val gray = if (faces.isNotEmpty()) FrameConverter.bitmapToGray(bitmap) else null
+            // ★ 灰度图（2026-10-04 起改为"更常算"）：
+            //   原先只在检出人脸时转（省一次全图转换），但「风景看点检测」在**没有人**时
+            //   恰恰最需要它 —— 而没人时正是原来的省法把它省掉的情况。故条件补上 `subjectBox == null`。
+            val needGray = faces.isNotEmpty() || subjectBox == null
+            val gray = if (needGray) FrameConverter.bitmapToGray(bitmap) else null
+
+            // ★ 风景「看点」检测（2026-10-04）：没有人像主体时，用**边缘能量**找"最值得拍的那一块"。
+            //   只在"无人像主体 + 无人脸 + 无人体"时才算，保证"有主要人物就拍人"，
+            //   不会出现"给风景选的框"和"给人选的框"打架。
+            val interestBox: SubjectBox? =
+                if (subjectBox == null && faces.isEmpty() && persons.isEmpty() && gray != null) {
+                    InterestFinder.find(gray, bitmap.width, bitmap.height)?.box
+                } else null
 
             // ★ 选优用的清晰度（2026-10-03）：只有"稳定选优"开着、且检测到主体时才算。
             //   拉普拉斯方差要在灰度图上算，而上面的 gray 只在有人脸时才转 ——
@@ -1917,10 +1939,12 @@ class MainActivity : AppCompatActivity() {
                 TAG,
                 "主体+人脸+灰度+场景检测耗时=${SystemClock.elapsedRealtime() - startedAt}ms，" +
                         "人脸=${faces.size}，主体=${if (subjectBox != null) "有" else "无"}，" +
+                        "风景看点=${if (interestBox != null) "有" else "无"}，" +
                         "规则场景=${ruleScene.sceneType.displayName}"
             )
             FrameAnalysisResult(
-                subjectBox, faces, gray, bitmap.width, bitmap.height, ruleScene, persons, sharpness
+                subjectBox, faces, gray, bitmap.width, bitmap.height, ruleScene, persons, sharpness,
+                interestBox
             )
         } finally {
             if (!bitmap.isRecycled) bitmap.recycle()
@@ -1930,18 +1954,35 @@ class MainActivity : AppCompatActivity() {
     /**
      * 取景引导管线（★ **只在主线程调用**，M2 集成）。
      *
-     * 四步全部是纯函数/UI 层，不碰推理：
-     * ① [SubjectTracker.update] 追踪（跟丢保持最后位置）
-     * ② [FrameRecommender] 候选锚点选最佳 → 推荐框 + 时间平滑
-     * ③ [AlignmentStateMachine.next] 对齐状态（滞回防抖）
-     * ④ [CompositionOverlay.setGuideTarget] 绘制（Mola 式白点套圆圈，未对齐黄、对齐绿）
+     * ## 两种模式（2026-10-04，老表明确要求"没人的时候拍风景，有主要人物的时侯拍人"）
+     * - **拍人模式**（有人像主体 / 人脸 / 人体，或用户手点选了主体）：
+     *   「白点套圆圈 + 对准后自动拉近」—— 用户对准，相机帮忙推近（[updateTargetAlign]）。
+     * - **拍风景模式**（画面里没有人但找到了看点）：
+     *   「[InterestFinder] 找看点 → 相机自己拉近」—— **不需要用户对准**（[updateSmartFramer]）。
+     *
+     * ★★ 为什么必须补上风景模式（老表反馈的根因）：
+     *   主体检测用的是 selfie 分割模型，**只认人**。画面里没有人时必然返回 null
+     *   → 整套引导压根不启动。老表原话："我对准一个大的画面时，他没有任何反应，
+     *   **需要我手点一下画面中的某一个地方，他才提示**"
+     *   —— 那句"手点一下"就是走的手动圈选（[manualSubject]），不是自动能力。
+     *
+     * ★ 两种模式**各自只有一个"变焦的主人"**（项目铁律：输出通道只能有一个主人）：
+     *   拍人模式归 [updateTargetAlign]，风景模式归 [updateSmartFramer]；
+     *   且风景模式**跳过** [updateFocalTier]（M4-04 三档焦段），否则三方抢镜头。
      */
-    private fun updateGuideFrame(subjectBox: SubjectBox?) {
+    private fun updateGuideFrame(subjectBox: SubjectBox?, interestBox: SubjectBox?) {
         // ★ 手动指定主体优先（2026-09-30，对齐 Mola「手动选主体」）：
         //   用户点过目标时，用手动框覆盖自动检测；超时后自动回落，避免长期锁死在错误位置。
         val nowMs = SystemClock.elapsedRealtime()
         val manual = manualSubject?.takeIf { nowMs < manualSubjectUntilMs }
-        val effective = manual ?: subjectBox
+
+        // ★ 风景模式 = "既没有人工选的主体、也没有人像主体，但有风景看点"。
+        //   手点选出来的主体一律按**拍人模式**处理 —— 用户已经明确指定了主体，
+        //   行为要和以前完全一致，不因为他点了风景就换一套逻辑。
+        val sceneMode = manual == null && subjectBox == null && interestBox != null
+
+        // 主体优先级：人工 > 人像 > 风景看点
+        val effective = manual ?: subjectBox ?: interestBox
 
         // ① 追踪
         trackState = SubjectTracker.update(trackState, effective)
@@ -1972,6 +2013,37 @@ class MainActivity : AppCompatActivity() {
         val smoothed = FrameRecommender.smoothFrame(guideFrame, recommended)
         guideFrame = smoothed
 
+        // ===== 风景模式（2026-10-04）：不画「白点套圆圈」，改由相机自己拉近 =====
+        if (sceneMode) {
+            // ① 撤掉"对准圆圈"这一套 —— 拍风景没有"把主体转进圆圈"这回事。
+            //    硬留着它就会复现今天录像里的毛病：一直催"请对准彩色圆环"+"向左移动"，
+            //    可画面本身并没有问题，用户只会觉得相机在瞎指挥。
+            //    （CompositionOverlay 内部对"值没变"会提前 return，这里每帧调用不产生额外开销）
+            binding.compositionOverlay.setGuideTarget(null, null, false)
+
+            // ② 复位两套对准状态，避免切回拍人模式时带着旧的"已对准"残留
+            if (alignState != AlignmentStateMachine.State.NOT_ALIGNED) {
+                alignState = AlignmentStateMachine.State.NOT_ALIGNED
+            }
+            if (targetAlignState != TargetAlignAdvisor.State.SEARCHING) {
+                targetAlignState = TargetAlignAdvisor.State.SEARCHING
+            }
+
+            // ③ 顶部提示：风景模式不催对准（只把上一帧的提示收掉）
+            updateTopAlignHint(null)
+
+            // ④ ★ 唯一的变焦主人 = 智能自动取景。
+            //    刻意**不调** updateFocalTier（M4-04 三档焦段）—— 两套都在写 zoom 就会抢镜头，
+            //    "输出通道只能有一个主人"。
+            updateSmartFramer(tracked)
+            return
+        }
+
+        // ★ 拍人模式：撤掉"风景取景"的提示框。
+        //   否则从"拍风景"切到"画面里进来一个人"时，那个压暗框会残留在画面上
+        //   （拍人模式不再调 updateSmartFramer，没人帮它收）。
+        resetSmartFramerWindow("切换到拍人模式")
+
         // ③ 对齐判定（滞回防抖在状态机内部）
         val distance = AlignmentStateMachine.alignmentDistance(tracked, smoothed)
         alignState = AlignmentStateMachine.next(alignState, distance)
@@ -1985,13 +2057,9 @@ class MainActivity : AppCompatActivity() {
         // ⑥ ★ Doka 式「对准圆圈 + 自动拉近」（2026-10-03）：
         //    以**推荐框中心**为圆圈目标，以**当前主体中心**为白点，判定是否套准；
         //    套准后由 AutoZoomController 逐级推近。
+        //    ★ 通往这里的只有"拍人模式"：风景模式在上面的 sceneMode 分支里已经 return，
+        //      所以这一条与 [updateSmartFramer] **天然互斥**，不会两套一起写变焦。
         updateTargetAlign(tracked, smoothed)
-
-        // ⑦ ★ 智能自动取景（2026-10-04，对标 Doka「AI 自动选取最佳区域」）：
-        //    不要求用户对准 —— 相机自己搜索画面里最好的一块并裁切拉近。
-        //    ★ 放在最后（第 ⑦ 位）是有意的：它与 ⑥ 都会写变焦，让"对准驱动"优先，
-        //      本项在 [manualZoomUntilMs] 让位期内不动作，两者天然错开。
-        updateSmartFramer(tracked)
     }
 
     /**
@@ -2099,23 +2167,13 @@ class MainActivity : AppCompatActivity() {
 
         // ① 开关关着 → 复位一切在途状态（★ 关开关必须清状态，否则再开时残留）
         if (!smartFramerEnabled) {
-            if (smartFramerWindow != null || smartFramerStreak != 0) {
-                smartFramerWindow = null
-                smartFramerStreak = 0
-                smartFramerLastZoom = 0f
-                binding.compositionOverlay.setSmartFramerWindow(null)
-            }
+            resetSmartFramerWindow("开关关闭")
             return
         }
 
         // ② 无主体 → 没有"该推多近"可言 → 撤掉提示框（保守：无信息时什么都不做）
         if (tracked == null) {
-            if (smartFramerWindow != null) {
-                smartFramerWindow = null
-                smartFramerStreak = 0
-                binding.compositionOverlay.setSmartFramerWindow(null)
-                Log.d(TAG, "自动取景：主体丢失，撤销裁切提示")
-            }
+            resetSmartFramerWindow("主体丢失")
             return
         }
 
@@ -2396,21 +2454,34 @@ class MainActivity : AppCompatActivity() {
     // ===== 智能自动取景（2026-10-04，对标 Doka「AI 自动选取最佳区域」）=====
 
     /**
+     * 撤掉风景取景的提示框与全部在途状态（★ 主线程）。
+     *
+     * ★ 抽成一处的原因：现在有**四个**入口都要收它（关开关 / 主体丢失 / 切回拍人模式 /
+     *   提示到期）。四份拷贝迟早会漏一处 —— 而漏了的表现是"压暗框永远留在画面上"，
+     *   属于典型"看得见但很难查"的问题。
+     *
+     * @param reason 日志用；只有确实收了东西才打，避免每帧刷屏
+     */
+    private fun resetSmartFramerWindow(reason: String) {
+        if (smartFramerWindow == null && smartFramerStreak == 0) return
+        Log.d(TAG, "自动取景：撤销提示（$reason）")
+        smartFramerWindow = null
+        smartFramerStreak = 0
+        smartFramerLastZoom = 0f
+        binding.compositionOverlay.setSmartFramerWindow(null)
+    }
+
+    /**
      * 开关智能自动取景（★ 主线程）。
      *
      * ★ 关闭时必须**复位全部在途状态**（裁切窗 + 连续帧计数 + 已下发倍数），
      *   并把构图层上的提示框撤掉 —— 否则下次打开会带着上次的残影（同 [setStableShotEnabled] 的坑）。
-     *
-     * @param yieldFromStable 是否由"让位稳定选优"触发（用于决定提示文案）
      */
     private fun setSmartFramerEnabled(enabled: Boolean) {
         smartFramerEnabled = enabled
         if (!enabled) {
-            smartFramerWindow = null
-            smartFramerStreak = 0
-            smartFramerLastZoom = 0f
+            resetSmartFramerWindow("开关关闭")
             smartFramerZoomUnavailableLogged = false
-            binding.compositionOverlay.setSmartFramerWindow(null)
         }
         settingsStore.setSmartFramerEnabled(enabled)
         updateSmartFramerButton()
