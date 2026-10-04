@@ -244,6 +244,34 @@
                 android:textSize="11sp" />
         </LinearLayout>
 
+        <!-- 智能自动取景（2026-10-04，对标 Doka「AI 自动选取最佳区域」）：
+             相机在画面里搜索最值得拍的一块，自动裁切 + 拉近（数码变焦）。
+             默认关（会改物理变焦，属于"相机替用户动镜头"的强行为）。 -->
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:gravity="center_horizontal"
+            android:orientation="vertical">
+
+            <ImageButton
+                android:id="@+id/btnSmartFramer"
+                android:layout_width="44dp"
+                android:layout_height="44dp"
+                android:src="@drawable/ic_smart_framer"
+                android:background="@drawable/bg_icon_button_camera"
+                android:contentDescription="@string/smart_framer_off"
+                style="@style/Widget.ZhimeiCamera.IconButtonCamera" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:text="@string/more_smart_framer"
+                android:textColor="@color/white_70"
+                android:textSize="11sp" />
+        </LinearLayout>
+
         <LinearLayout
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
@@ -282,144 +310,117 @@
         app:layout_constraintStart_toStartOf="parent"
         tools:visibility="visible" />
 
-    <!-- 右侧参数调节面板（2026-09-30 改版：常驻 → 按需弹出）
-         ★ 原先是常驻的，占掉画面右侧一整条，取景时很碍眼。
-           现在默认隐藏，由屏幕右缘的「把手」（btnParamsHandle）点开/收起。
-         ★ 样式也一并升级为贴边圆角卡片，与画面分层清晰。 -->
-    <ScrollView
+    <!-- 参数调节面板（2026-10-04 改版：右侧竖排滑杆 → **底部「点参数出滑杆」**）
+         ★ 老表反馈：右侧弹出一整条面板、4 条滑杆竖着堆，"点某个参数时调整这个参数的大小"
+           应该是底部横着出现那一条。现在改为：
+             · 面板贴底，锚在滤镜条/bottomBar 之上；
+             · 上排是参数名（曝光/饱和度/对比度/锐度/AWB），点哪个高亮哪个；
+             · 下排是**唯一一条横向滑杆** + 当前值 + 关闭 —— 一次只调一个参数。
+         ★ 只保留一条 Slider 实例（[paramSlider]），切换参数时改它的 valueFrom/To/step，
+           避免 4 条滑杆各自带一份监听造成状态分散。 -->
+    <LinearLayout
         android:id="@+id/paramsPanel"
-        android:layout_width="wrap_content"
+        android:layout_width="0dp"
         android:layout_height="wrap_content"
-        android:background="@drawable/bg_param_panel"
-        android:paddingStart="12dp"
-        android:paddingTop="12dp"
+        android:orientation="vertical"
+        android:background="@drawable/bg_filter_panel"
+        android:paddingStart="14dp"
+        android:paddingTop="10dp"
         android:paddingEnd="14dp"
-        android:paddingBottom="12dp"
+        android:paddingBottom="10dp"
         android:visibility="gone"
-        app:layout_constrainedHeight="true"
-        app:layout_constraintEnd_toEndOf="parent"
-        app:layout_constraintTop_toBottomOf="@id/topBar"
         app:layout_constraintBottom_toTopOf="@id/bottomBar"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintEnd_toEndOf="parent"
         tools:visibility="gone">
 
-        <LinearLayout
-            android:layout_width="wrap_content"
+        <!-- 参数名列表（横滚） -->
+        <HorizontalScrollView
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:orientation="vertical"
-            android:gravity="center_horizontal">
+            android:scrollbars="none">
 
-            <!-- 面板标题：让"这块是调参数的"一眼可读（原先只有一排没头没尾的滑杆） -->
-            <TextView
+            <LinearLayout
+                android:id="@+id/paramChips"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginBottom="4dp"
-                android:text="@string/params_title"
+                android:orientation="horizontal" />
+        </HorizontalScrollView>
+
+        <!-- 选中参数的滑杆行：名称 + 横向滑杆 + 当前值 + 关闭 -->
+        <LinearLayout
+            android:id="@+id/paramSliderRow"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/tvParamName"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:minWidth="48dp"
+                android:text="@string/exposure"
                 android:textColor="@color/white"
                 android:textSize="12sp"
                 android:textStyle="bold" />
 
-            <!-- 曝光补偿 -->
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="@string/exposure"
-                android:textColor="@color/white_70"
-                android:textSize="11sp" />
             <com.google.android.material.slider.Slider
-                android:id="@+id/sliderExposure"
-                android:layout_width="118dp"
+                android:id="@+id/paramSlider"
+                android:layout_width="0dp"
                 android:layout_height="wrap_content"
+                android:layout_weight="1"
                 android:valueFrom="-2"
                 android:valueTo="2"
                 android:stepSize="0.5"
                 android:value="0"
+                app:labelBehavior="gone"
                 app:thumbColor="@color/white"
                 app:trackColorActive="@color/white"
-                app:trackColorInactive="@color/white_30"
-                app:labelBehavior="gone" />
+                app:trackColorInactive="@color/white_30" />
 
-            <!-- 饱和度 -->
             <TextView
+                android:id="@+id/tvParamValue"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="2dp"
-                android:text="@string/saturation"
-                android:textColor="@color/white_70"
-                android:textSize="11sp" />
-            <com.google.android.material.slider.Slider
-                android:id="@+id/sliderSaturation"
-                android:layout_width="118dp"
-                android:layout_height="wrap_content"
-                android:valueFrom="-20"
-                android:valueTo="20"
-                android:stepSize="5"
-                android:value="0"
-                app:thumbColor="@color/white"
-                app:trackColorActive="@color/white"
-                app:trackColorInactive="@color/white_30"
-                app:labelBehavior="gone" />
-
-            <!-- 对比度 -->
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="2dp"
-                android:text="@string/contrast"
-                android:textColor="@color/white_70"
-                android:textSize="11sp" />
-            <com.google.android.material.slider.Slider
-                android:id="@+id/sliderContrast"
-                android:layout_width="118dp"
-                android:layout_height="wrap_content"
-                android:valueFrom="-20"
-                android:valueTo="20"
-                android:stepSize="5"
-                android:value="0"
-                app:thumbColor="@color/white"
-                app:trackColorActive="@color/white"
-                app:trackColorInactive="@color/white_30"
-                app:labelBehavior="gone" />
-
-            <!-- 锐度 -->
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="2dp"
-                android:text="@string/sharpness"
-                android:textColor="@color/white_70"
-                android:textSize="11sp" />
-            <com.google.android.material.slider.Slider
-                android:id="@+id/sliderSharpness"
-                android:layout_width="118dp"
-                android:layout_height="wrap_content"
-                android:valueFrom="-20"
-                android:valueTo="20"
-                android:stepSize="5"
-                android:value="0"
-                app:thumbColor="@color/white"
-                app:trackColorActive="@color/white"
-                app:trackColorInactive="@color/white_30"
-                app:labelBehavior="gone" />
-
-            <!-- 白平衡按钮 -->
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btnWhiteBalance"
-                android:layout_width="wrap_content"
-                android:layout_height="36dp"
-                android:layout_marginTop="8dp"
-                android:text="@string/param_awb_short"
-                android:textSize="11sp"
+                android:minWidth="36dp"
+                android:gravity="end"
+                android:text="0"
                 android:textColor="@color/white"
-                app:backgroundTint="@color/white_30"
-                app:cornerRadius="12dp" />
+                android:textSize="12sp" />
+
+            <!-- 复位：把当前参数一次性拉回 0。
+                 ★ 滑杆拖过之后想精确回 0 很难（尤其曝光是 0.5 步长），给一键复位比让用户自己蹭更实际。 -->
+            <TextView
+                android:id="@+id/btnParamReset"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="10dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:paddingStart="4dp"
+                android:paddingEnd="4dp"
+                android:text="@string/param_undo"
+                android:textColor="@color/white_70"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/btnParamClose"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="10dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:paddingStart="4dp"
+                android:paddingEnd="4dp"
+                android:text="@string/param_done"
+                android:textColor="@color/white_70"
+                android:textSize="12sp" />
         </LinearLayout>
-    </ScrollView>
+    </LinearLayout>
 
     <!-- 参数面板把手（2026-09-30）：贴屏幕右缘的小竖条，点击展开/收起参数面板。
-         ★ 约束到 paramsPanel 的左侧：面板 GONE 时会被 ConstraintLayout 折叠到
-           自己的约束位置（即右缘），把手自然贴边；面板展开时把手自动左移让位。
-         ★ 垂直方向锚定「顶部栏～底部栏」这段空白区的中点，
-           与参数面板（同为该段内居中）自然对齐。 -->
+         ★ 2026-10-04：面板改为贴底后，把手仍留在右缘（不占底部空间），
+           垂直锚定「顶部栏～底部栏」中点，与原来视觉位置一致。 -->
     <ImageButton
         android:id="@+id/btnParamsHandle"
         android:layout_width="30dp"
@@ -429,7 +430,7 @@
         android:scaleType="centerInside"
         android:src="@drawable/ic_tune"
         app:layout_constraintBottom_toTopOf="@id/bottomBar"
-        app:layout_constraintEnd_toStartOf="@id/paramsPanel"
+        app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintTop_toBottomOf="@id/topBar" />
 
     <!-- 变焦倍数显示（M4-05，2026-09-25）：双指捏合缩放时实时更新；点击可复位到 1x。

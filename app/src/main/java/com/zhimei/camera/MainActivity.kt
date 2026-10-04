@@ -39,6 +39,7 @@ import com.zhimei.camera.ai.composition.FrameRecommender
 import com.zhimei.camera.ai.composition.GeometryRules
 import com.zhimei.camera.ai.composition.GeometryRules.SubjectBox
 import com.zhimei.camera.ai.composition.HoldSteadyTrigger
+import com.zhimei.camera.ai.composition.SmartFramer
 import com.zhimei.camera.ai.face.FaceDetector
 import com.zhimei.camera.ai.guidance.ClutterAdvisor
 import com.zhimei.camera.ai.guidance.GuidanceAdvisor
@@ -75,11 +76,13 @@ import com.zhimei.camera.filter.FilterProcessor
 import com.zhimei.camera.filter.LutPresets
 import com.zhimei.camera.filter.gl.GlFilterPipeline
 import com.zhimei.camera.image.ImageIo
+import com.zhimei.camera.params.ParamPanel
 import com.zhimei.camera.params.ParameterManager
 import com.zhimei.camera.settings.Settings
 import com.zhimei.camera.settings.SettingsStore
 import com.zhimei.camera.timer.TimerManager
 import com.zhimei.camera.ui.CompositionOverlay
+import kotlin.math.abs
 import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -360,6 +363,42 @@ class MainActivity : AppCompatActivity() {
     /** 本轮收帧的起始时刻（★ 主线程独占，用于超时放弃） */
     private var selectingSinceMs = 0L
 
+    // ===== 2026-10-04：智能自动取景（对标 Doka「AI 自动选取最佳区域」）=====
+    // 与「对准圆圈 + 自动拉近」的区别：那条路要求**用户先把主体转进圆圈**，
+    // 相机才帮忙推近；本项是**相机自己找** —— 在一幅画面里搜索最值得拍的那一块，
+    // 并自动裁切 + 拉近（数码变焦）把它变成主体。用户什么都不用做。
+    // 决策在 SmartFramer（纯函数），本类只做编排与下发。
+
+    /**
+     * 智能自动取景开关（★ 主线程独占；默认关）。
+     *
+     * ★ 默认关的理由：它会**改物理变焦**，属于"相机替用户动镜头"的强行为。
+     *   与「自动拍摄」「稳定选优」一致 —— 一律用户主动开启才生效。
+     */
+    @Volatile
+    private var smartFramerEnabled = false
+
+    /** 上次自动取景动作的单调时间戳（★ 主线程独占）；同时作为冷却起点与提示展示起点 */
+    private var smartFramerAtMs = 0L
+
+    /** 当前生效的裁切窗（★ 主线程独占，归一化）；null = 无提示。供构图层画压暗框。 */
+    private var smartFramerWindow: SmartFramer.Window? = null
+
+    /**
+     * 同一个裁切窗重复多少帧才采纳（★ 防抖）。
+     *
+     * ★ 复用「连续 N 帧才判定」的教训（易错点 6）：主体框逐帧会抖，
+     *   单帧的"最佳窗"可能这次在左、下次在右 → 相机疯狂来回拉。
+     *   要求连续 4 帧（≈0.5 秒 @30fps）都指向同一个档位才真正下发。
+     */
+    private var smartFramerStreak = 0
+
+    /** 上一次决策的倍数（与本次比较，判断是否"同一个窗"） */
+    private var smartFramerLastZoom = 0f
+
+    /** 「读不到变焦范围」只告警一次，避免每帧刷屏（★ 主线程独占） */
+    private var smartFramerZoomUnavailableLogged = false
+
 
     /** 双指捏合手势检测器（★ 主线程独占），在 [setupUI] 中初始化 */
     private var scaleDetector: ScaleGestureDetector? = null
@@ -493,6 +532,13 @@ class MainActivity : AppCompatActivity() {
 
     /** 是否正在录制（★ 主线程独占）。快门行为、按钮禁用、模式切换拦截都以它为准。 */
     private var isRecording = false
+
+    /**
+     * 底部参数条**当前选中的参数**（2026-10-04 改版，★ 主线程独占）。
+     *
+     * 默认曝光 —— 拉开参数条立刻有东西可调，不会给一个"空白滑杆"。
+     */
+    private var selectedParam = ParamPanel.ParamKind.EXPOSURE
 
     // 滤镜
     private val filterProcessor = FilterProcessor()
@@ -656,6 +702,33 @@ class MainActivity : AppCompatActivity() {
          * 单帧分析通常在数十毫秒内完成，500ms 足够；超时也会继续释放，只是记录警告。
          */
         private const val EXECUTOR_SHUTDOWN_TIMEOUT_MS = 500L
+
+        /**
+         * 智能自动取景的确认帧数（2026-10-04）。
+         *
+         * 主体框逐帧会抖 → 单帧的"最佳窗"可能忽左忽右。要求连续这么多帧都指向
+         * 同一个倍数档才采纳，误检攒不够帧数（复用易错点 6 "连续 N 帧才判定"的教训）。
+         * 帧分析约 500ms 一次，4 帧 ≈ 2 秒。
+         */
+        private const val SMART_FRAMER_STREAK = 4
+
+        /**
+         * 智能自动取景两次动作之间的冷却（毫秒，2026-10-04）。
+         *
+         * 下发变焦后要给相机对焦/曝光稳定的时间，否则画面会"一顿一顿"地推。
+         * 与 [AutoZoomController.STEP_COOLDOWN_MS] 同量级（1.2s）刻意取更长一点：
+         * 自动裁切的步子比"对准后推近"更大，更需要稳。
+         */
+        private const val SMART_FRAMER_COOLDOWN_MS = 1800L
+
+        /**
+         * 智能自动取景"提示框"的展示时长（毫秒，2026-10-04）。
+         *
+         * 提示框 = 裁切窗边框 + **窗外压暗**。它是"相机刚才做了什么"的一次性说明，
+         * 不能常驻 —— 否则压暗会永久盖在取景画面上，用户看什么都暗一块。
+         * 2.5 秒足够看清"相机取的是这一块"，又不会碍事。
+         */
+        private const val SMART_FRAMER_FEEDBACK_MS = 2500L
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -790,11 +863,28 @@ class MainActivity : AppCompatActivity() {
         binding.btnModePhoto.setOnClickListener { switchCameraMode(toVideo = false) }
         binding.btnModeVideo.setOnClickListener { switchCameraMode(toVideo = true) }
 
-        // ★ 参数面板（2026-09-30 改版）：由「常驻」改为「点击右缘把手弹出/收起」
+        // ★ 参数面板（2026-10-04 改版）：由「右侧竖排 4 条滑杆」改为
+        //   「底部：点参数名 → 只出那一条横向滑杆」（见 ParamPanel）。
         binding.btnParamsHandle.setOnClickListener {
             val show = binding.paramsPanel.visibility != View.VISIBLE
-            binding.paramsPanel.visibility = if (show) View.VISIBLE else View.GONE
-            Log.d(TAG, "参数面板${if (show) "展开" else "收起"}")
+            setParamsPanelVisible(show)
+        }
+        binding.btnParamClose.setOnClickListener {
+            Log.d(TAG, "参数面板：用户点「完成」收起")
+            setParamsPanelVisible(false)
+        }
+        // 复位：把当前参数拉回 0（滑杆拖过之后想精确回 0 很难，尤其曝光是 0.5 步长）。
+        // ★ selectedParam 永远是"有滑杆"的那几个 —— selectParam 对白平衡是提前 return 的，
+        //   所以这里不必再判白平衡。
+        binding.btnParamReset.setOnClickListener {
+            val kind = selectedParam
+            binding.paramSlider.value = 0f          // 程序赋值不会触发 fromUser 回调
+            onParamSliderChanged(0f)                // 所以显式下发一次
+            Log.i(TAG, "参数复位: ${kind.label} → 0")
+        }
+        setupParamChips()
+        binding.paramSlider.addOnChangeListener { _, value, fromUser ->
+            if (fromUser) onParamSliderChanged(value)
         }
 
         // 切换摄像头
@@ -871,9 +961,34 @@ class MainActivity : AppCompatActivity() {
                     Toast.LENGTH_SHORT
                 ).show()
             }
+            // ★ 同时与「智能自动取景」互斥（2026-10-04）：一个改变焦、一个自动出片，
+            //   两者都在"相机自己动"，同时开用户根本分不清是谁在动镜头。
+            if (turningOn && smartFramerEnabled) setSmartFramerEnabled(false)
             setStableShotEnabled(turningOn)
         }
         updateStableShotButton()
+
+        // ★ 智能自动取景开关（2026-10-04，对标 Doka）：
+        //   相机在画面里搜索最值得拍的一块，自动裁切 + 拉近。
+        //   ★ 与「稳定选优」互斥：两者都会自动改变画面状态（一个改变焦、一个自动出片），
+        //     同时开用户会搞不清"是谁在动我的镜头"，所以开启本项时先把稳定选优关掉。
+        binding.btnSmartFramer.setOnClickListener {
+            val turningOn = !smartFramerEnabled
+            if (turningOn && stableShotEnabled) {
+                setStableShotEnabled(false)
+                Toast.makeText(this, R.string.smart_framer_yield_to_stable, Toast.LENGTH_LONG).show()
+            } else {
+                Toast.makeText(
+                    this,
+                    getString(
+                        if (turningOn) R.string.smart_framer_tip_on else R.string.smart_framer_tip_off
+                    ),
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            setSmartFramerEnabled(turningOn)
+        }
+        updateSmartFramerButton()
 
         // 一键轻修开关（M6-08）：拍照时自动做一次保守的提亮与校正
         binding.btnAutoEnhance.setOnClickListener {
@@ -917,28 +1032,8 @@ class MainActivity : AppCompatActivity() {
         // ★ 更多面板（2026-09-30）：顶部收纳后的入口（定时 / 自动拍摄 / 一键轻修 / 水印）
         binding.btnMore.setOnClickListener { toggleMorePanel() }
 
-        // 白平衡按钮
-        binding.btnWhiteBalance.setOnClickListener { showWhiteBalanceDialog() }
-
-        // 曝光滑块
-        binding.sliderExposure.addOnChangeListener { _, value, fromUser ->
-            if (fromUser) parameterManager.setManualExposure(value.toInt(), cameraController.camera)
-        }
-
-        // 饱和度滑块
-        binding.sliderSaturation.addOnChangeListener { _, value, fromUser ->
-            if (fromUser) parameterManager.setManualSaturation(value.toInt())
-        }
-
-        // 对比度滑块
-        binding.sliderContrast.addOnChangeListener { _, value, fromUser ->
-            if (fromUser) parameterManager.setManualContrast(value.toInt())
-        }
-
-        // 锐度滑块
-        binding.sliderSharpness.addOnChangeListener { _, value, fromUser ->
-            if (fromUser) parameterManager.setManualSharpness(value.toInt())
-        }
+        // ★ 白平衡按钮已并入底部参数条（2026-10-04）：选中「白平衡」条目后弹列表，
+        //   不再需要独立按钮（见 selectParam / showWhiteBalanceDialog）。
 
         // 美颜
         binding.btnBeautyOn.setOnClickListener {
@@ -1083,7 +1178,25 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun toggleFilterPanel() {
-        val visible = binding.filterPanel.visibility != View.VISIBLE
+        setFilterPanelVisible(binding.filterPanel.visibility != View.VISIBLE)
+    }
+
+    /**
+     * 显式设置滤镜条显隐（2026-10-04 抽出）。
+     *
+     * ★ 抽出来的原因：底部参数条与滤镜条**占同一块位置**，展开一个必须收起另一个。
+     *   若参数条那边自己写 `binding.filterPanel.visibility = GONE`，
+     *   就会漏掉"收起时把构图提示文字移回去"这步（[CompositionOverlay.setBottomPanelOpen]），
+     *   造成提示文字错位。**所有滤镜条显隐都必须走这里**，保证副作用齐全。
+     */
+    private fun setFilterPanelVisible(visible: Boolean) {
+        // ★ 与底部参数条互斥（2026-10-04）：两者锚在同一块底部区域，同时展开会叠在一起。
+        //   注意这里直接置 GONE 而**不**递归调 setParamsPanelVisible(false)，
+        //   以免两者互相调用形成死循环（参数条那边同理，看到的是"对方已收起"就直接设 GONE）。
+        if (visible && binding.paramsPanel.visibility == View.VISIBLE) {
+            binding.paramsPanel.visibility = View.GONE
+            Log.d(TAG, "展开滤镜面板：自动收起参数面板")
+        }
         binding.filterPanel.visibility = if (visible) View.VISIBLE else View.GONE
         // M5-03：打开面板时按当前滤镜同步强度行显隐（原图不显示）
         if (visible) updateFilterIntensityRow()
@@ -1159,17 +1272,139 @@ class MainActivity : AppCompatActivity() {
             if (currentFilter == FilterProcessor.FilterType.NONE) View.GONE else View.VISIBLE
     }
 
+    // ===== 底部参数条（2026-10-04 改版） =====
+
+    /**
+     * 展开/收起底部参数条。
+     *
+     * ★ 与滤镜条互斥：两者都占底部同一块位置（都锚在 bottomBar 之上）——
+     *   同时展开会叠在一起看不清（易错点 18 同族：显示通道只能有一个主人）。
+     *   展开参数条时自动收起滤镜条，反之亦然。
+     */
+    private fun setParamsPanelVisible(show: Boolean) {
+        if (show && binding.filterPanel.visibility == View.VISIBLE) {
+            // 直接置 GONE（不走 setFilterPanelVisible）避免互相调用 —— 但**必须**补上
+            // 滤镜条收起时的那个副作用：把构图提示文字移回原位。
+            binding.filterPanel.visibility = View.GONE
+            binding.compositionOverlay.setBottomPanelOpen(false)
+            Log.d(TAG, "展开参数面板：自动收起滤镜面板")
+        }
+        binding.paramsPanel.visibility = if (show) View.VISIBLE else View.GONE
+        if (show) {
+            // 展开时把滑杆同步到当前生效值（可能被场景预设改过）
+            syncParamSliderToCurrent()
+        }
+        Log.d(TAG, "参数面板${if (show) "展开" else "收起"}")
+    }
+
+    /** 参数条顶部的「参数名」条目：点哪个，下排滑杆就切到哪个。 */
+    private fun setupParamChips() {
+        binding.paramChips.removeAllViews()
+        for (kind in ParamPanel.kinds) {
+            val chip = TextView(this).apply {
+                text = kind.label
+                textSize = 12f
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.white_70))
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+                background = ContextCompat.getDrawable(this@MainActivity, R.drawable.bg_filter_chip)
+                isClickable = true
+                isFocusable = true
+                tag = kind
+                setOnClickListener { selectParam(kind) }
+            }
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(8) }
+            binding.paramChips.addView(chip, lp)
+        }
+    }
+
+    /** dp → px（就地小工具，避免为几个控件引额外的扩展函数） */
+    private fun dp(value: Int): Int =
+        (value * resources.displayMetrics.density).toInt()
+
+    /**
+     * 选中某个参数：高亮它的名字、把滑杆切到它的量程与当前值。
+     *
+     * 白平衡是枚举值，不用滑杆 —— 直接弹列表（见 [showWhiteBalanceDialog]）。
+     */
+    private fun selectParam(kind: ParamPanel.ParamKind) {
+        if (kind == ParamPanel.ParamKind.WHITE_BALANCE) {
+            // 白平衡没有滑杆：选中即弹列表，不改变当前选中项（避免滑杆量程被置成 0,0）
+            showWhiteBalanceDialog()
+            return
+        }
+        selectedParam = kind
+        // 高亮：选中项白色加粗，其余 70% 白
+        for (i in 0 until binding.paramChips.childCount) {
+            val chip = binding.paramChips.getChildAt(i) as TextView
+            val isSelected = chip.tag == kind
+            chip.setTextColor(
+                ContextCompat.getColor(this, if (isSelected) R.color.white else R.color.white_70)
+            )
+            chip.setTypeface(null, if (isSelected) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+        }
+        binding.tvParamName.text = kind.label
+        applySliderRange(kind)
+        syncParamSliderToCurrent()
+        Log.d(TAG, "参数条选中: ${kind.label}（量程 ${kind.from}~${kind.to} 步长 ${kind.step}）")
+    }
+
+    /** 把滑杆的量程/步长切到 [kind] 的定义（★ 先清零，避免旧值超出新量程导致崩溃）。 */
+    private fun applySliderRange(kind: ParamPanel.ParamKind) {
+        val slider = binding.paramSlider
+        // Slider 要求 valueFrom < valueTo 且当前 value 在区间内；
+        // 换量程前后都可能越界，故先置正中的 0（所有参数量程都含 0），再改区间。
+        slider.value = 0f
+        slider.valueFrom = kind.from
+        slider.valueTo = kind.to
+        slider.stepSize = kind.step
+    }
+
+    /** 把滑杆位置同步为**当前生效值**（场景预设可能改过它）。 */
+    private fun syncParamSliderToCurrent() {
+        val kind = selectedParam
+        val current = when (kind) {
+            ParamPanel.ParamKind.EXPOSURE -> parameterManager.getCurrentExposure()
+            ParamPanel.ParamKind.SATURATION -> parameterManager.getCurrentSaturation()
+            ParamPanel.ParamKind.CONTRAST -> parameterManager.getCurrentContrast()
+            ParamPanel.ParamKind.SHARPNESS -> parameterManager.getCurrentSharpness()
+            ParamPanel.ParamKind.WHITE_BALANCE -> 0
+        }
+        val pos = ParamPanel.sliderPosition(kind, current)
+        binding.paramSlider.value = pos
+        binding.tvParamValue.text = ParamPanel.formatValue(kind, pos)
+    }
+
+    /** 滑杆拖动（仅用户操作时触发）：下发到 ParameterManager 并刷新数值显示。 */
+    private fun onParamSliderChanged(value: Float) {
+        val kind = selectedParam
+        val intValue = ParamPanel.toManagerValue(value)
+        when (kind) {
+            ParamPanel.ParamKind.EXPOSURE ->
+                parameterManager.setManualExposure(intValue, cameraController.camera)
+            ParamPanel.ParamKind.SATURATION -> parameterManager.setManualSaturation(intValue)
+            ParamPanel.ParamKind.CONTRAST -> parameterManager.setManualContrast(intValue)
+            ParamPanel.ParamKind.SHARPNESS -> parameterManager.setManualSharpness(intValue)
+            ParamPanel.ParamKind.WHITE_BALANCE -> Unit
+        }
+        binding.tvParamValue.text = ParamPanel.formatValue(kind, value)
+    }
+
     // ===== 白平衡选择 =====
 
     private fun showWhiteBalanceDialog() {
-        val wbOptions = ParameterManager.WhiteBalance.values()
+        val wbOptions = ParamPanel.whiteBalanceOptions()
         val names = wbOptions.map { it.displayName }.toTypedArray()
 
         AlertDialog.Builder(this)
             .setTitle("白平衡")
             .setSingleChoiceItems(names, wbOptions.indexOf(parameterManager.getCurrentWhiteBalance())) { dialog, which ->
                 parameterManager.setManualWhiteBalance(wbOptions[which], cameraController.camera)
-                binding.btnWhiteBalance.text = wbOptions[which].displayName
+                // 白平衡不用滑杆：把当前值显示换成档位名，让用户看到选了什么
+                binding.tvParamName.text = ParamPanel.ParamKind.WHITE_BALANCE.label
+                binding.tvParamValue.text = ParamPanel.whiteBalanceLabel(wbOptions[which])
                 dialog.dismiss()
             }
             .show()
@@ -1751,6 +1986,12 @@ class MainActivity : AppCompatActivity() {
         //    以**推荐框中心**为圆圈目标，以**当前主体中心**为白点，判定是否套准；
         //    套准后由 AutoZoomController 逐级推近。
         updateTargetAlign(tracked, smoothed)
+
+        // ⑦ ★ 智能自动取景（2026-10-04，对标 Doka「AI 自动选取最佳区域」）：
+        //    不要求用户对准 —— 相机自己搜索画面里最好的一块并裁切拉近。
+        //    ★ 放在最后（第 ⑦ 位）是有意的：它与 ⑥ 都会写变焦，让"对准驱动"优先，
+        //      本项在 [manualZoomUntilMs] 让位期内不动作，两者天然错开。
+        updateSmartFramer(tracked)
     }
 
     /**
@@ -1829,6 +2070,125 @@ class MainActivity : AppCompatActivity() {
 
         // ⑤ ★ 稳定选优（2026-10-03）：对准 + 举稳 → 收帧 → 挑最优出片
         updateStableShot(aligned, now)
+    }
+
+    /**
+     * ★ 智能自动取景编排（2026-10-04，对标 Doka「AI 自动选取最佳区域」）。
+     *
+     * 与 [updateTargetAlign] 的**本质区别**（两件事别混）：
+     * - [updateTargetAlign]：**用户先对准**，相机再帮忙推近 —— 人是发起者；
+     * - 本方法：**相机自己判断该推多近** —— 相机是发起者，用户什么都不用做。
+     *
+     * ★★ 为什么本类**只有变焦、没有位移**：本 App 唯一能驱动画面的手段是
+     *   `setZoomRatio`，而相机变焦永远是"以画面中心为基准放大"，没有平移 API。
+     *   所以"选最佳区域"= "选一个恰到好处的倍数"，且**绝不能把主体切掉**
+     *   （放大是居中的，主体一旦超出可见窗就没了）—— 这条由 [SmartFramer] 的安全闸保证。
+     *   主体"位置"偏了不归这里管，那是「请对准圆环 / 向左移动」那套引导的职责。
+     *
+     * ## 防抖与反馈（两件事，别混）
+     * - **防抖**：主体框逐帧会抖 → 单帧的最佳档可能忽大忽小。要求**连续
+     *   [SMART_FRAMER_STREAK] 帧**都指向同一个倍数档才采纳（复用易错点 6 的教训）。
+     * - **反馈**：提示框（裁切窗 + 窗外压暗）是"相机刚才做了什么"的一次性说明，
+     *   只在动作后 [SMART_FRAMER_FEEDBACK_MS] 内显示，之后自动撤掉 ——
+     *   否则压暗会永久盖在取景画面上，用户看什么都暗一块。
+     *
+     * @param tracked 当前主体框（归一化，已追踪平滑）
+     */
+    private fun updateSmartFramer(tracked: SubjectBox?) {
+        val now = SystemClock.elapsedRealtime()
+
+        // ① 开关关着 → 复位一切在途状态（★ 关开关必须清状态，否则再开时残留）
+        if (!smartFramerEnabled) {
+            if (smartFramerWindow != null || smartFramerStreak != 0) {
+                smartFramerWindow = null
+                smartFramerStreak = 0
+                smartFramerLastZoom = 0f
+                binding.compositionOverlay.setSmartFramerWindow(null)
+            }
+            return
+        }
+
+        // ② 无主体 → 没有"该推多近"可言 → 撤掉提示框（保守：无信息时什么都不做）
+        if (tracked == null) {
+            if (smartFramerWindow != null) {
+                smartFramerWindow = null
+                smartFramerStreak = 0
+                binding.compositionOverlay.setSmartFramerWindow(null)
+                Log.d(TAG, "自动取景：主体丢失，撤销裁切提示")
+            }
+            return
+        }
+
+        // ③ 反馈到期 → 撤掉提示框（提示是"刚才做了什么"的说明，不是常驻 UI）
+        //    ★ 必须放在"决策"之前、且**不能**用"本次决策为 IDLE"来撤销 ——
+        //      因为动作生效后下一帧相机已在该倍数，决策必然变 IDLE，
+        //      那样提示框会只闪一帧就消失（这个坑很隐蔽）。
+        if (smartFramerWindow != null && now - smartFramerAtMs > SMART_FRAMER_FEEDBACK_MS) {
+            Log.d(TAG, "自动取景：提示已展示 ${now - smartFramerAtMs}ms，撤销裁切提示")
+            smartFramerWindow = null
+            binding.compositionOverlay.setSmartFramerWindow(null)
+        }
+
+        // ④ 用户正在手动变焦 → 完全让位（用户说了算，优先于一切自动行为）
+        if (now < manualZoomUntilMs) {
+            smartFramerStreak = 0
+            return
+        }
+
+        // ⑤ 决策（纯函数）。detailOf 传 null → 用中性值，不做局部清晰度计算
+        //    （局部清晰度要遍历像素，成本高且与帧数据裁剪方式耦合；第一版宁可不做）
+        val bounds = CameraZoomController.zoomBounds(cameraController.camera)
+        val currentZoom = bounds?.current ?: currentZoomRatio
+        val maxZoom = bounds?.max ?: AutoZoomController.MAX_ZOOM
+
+        val plan = SmartFramer.plan(
+            subject = tracked,
+            detailOf = null,
+            currentZoom = currentZoom,
+            maxZoom = maxZoom
+        )
+
+        // ⑥ 没有更优的档 → 不动。★ 这里**不撤销已有提示框**（见第 ③ 步的说明）
+        if (!plan.shouldAct || plan.window == null) {
+            smartFramerStreak = 0
+            smartFramerLastZoom = 0f
+            return
+        }
+
+        // ⑦ 防抖：连续 N 帧指向同一倍数档才采纳
+        val sameAsBefore = abs(plan.zoom - smartFramerLastZoom) < 0.05f
+        smartFramerStreak = if (sameAsBefore) smartFramerStreak + 1 else 1
+        smartFramerLastZoom = plan.zoom
+        if (smartFramerStreak < SMART_FRAMER_STREAK) return
+
+        // ⑧ 冷却中 → 等相机对焦/曝光稳一稳再动（也顺带挡掉"下发后 current 还没更新"的抖动）
+        if (now - smartFramerAtMs < SMART_FRAMER_COOLDOWN_MS) return
+
+        // ⑨ 真正下发变焦
+        val applied = CameraZoomController.setZoomRatio(cameraController.camera, plan.zoom)
+        if (applied == null) {
+            // 硬件不支持/读不到范围 → 静默降级（只在首次告警，避免每帧刷屏）
+            if (!smartFramerZoomUnavailableLogged) {
+                smartFramerZoomUnavailableLogged = true
+                Log.w(TAG, "自动取景：本机无法下发变焦 ${plan.zoom}x，功能降级")
+            }
+            return
+        }
+
+        // ⑩ 成功：记时间戳（同时作为冷却起点与提示展示起点）+ 让位老路 + 上屏提示框
+        smartFramerAtMs = now
+        currentZoomRatio = applied
+        manualZoomUntilMs = now + SMART_FRAMER_COOLDOWN_MS
+        smartFramerWindow = plan.window
+        binding.compositionOverlay.setSmartFramerWindow(plan.window)
+        binding.previewView.post { updateZoomLabel() }
+        Log.i(
+            TAG,
+            "★ 自动取景: 主体 ${String.format(Locale.US, "%.3f", AutoZoomController.subjectRatio(tracked))} " +
+                    "→ ${String.format(Locale.US, "%.2fx", applied)} " +
+                    "(得分 ${String.format(Locale.US, "%.3f", plan.score)} " +
+                    "vs 基线 ${String.format(Locale.US, "%.3f", plan.baseline)})"
+        )
     }
 
     /**
@@ -2033,6 +2393,38 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    // ===== 智能自动取景（2026-10-04，对标 Doka「AI 自动选取最佳区域」）=====
+
+    /**
+     * 开关智能自动取景（★ 主线程）。
+     *
+     * ★ 关闭时必须**复位全部在途状态**（裁切窗 + 连续帧计数 + 已下发倍数），
+     *   并把构图层上的提示框撤掉 —— 否则下次打开会带着上次的残影（同 [setStableShotEnabled] 的坑）。
+     *
+     * @param yieldFromStable 是否由"让位稳定选优"触发（用于决定提示文案）
+     */
+    private fun setSmartFramerEnabled(enabled: Boolean) {
+        smartFramerEnabled = enabled
+        if (!enabled) {
+            smartFramerWindow = null
+            smartFramerStreak = 0
+            smartFramerLastZoom = 0f
+            smartFramerZoomUnavailableLogged = false
+            binding.compositionOverlay.setSmartFramerWindow(null)
+        }
+        settingsStore.setSmartFramerEnabled(enabled)
+        updateSmartFramerButton()
+        Log.i(TAG, "智能自动取景 → ${if (enabled) "开" else "关"}")
+    }
+
+    /** 刷新智能自动取景按钮的视觉状态（开启全亮、关闭半透明）。 */
+    private fun updateSmartFramerButton() {
+        binding.btnSmartFramer.alpha = if (smartFramerEnabled) 1f else 0.45f
+        binding.btnSmartFramer.contentDescription = getString(
+            if (smartFramerEnabled) R.string.smart_framer_on else R.string.smart_framer_off
+        )
+    }
+
     // ===== M6-08：一键轻修（规格 B3）=====
 
     /**
@@ -2223,9 +2615,13 @@ class MainActivity : AppCompatActivity() {
                         // 单击：面板开着 → 收起（用户诉求）；面板已收起 → 手动指定主体
                         // ★ 2026-09-30：面板有两个（滤镜条 / 更多），谁开着收谁；
                         //   都收起时才把手势让给"点画面指定主体"。
+                        // ★ 2026-10-04：参数条也占底部，同样优先收起它。
                         if (binding.morePanel.visibility == View.VISIBLE) {
                             Log.d(TAG, "点击预览区：收起更多面板")
                             toggleMorePanel()
+                        } else if (binding.paramsPanel.visibility == View.VISIBLE) {
+                            Log.d(TAG, "点击预览区：收起参数面板")
+                            setParamsPanelVisible(false)
                         } else if (binding.filterPanel.visibility == View.VISIBLE) {
                             Log.d(TAG, "点击预览区：收起滤镜面板")
                             toggleFilterPanel()
@@ -2595,6 +2991,9 @@ class MainActivity : AppCompatActivity() {
 
         // ⑥b 稳定选优开关（2026-10-03）：只恢复状态，按钮视觉在 setupUI 里统一刷新
         stableShotEnabled = saved.stableShotEnabled
+
+        // ⑥c 智能自动取景开关（2026-10-04）：同上，只恢复状态
+        smartFramerEnabled = saved.smartFramerEnabled
 
         // ⑦ 水印（M7-02）：开关 + 自定义文字（空串表示用设备型号）
         watermarkEnabled = saved.watermarkEnabled

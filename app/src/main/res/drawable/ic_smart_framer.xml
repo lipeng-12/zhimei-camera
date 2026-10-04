@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  智能自动取景图标（2026-10-04，对标 Doka「AI 自动选取最佳区域」）。
+
+  造型：外框（整个画面）+ 内框（被选中的那块）+ 四角取景角标。
+  这个"框套框"的造型正好就是功能本身的意思 —— 相机在大画面里挑出小框那一块。
+  ★ 与 ic_smart_crop（编辑页的智能裁剪）刻意区分：那个是"剪刀裁掉"，这个是"取景框选中"。
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24"
+    android:tint="?attr/colorControlNormal">
+
+    <!-- 外框：整个画面（虚线感用断开的四角表达） -->
+    <path
+        android:fillColor="@android:color/white"
+        android:pathData="M3,3h4v2H5v2H3V3zM17,3h4v4h-2V5h-2V3zM3,17h2v2h2v2H3V17zM19,17h2v4h-4v-2h2V17z" />
+
+    <!-- 内框：被选中的那一块（实心细线矩形） -->
+    <path
+        android:fillColor="@android:color/white"
+        android:pathData="M8,8h8v8h-8zM10,10v4h4v-4h-4z" />
+</vector>

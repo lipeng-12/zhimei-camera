@@ -89,6 +89,18 @@ data class Settings(
     val stableShotEnabled: Boolean = false,
 
     /**
+     * 智能自动取景开关（2026-10-04，对标 Doka「AI 自动选取最佳区域」）。
+     *
+     * 打开后：相机在画面里搜索最值得拍的一块（候选裁切窗逐窗打分），
+     * **自动裁切 + 拉近**（数码变焦）把它变成主体 —— 用户什么都不用做。
+     *
+     * ★ 默认**关闭**：它会**改物理变焦**，属于"相机替用户动镜头"的强行为。
+     *   与 [stableShotEnabled] / [autoCaptureEnabled] 一致，一律用户主动开才生效。
+     * ★ 与 [stableShotEnabled] **互斥**：两者都会自动改变画面状态，同时开用户会搞不清谁在动镜头。
+     */
+    val smartFramerEnabled: Boolean = false,
+
+    /**
      * 水印开关（M7-02，规格 D3）。
      *
      * ★ 默认**开启** —— 规格原文是「机身/自定义水印，默认可在设置关闭」：
@@ -145,6 +157,7 @@ class SettingsStore private constructor(private val appContext: Context) {
         private val KEY_AUTO_CAPTURE = booleanPreferencesKey("auto_capture_enabled")
         private val KEY_AUTO_ENHANCE = booleanPreferencesKey("auto_enhance_enabled")
         private val KEY_STABLE_SHOT = booleanPreferencesKey("stable_shot_enabled")
+        private val KEY_SMART_FRAMER = booleanPreferencesKey("smart_framer_enabled")
         private val KEY_WATERMARK_ENABLED = booleanPreferencesKey("watermark_enabled")
         private val KEY_WATERMARK_TEXT = stringPreferencesKey("watermark_text")
 
@@ -201,6 +214,7 @@ class SettingsStore private constructor(private val appContext: Context) {
                         "自动拍摄=${if (loaded.autoCaptureEnabled) "开" else "关"}, " +
                         "一键轻修=${if (loaded.autoEnhanceEnabled) "开" else "关"}, " +
                         "稳定选优=${if (loaded.stableShotEnabled) "开" else "关"}, " +
+                        "自动取景=${if (loaded.smartFramerEnabled) "开" else "关"}, " +
                         "水印=${if (loaded.watermarkEnabled) "开" else "关"}" +
                         "（文字=${if (loaded.watermarkText.isBlank()) "机身型号" else "「${loaded.watermarkText}」"}）"
             )
@@ -263,6 +277,9 @@ class SettingsStore private constructor(private val appContext: Context) {
     /** 稳定选优开关（2026-10-03）：见 [Settings.stableShotEnabled] */
     fun setStableShotEnabled(enabled: Boolean) = update { it.copy(stableShotEnabled = enabled) }
 
+    /** 智能自动取景开关（2026-10-04）：见 [Settings.smartFramerEnabled] */
+    fun setSmartFramerEnabled(enabled: Boolean) = update { it.copy(smartFramerEnabled = enabled) }
+
     /** 开/关一键轻修（M6-08）。 */
     fun setAutoEnhanceEnabled(enabled: Boolean) = update { it.copy(autoEnhanceEnabled = enabled) }
 
@@ -301,6 +318,9 @@ class SettingsStore private constructor(private val appContext: Context) {
         if (before.stableShotEnabled != after.stableShotEnabled) {
             changes += "稳定选优 ${before.stableShotEnabled} → ${after.stableShotEnabled}"
         }
+        if (before.smartFramerEnabled != after.smartFramerEnabled) {
+            changes += "智能自动取景 ${before.smartFramerEnabled} → ${after.smartFramerEnabled}"
+        }
         if (before.watermarkEnabled != after.watermarkEnabled) {
             changes += "水印 ${before.watermarkEnabled} → ${after.watermarkEnabled}"
         }
@@ -319,6 +339,7 @@ class SettingsStore private constructor(private val appContext: Context) {
         autoCaptureEnabled = this[KEY_AUTO_CAPTURE] ?: DEFAULT.autoCaptureEnabled,
         autoEnhanceEnabled = this[KEY_AUTO_ENHANCE] ?: DEFAULT.autoEnhanceEnabled,
         stableShotEnabled = this[KEY_STABLE_SHOT] ?: DEFAULT.stableShotEnabled,
+        smartFramerEnabled = this[KEY_SMART_FRAMER] ?: DEFAULT.smartFramerEnabled,
         watermarkEnabled = this[KEY_WATERMARK_ENABLED] ?: DEFAULT.watermarkEnabled,
         watermarkText = this[KEY_WATERMARK_TEXT] ?: DEFAULT.watermarkText
     )
@@ -332,6 +353,7 @@ class SettingsStore private constructor(private val appContext: Context) {
         this[KEY_AUTO_CAPTURE] = settings.autoCaptureEnabled
         this[KEY_AUTO_ENHANCE] = settings.autoEnhanceEnabled
         this[KEY_STABLE_SHOT] = settings.stableShotEnabled
+        this[KEY_SMART_FRAMER] = settings.smartFramerEnabled
         this[KEY_WATERMARK_ENABLED] = settings.watermarkEnabled
         this[KEY_WATERMARK_TEXT] = settings.watermarkText
     }

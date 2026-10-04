@@ -80,6 +80,15 @@
     <string name="stable_shot_on">稳定选优：开</string>
     <string name="stable_shot_tip_on">稳定选优已开启：对准圆环并稳住，自动挑最好的一帧</string>
     <string name="stable_shot_tip_off">稳定选优已关闭</string>
+
+    <!-- 智能自动取景（2026-10-04，对标 Doka「AI 自动选取最佳区域」） -->
+    <string name="more_smart_framer">自动取景</string>
+    <string name="smart_framer_off">智能自动取景：关</string>
+    <string name="smart_framer_on">智能自动取景：开</string>
+    <string name="smart_framer_tip_on">智能自动取景已开启：相机会自己找到最好的一块画面并拉近</string>
+    <string name="smart_framer_tip_off">智能自动取景已关闭</string>
+    <!-- ★ 与「稳定选优」互斥：两者都会自动改变画面状态，同时开会让用户搞不清是谁在动 -->
+    <string name="smart_framer_yield_to_stable">已让位「稳定选优」：两者都会自动调整，请二选一</string>
     <string name="stable_shot_busy">正在选取最佳区域，请稍候</string>
     <string name="stable_shot_yield_to_auto">稳定选优需先关闭「自动拍摄」（两者都会自动出片）</string>
 
@@ -175,6 +184,9 @@
     <!-- 参数面板（2026-09-30）：改版后加了标题与贴边把手 -->
     <string name="params_title">参数</string>
     <string name="params_toggle">参数调节面板</string>
+    <!-- 参数面板（2026-10-04）：改为「底部点参数出滑杆」，新增「完成」按钮 -->
+    <string name="param_done">完成</string>
+    <string name="param_undo">复位</string>
     <!-- 更多功能面板（2026-09-30）：顶部收纳后，每项都带文字名 -->
     <string name="more_functions">更多功能</string>
     <string name="timer">定时</string>

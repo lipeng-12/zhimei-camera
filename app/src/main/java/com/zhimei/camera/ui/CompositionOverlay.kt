@@ -14,6 +14,7 @@ import android.view.View
 import android.view.animation.LinearInterpolator
 import com.zhimei.camera.R
 import com.zhimei.camera.ai.composition.GeometryRules.SubjectBox
+import com.zhimei.camera.ai.composition.SmartFramer
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
@@ -31,6 +32,15 @@ class CompositionOverlay @JvmOverloads constructor(
         private val COLOR_FRAME_IDLE = 0xFFFFC107.toInt()
         private val COLOR_FRAME_ALIGNED = 0xFF4CAF50.toInt()
         private val COLOR_FRAME_ALIGNED_FILL = 0x2E4CAF50.toInt()
+
+        /**
+         * 智能自动取景裁切窗的边框色（2026-10-04）。
+         *
+         * 刻意用**亮青**而不是黄/绿：黄绿是"白点套圆圈"（用户主动对准）的语言，
+         * 用户已经学会"看到黄圈就去套、套上变绿"。本功能是**相机自己动**，
+         * 用同一套颜色会让人以为"又要我去对准" → 换色是最省心的区分方式。
+         */
+        private val COLOR_SMART_FRAMER = 0xFF00E5FF.toInt()
 
         /**
          * 底部安全区比例（2026-09-24 真机反馈修复）：预览是全屏铺到底的，
@@ -113,6 +123,13 @@ class CompositionOverlay @JvmOverloads constructor(
     // rollDeg = 手机绕镜头光轴的倾斜角（来自 LevelMonitor）；visible=false 时不画。
     private var levelRollDeg = 0f
     private var levelVisible = false
+
+    // ★ 智能自动取景的裁切窗（2026-10-04，对标 Doka「AI 自动选取最佳区域」）：
+    // 这是**相机打算把画面裁到哪一块**的可视化 —— 画成半透明"拍照框 + 框外压暗"，
+    // 让用户明白"相机在帮我取这一块景"，而不是莫名其妙画面就拉近了。
+    // 与 Mola 那个「白点套圆圈」（用户主动对准）是两种语义，所以用**不同的视觉语言**：
+    // 这里用矩形窗 + 框外压暗，不用圆圈，避免用户误以为又要对准。
+    private var smartFramerWindow: SubjectBox? = null
 
     // 画笔
     private val linePaint = Paint().apply {
@@ -257,6 +274,33 @@ class CompositionOverlay @JvmOverloads constructor(
     /** 顶部提示胶囊的复用矩形（onDraw 内不分配对象） */
     private val topHintRect = RectF()
 
+    // ===== ★ 智能自动取景的裁切窗（2026-10-04）=====
+
+    /** 裁切窗边框（亮青色虚线，与"白点圆圈"的黄色区分开，表达"相机选的"） */
+    private val smartFramerStrokePaint = Paint().apply {
+        color = COLOR_SMART_FRAMER
+        strokeWidth = 5f
+        style = Paint.Style.STROKE
+        isAntiAlias = true
+        pathEffect = DashPathEffect(floatArrayOf(22f, 14f), 0f)
+    }
+
+    /**
+     * 窗**外**的压暗遮罩（★ 这是本功能的关键视觉：窗外压暗 = "相机只要这一块"）。
+     *
+     * 用"四条边"的方式压暗而不是"整屏铺一层再挖洞"：后者要用
+     * [android.graphics.PorterDuff] 挖洞，多一次图层合成，且部分机型上挖洞效果不稳。
+     * 四条矩形相加完全等价，且都是纯色填充 —— 最省。
+     */
+    private val smartFramerScrimPaint = Paint().apply {
+        color = 0x8C000000.toInt()
+        style = Paint.Style.FILL
+        isAntiAlias = true
+    }
+
+    /** 裁切窗与压暗条复用的矩形（onDraw 内不分配对象） */
+    private val smartFramerRect = RectF()
+
     /**
      * ★ 对准成功脉冲（2026-10-03）：0~1 的进度，1 = 刚对准那一刻。
      *
@@ -313,6 +357,12 @@ class CompositionOverlay @JvmOverloads constructor(
 
         if (showArrow) {
             drawGuideArrow(canvas, arrowStartX, arrowStartY, arrowEndX, arrowEndY)
+        }
+
+        // ★ 智能自动取景的裁切窗（2026-10-04）：画在构图线之上、白点圆圈**之下** ——
+        //   它是"背景信息"（相机打算怎么裁），不该盖住用户正在对准的圆圈。
+        smartFramerWindow?.let { win ->
+            drawSmartFramerWindow(canvas, win, w, h)
         }
 
         // ★ Mola 式「白点套圆圈」引导（2026-09-25）：在构图线之上绘制
@@ -569,6 +619,69 @@ class CompositionOverlay @JvmOverloads constructor(
             alignPulsePaint.strokeWidth = 5f * (1f - p * 0.5f)
             canvas.drawCircle(tx, ty, ringR * (1f + p * 0.9f), alignPulsePaint)
         }
+    }
+
+    /**
+     * 设置智能自动取景的裁切窗（2026-10-04，★ 主线程）。
+     *
+     * @param window 归一化裁切窗；null = 无建议（撤掉压暗与边框，恢复全屏视野）
+     */
+    fun setSmartFramerWindow(window: SmartFramer.Window?) {
+        val box = window?.let { SubjectBox(it.left, it.top, it.right, it.bottom) }
+        if (smartFramerWindow == box) return
+        Log.d(
+            TAG,
+            "自动取景窗更新: " + (box?.let {
+                "[${"%.2f".format(it.left)},${"%.2f".format(it.top)}," +
+                        "${"%.2f".format(it.right)},${"%.2f".format(it.bottom)}]"
+            } ?: "(撤销)")
+        )
+        smartFramerWindow = box
+        invalidate()
+    }
+
+    /**
+     * 绘制智能自动取景的裁切窗（2026-10-04，对标 Doka「AI 自动选取最佳区域」）。
+     *
+     * 两件事同时做，缺一不可：
+     * ① **窗外压暗** —— 这是本功能的核心表达。只画个框的话，用户对"相机要裁到哪"没有实感；
+     *    窗外压暗之后一眼就懂"相机只要这一块，其它都会被裁掉"。
+     * ② **青色虚线边框** —— 明确边界位置，且与"白点圆圈"的黄色语言区分开。
+     *
+     * ★ 压暗用四条矩形拼（上/下/左/右）而不是"整屏铺一层 + 挖洞"：
+     *   挖洞要走 [android.graphics.PorterDuff] 的图层合成，多一次全屏合成开销，
+     *   且部分机型上 `XOR` / `CLEAR` 的效果会因硬件加速路径不同而不一致。
+     *   四矩形是纯色填充，等价且最省（本项目上过"每帧开销"的当，见易错点）。
+     */
+    private fun drawSmartFramerWindow(canvas: Canvas, win: SubjectBox, w: Float, h: Float) {
+        // 归一化 → 像素
+        val left = (win.left * w).coerceIn(0f, w)
+        val top = (win.top * h).coerceIn(0f, h)
+        val right = (win.right * w).coerceIn(0f, w)
+        val bottom = (win.bottom * h).coerceIn(0f, h)
+        if (right <= left || bottom <= top) return
+
+        // ① 窗外压暗：上、下、左、右四条。★ 四条都画，窗贴边时对应条宽度为 0，天然不出问题。
+        if (top > 0f) {
+            smartFramerRect.set(0f, 0f, w, top)
+            canvas.drawRect(smartFramerRect, smartFramerScrimPaint)
+        }
+        if (bottom < h) {
+            smartFramerRect.set(0f, bottom, w, h)
+            canvas.drawRect(smartFramerRect, smartFramerScrimPaint)
+        }
+        if (left > 0f) {
+            smartFramerRect.set(0f, top, left, bottom)
+            canvas.drawRect(smartFramerRect, smartFramerScrimPaint)
+        }
+        if (right < w) {
+            smartFramerRect.set(right, top, w, bottom)
+            canvas.drawRect(smartFramerRect, smartFramerScrimPaint)
+        }
+
+        // ② 边框
+        smartFramerRect.set(left, top, right, bottom)
+        canvas.drawRect(smartFramerRect, smartFramerStrokePaint)
     }
 
     /**
