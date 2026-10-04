@@ -326,6 +326,46 @@
     ★ 推广：**凡"让用户去够某个阈值"的交互，先问一句"这个阈值用户的手够得着吗"**；
       并用真机录屏**量化**实测值，别靠体感猜。
 
+66. ★★ **EGL：必须先 `eglMakeCurrent` 再建着色器/纹理；空 info log 就是"没建上下文"**（2026-10-05 真机，我自己的回归）：
+    2026-10-04 把 GL 管线改成"支持多路输出"时，让 `EglEnv.init()` 不再绑定绘制表面
+    （因为两路输出的到达顺序不保证），但 `setupAndRun` 里**紧接着就编译着色器** ——
+    此时没有任何 surface 是 current，编译必然失败。
+    真机日志（特征极好认，照这个认）：
+    ```
+    D EglEnv : EGL 上下文初始化成功 (ES2)
+    E GlFilterProcessor: 着色器编译失败(顶点)   ← info log **为空**
+    E GlFilterProcessor: 着色器编译失败(片元)   ← 顶点与片元**同时**失败
+    I GlFilterProcessor: GPU 渲染资源已清理
+    E Camera2CameraImpl: Cannot complete surfaceList within 5000
+    E Camera2CameraImpl: Unable to configure camera 0, timeout!
+    ```
+    ★★ **空 info log 是关键线索**：说明编译根本没真正发生，而不是"着色器代码写错了"。
+      两个着色器**同时**失败同理 —— 真的写错一般只错一个。
+    ★★ **后果远不止"没滤镜"**：拿不到可用的 GL 管线就不会 `provideSurface`（提前 cleanup 返回）→
+      CameraX 等 5 秒超时 → **相机配置失败、预览黑屏、ImageAnalysis 一帧都不来**
+      （AI 引导/主体检测/自动取景**全部停摆**）。
+      排查时极易误判成"模型坏了 / 分析器没注册" —— 其实相机压根没配起来。
+      → **诊断口径：先看相机有没有配上（`Cannot complete surfaceList` / `Unable to configure camera`），
+        再怀疑 AI 链路。**
+    → 正解顺序：`init → 接入输出 → makeCurrentAt(0) → 建着色器/纹理 → 挂 SurfaceTexture → 渲染循环`；
+      并加一道冒烟自检 `glGetString(GL_VERSION) != null`（没 current context 时它返回 null），
+      一行判空就能在源头拦住。
+    ★ 修复前后真机对照：着色器失败 2→0、相机超时 1→0、**帧分析 0→68 帧**、看点检测 0→85。
+
+67. ★★ **守卫要挡在"所有消费者"前面 —— 只加在一处等于没加**（2026-10-05 真机）：
+    `FocalRecommender.isTrustworthySubject` 早在 `updateFocalTier`（焦段）里用了，
+    但**引导/对准这条链路一直没用**。真机日志抓到后果：
+    ```
+    引导目标更新: 当前=SubjectBox(top=0.96, bottom=0.97)   ← 占画面 1%、贴底边的条带
+    顶部对准提示: 请对准彩色圆环
+    ```
+    → 屏幕上一会儿冒出「请对准彩色圆环」催用户去对准一块**地面/桌面纹理**，下一帧那个框又没了、
+      提示跟着消失；而且它让"拍人模式/拍风景模式"**来回跳**（有框=拍人、无框=拍风景）。
+      在用户眼里就是"这个相机一直在乱指挥"。
+    ★ 这是易错点 64 结尾那句"守卫只守了一半"的**真机实锤**。
+    ★ 判据：**凡是"某类输入要统一过滤"的规则，列一遍它的消费者，逐个确认**，
+      别在第一个用得上的地方加完就以为完事了。
+
 ---
 
 ## 二、关键组件索引
