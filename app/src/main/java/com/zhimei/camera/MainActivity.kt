@@ -1927,21 +1927,23 @@ class MainActivity : AppCompatActivity() {
             // 人体姿态检测（M8-03）：模型不可用或无人时返回空列表
             val persons = poseDetector?.detect(bitmap) ?: emptyList()
 
-            // ★ 灰度图（2026-10-04 起改为"更常算"）：
-            //   原先只在检出人脸时转（省一次全图转换），但「风景看点检测」在**没有人**时
-            //   恰恰最需要它 —— 而没人时正是原来的省法把它省掉的情况。故条件补上 `subjectBox == null`。
-            val needGray = faces.isNotEmpty() || subjectBox == null
-            val gray = if (needGray) FrameConverter.bitmapToGray(bitmap) else null
+            // ★ 灰度图（2026-10-05 起**无条件**计算）。
+            //   理由：它同时服务三件事 —— 光线诊断（要人脸）、杂乱诊断、**风景看点检测**。
+            //   而看点检测**不能再被"有没有人像主体"闸住**（见下）。
+            val gray = FrameConverter.bitmapToGray(bitmap)
 
-            // ★ 风景「看点」检测（2026-10-04）：没有人像主体时，用**边缘能量**找"最值得拍的那一块"。
-            //   只在"无人像主体 + 无人脸 + 无人体"时才算，保证"有主要人物就拍人"，
-            //   不会出现"给风景选的框"和"给人选的框"打架。
-            //   ★ 保留整个 Interest 对象（不只 .box）：峰值/均值要进日志做诊断 ——
-            //     "为什么没找到看点"和"为什么找到了一个贴边的看点"靠比值是分不出来的。
+            // ★ 风景「看点」检测（2026-10-04）：用**边缘能量**找"最值得拍的那一块"。
+            //
+            // ★★ 2026-10-05 真机修正：**去掉**了原来 `subjectBox == null` 的前置条件。
+            //   原写法"只在无人像主体时才算看点"看起来能避免两套主体打架，实际是错的：
+            //   拍景档（SCENERY）的语义就是**忽略人脸/人体**，
+            //   可一旦自拍模型**误判**出一个框（真机实测：对着一个白杯子也判"有主体"），
+            //   看点检测就**整个不执行** → 拍景档等于失效（日志：`主体=有，风景看点=(无)`）。
+            //   而"该用哪一路主体"本来就该由**主线程**按拍摄模式决定
+            //   （见 updateGuideFrame 的 ShootingMode.resolve），
+            //   分析线程只负责**把两个都算出来**，不该替主线程做取舍。
             val interest: InterestFinder.Interest? =
-                if (subjectBox == null && faces.isEmpty() && persons.isEmpty() && gray != null) {
-                    InterestFinder.find(gray, bitmap.width, bitmap.height)
-                } else null
+                InterestFinder.find(gray, bitmap.width, bitmap.height)
             val interestBox: SubjectBox? = interest?.box
 
             // ★ 诊断（2026-10-05）：看点强度统计。**判不出看点时也要有数** ——
@@ -1950,18 +1952,12 @@ class MainActivity : AppCompatActivity() {
             //   避免每帧多跑一遍网格能量。
             val interestStats = interest?.let {
                 InterestFinder.Stats(it.peakEnergy, it.meanEnergy, it.confidence)
-            } ?: if (gray != null) {
-                InterestFinder.energyStats(gray, bitmap.width, bitmap.height)
-            } else null
+            } ?: InterestFinder.energyStats(gray, bitmap.width, bitmap.height)
 
             // ★ 选优用的清晰度（2026-10-03）：只有"稳定选优"开着、且检测到主体时才算。
-            //   拉普拉斯方差要在灰度图上算，而上面的 gray 只在有人脸时才转 ——
-            //   所以这里按需再转一次（关着开关时零开销，符合"可选能力按需启用"）。
+            //   灰度图现在已无条件算出（见上），直接复用，不必再转换一次。
             val sharpness = if (stableShotEnabled && subjectBox != null) {
-                val grayForSharp = gray ?: FrameConverter.bitmapToGray(bitmap)
-                if (grayForSharp != null) {
-                    AestheticScorer.sharpnessVariance(grayForSharp, bitmap.width, bitmap.height)
-                } else 0f
+                AestheticScorer.sharpnessVariance(gray, bitmap.width, bitmap.height)
             } else 0f
 
             // 场景规则识别（M4-01）：提取 ARGB 特征 → 规则判定。

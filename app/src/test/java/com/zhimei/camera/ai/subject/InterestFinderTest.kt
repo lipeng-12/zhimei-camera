@@ -252,19 +252,41 @@ class InterestFinderTest {
     // ===== 绝对能量门槛（★ 2026-10-05 真机补上：比值门槛"尺度无关"，糊画面会被矮子拔将军）=====
 
     @Test
-    fun `糊成一片的画面必须返回 null（比值高也不算数）`() {
-        // 模拟真机场景：对着很近、很糊的墙 —— 整体只有极弱纹理，
-        // 但某一小块**相对**略强，于是比值可以通过，绝对能量却很低。
+    fun `真正退化的画面必须返回 null（镜头被挡、纯色、严重欠曝）`() {
+        // 全局只有极弱纹理（相邻差 ~2），且**没有任何一块更突出** → 峰值 ≈ 2 < 门槛 8
         val rnd = Lcg(53L)
-        val gray = frame { x, y ->
-            val weak = rnd.nextByte() % 4                     // 全局：相邻差 ~1~2
-            val inPatch = x in (w / 4)..(w / 2) && y in (h / 4)..(h / 2)
-            if (inPatch) 128 + (rnd.nextByte() % 14 - 7) else 128 + weak - 2
-        }
+        val gray = frame { _, _ -> 128 + rnd.nextByte() % 5 - 2 }
         val r = InterestFinder.find(gray, w, h)
         assertNull(
-            "糊画面的峰值绝对能量远低于 ${InterestFinder.MIN_PEAK_ENERGY}，必须判'没有看点'",
+            "这种'什么都没有'的画面峰值远低于 ${InterestFinder.MIN_PEAK_ENERGY}，必须判无看点",
             r
+        )
+    }
+
+    @Test
+    fun `真机实测的暗光实景不能被绝对门槛误拦（★ 回归）`() {
+        // ★ 这条测试是**把真机数据钉住**：2026-10-05 实测两处实景的峰值只有 11 和 15，
+        //   而最初我按合成图把门槛定成 25 —— 那会把所有真实（且偏暗的）场景一起拦掉，
+        //   等于把功能悄悄关死。门槛必须**低于真机实景的读数**。
+        assertTrue(
+            "门槛 ${InterestFinder.MIN_PEAK_ENERGY} 必须明显低于真机实测的 11 —— " +
+                    "否则真风景也会被误拦（功能静默失效）",
+            InterestFinder.MIN_PEAK_ENERGY < 11f
+        )
+
+        // 造一个"接近真机实景量级"的画面：弱纹理背景 + 一块略突出的区域，
+        // 峰值落在 11~15 这个真机实测区间里，必须仍能找到看点。
+        val rnd = Lcg(67L)
+        val gray = frame { x, y ->
+            val weak = rnd.nextByte() % 6            // 背景：相邻差 ~2~3
+            val inPatch = x > w / 3 && x < w * 2 / 3 && y > h / 3 && y < h * 2 / 3
+            if (inPatch) weak * 4 + 2 else weak      // 突出块：相邻差 ~8~10
+        }
+        val r = InterestFinder.find(gray, w, h)
+        assertNotNull("真机实景量级的画面必须能找到看点，否则功能等于没开", r)
+        assertTrue(
+            "峰值 ${r!!.peakEnergy} 应落在真机实测区间附近（11~15 量级）",
+            r.peakEnergy >= InterestFinder.MIN_PEAK_ENERGY
         )
     }
 
@@ -280,14 +302,28 @@ class InterestFinderTest {
     }
 
     @Test
-    fun `把绝对门槛抬到极高时必须返回 null（说明它真的在起作用）`() {
-        // 通过"调低比值门槛"把绝对门槛单独隔离出来验证：
-        // 若能找到，说明峰值能量确实参与判断，而不是形同虚设。
-        val gray = frameWithInterest()
-        assertNotNull("默认门槛下能找到", InterestFinder.find(gray, w, h))
-        // ★ 无法直接注入 MIN_PEAK_ENERGY（它是常量），但可以用"极平坦画面"间接覆盖：
-        //   平坦画面峰值能量为 0 → 必然被拦。
-        assertNull("全平整画面的峰值能量为 0，必然被绝对门槛拦下", InterestFinder.find(frame { _, _ -> 200 }, w, h))
+    fun `全平整画面的峰值能量为 0 必然被拦`() {
+        assertNull(
+            "峰值能量为 0，必然被绝对门槛拦下",
+            InterestFinder.find(frame { _, _ -> 200 }, w, h)
+        )
+    }
+
+    @Test
+    fun `energyStats 在判不出看点时也要给出数据（诊断不能只覆盖成功路径）`() {
+        // ★ 这条钉的是易错点 71：原来日志只在"找到看点"时才打统计，
+        //   于是**被门槛拦下的那一半情况反而没有数据**，无法校准门槛。
+        val rnd = Lcg(53L)
+        val degenerate = frame { _, _ -> 128 + rnd.nextByte() % 5 - 2 }
+        assertNull("该画面确实判不出看点", InterestFinder.find(degenerate, w, h))
+        val st = InterestFinder.energyStats(degenerate, w, h)
+        assertNotNull("但统计必须仍然给得出来，否则无法判断门槛偏松还是偏严", st)
+        assertTrue("均值应为正", st!!.meanEnergy > 0f)
+        assertTrue("峰值应 ≥ 均值", st.peakEnergy >= st.meanEnergy)
+
+        // 非法输入时才允许没有统计
+        assertNull(InterestFinder.energyStats(IntArray(10), w, h))
+        assertNull(InterestFinder.energyStats(IntArray(w * h), w, h, grid = 0))
     }
 
     @Test
