@@ -91,6 +91,17 @@
     <string name="smart_framer_tip_off">风景自动取景已关闭：拍风景时不再自动拉近</string>
     <!-- ★ 与「稳定选优」互斥：两者都在自动改变画面状态，同时开用户搞不清谁在动镜头 -->
     <string name="smart_framer_yield_to_stable">已让位「稳定选优」：两者都会自动调整，请二选一</string>
+
+    <!-- 拍摄模式（2026-10-05，老表要求："点一下就可以切换模式，拍人就以人为主角、景为承托，拍景则相反"）
+         ★ 三档循环：自动 → 拍人 → 拍景 → 自动。默认自动（保持"打开就会自动"的手感）。 -->
+    <string name="shooting_mode_auto">自动</string>
+    <string name="shooting_mode_portrait">拍人</string>
+    <string name="shooting_mode_scenery">拍景</string>
+    <string name="shooting_mode_tip_auto">拍摄模式：自动（相机自己判断拍人还是拍景）</string>
+    <string name="shooting_mode_tip_portrait">拍摄模式：拍人（以人为主角；没找到人会提示你自己点一下）</string>
+    <string name="shooting_mode_tip_scenery">拍摄模式：拍景（以景为主角，画面里有人也不抢戏）</string>
+    <!-- ★ 拍人模式刻意**不退化成拍景**：用户按了"拍人"却给他拍景，比什么都不做更让人困惑 -->
+    <string name="shooting_mode_no_person">拍人模式：暂时没找到人，对准后点一下屏幕指定主体</string>
     <string name="stable_shot_busy">正在选取最佳区域，请稍候</string>
     <string name="stable_shot_yield_to_auto">稳定选优需先关闭「自动拍摄」（两者都会自动出片）</string>
 

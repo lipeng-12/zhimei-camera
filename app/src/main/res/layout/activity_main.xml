@@ -80,6 +80,27 @@
             app:chipIcon="@drawable/ic_scene"
             app:chipIconTint="@color/white" />
 
+        <!-- 拍摄模式切换（2026-10-05，老表要求：点一下切换「拍人 / 拍景」）
+             ★ 放在顶部栏**左侧**：右侧已被 滤镜/九宫格/更多 占满（x 到 1048），
+               而左侧（x 0~668）一直是空的 —— 这里空间够、且不挤底部那几条控件。
+             ★ 用 TextView + bg_filter_chip（不用 MaterialButton）：同一位置被
+               长文本压缩过（见易错点 8），TextView 的 wrap_content 最省心。 -->
+        <TextView
+            android:id="@+id/tvShootingMode"
+            android:layout_width="wrap_content"
+            android:layout_height="32dp"
+            android:background="@drawable/bg_filter_chip"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:minWidth="64dp"
+            android:paddingStart="14dp"
+            android:paddingEnd="14dp"
+            android:text="@string/shooting_mode_auto"
+            android:textColor="@color/white"
+            android:textSize="13sp"
+            android:textStyle="bold" />
+
         <View
             android:layout_width="0dp"
             android:layout_height="0dp"

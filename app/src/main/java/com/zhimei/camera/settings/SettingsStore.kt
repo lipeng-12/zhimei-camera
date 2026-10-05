@@ -11,6 +11,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.zhimei.camera.ai.composition.ShootingMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.SupervisorJob
@@ -104,6 +105,18 @@ data class Settings(
     val smartFramerEnabled: Boolean = true,
 
     /**
+     * 拍摄模式（2026-10-05，老表要求）：自动 / 拍人 / 拍景。
+     *
+     * ★ 存**枚举名**（`"AUTO"` / `"PORTRAIT"` / `"SCENERY"`）而不是序号 ——
+     *   序号会随枚举顺序变动而错位，旧数据会读到别的模式。
+     *   解析统一走 [ShootingMode.fromName]，未知值自动回落到 [ShootingMode.DEFAULT]。
+     *
+     * ★ 默认**自动**：保持"打开相机就会自动判断"的手感（与 Doka 一致）；
+     *   点一下按钮可切到拍人 / 拍景，由用户直接说了算。
+     */
+    val shootingMode: String = ShootingMode.DEFAULT.name,
+
+    /**
      * 水印开关（M7-02，规格 D3）。
      *
      * ★ 默认**开启** —— 规格原文是「机身/自定义水印，默认可在设置关闭」：
@@ -161,6 +174,7 @@ class SettingsStore private constructor(private val appContext: Context) {
         private val KEY_AUTO_ENHANCE = booleanPreferencesKey("auto_enhance_enabled")
         private val KEY_STABLE_SHOT = booleanPreferencesKey("stable_shot_enabled")
         private val KEY_SMART_FRAMER = booleanPreferencesKey("smart_framer_enabled")
+        private val KEY_SHOOTING_MODE = stringPreferencesKey("shooting_mode")
         private val KEY_WATERMARK_ENABLED = booleanPreferencesKey("watermark_enabled")
         private val KEY_WATERMARK_TEXT = stringPreferencesKey("watermark_text")
 
@@ -218,6 +232,7 @@ class SettingsStore private constructor(private val appContext: Context) {
                         "一键轻修=${if (loaded.autoEnhanceEnabled) "开" else "关"}, " +
                         "稳定选优=${if (loaded.stableShotEnabled) "开" else "关"}, " +
                         "自动取景=${if (loaded.smartFramerEnabled) "开" else "关"}, " +
+                        "拍摄模式=${loaded.shootingMode}, " +
                         "水印=${if (loaded.watermarkEnabled) "开" else "关"}" +
                         "（文字=${if (loaded.watermarkText.isBlank()) "机身型号" else "「${loaded.watermarkText}」"}）"
             )
@@ -283,6 +298,9 @@ class SettingsStore private constructor(private val appContext: Context) {
     /** 智能自动取景开关（2026-10-04）：见 [Settings.smartFramerEnabled] */
     fun setSmartFramerEnabled(enabled: Boolean) = update { it.copy(smartFramerEnabled = enabled) }
 
+    /** 拍摄模式（2026-10-05）：见 [Settings.shootingMode]；只存枚举名 */
+    fun setShootingMode(mode: ShootingMode) = update { it.copy(shootingMode = mode.name) }
+
     /** 开/关一键轻修（M6-08）。 */
     fun setAutoEnhanceEnabled(enabled: Boolean) = update { it.copy(autoEnhanceEnabled = enabled) }
 
@@ -324,6 +342,9 @@ class SettingsStore private constructor(private val appContext: Context) {
         if (before.smartFramerEnabled != after.smartFramerEnabled) {
             changes += "智能自动取景 ${before.smartFramerEnabled} → ${after.smartFramerEnabled}"
         }
+        if (before.shootingMode != after.shootingMode) {
+            changes += "拍摄模式 ${before.shootingMode} → ${after.shootingMode}"
+        }
         if (before.watermarkEnabled != after.watermarkEnabled) {
             changes += "水印 ${before.watermarkEnabled} → ${after.watermarkEnabled}"
         }
@@ -343,6 +364,7 @@ class SettingsStore private constructor(private val appContext: Context) {
         autoEnhanceEnabled = this[KEY_AUTO_ENHANCE] ?: DEFAULT.autoEnhanceEnabled,
         stableShotEnabled = this[KEY_STABLE_SHOT] ?: DEFAULT.stableShotEnabled,
         smartFramerEnabled = this[KEY_SMART_FRAMER] ?: DEFAULT.smartFramerEnabled,
+        shootingMode = this[KEY_SHOOTING_MODE] ?: DEFAULT.shootingMode,
         watermarkEnabled = this[KEY_WATERMARK_ENABLED] ?: DEFAULT.watermarkEnabled,
         watermarkText = this[KEY_WATERMARK_TEXT] ?: DEFAULT.watermarkText
     )
@@ -357,6 +379,7 @@ class SettingsStore private constructor(private val appContext: Context) {
         this[KEY_AUTO_ENHANCE] = settings.autoEnhanceEnabled
         this[KEY_STABLE_SHOT] = settings.stableShotEnabled
         this[KEY_SMART_FRAMER] = settings.smartFramerEnabled
+        this[KEY_SHOOTING_MODE] = settings.shootingMode
         this[KEY_WATERMARK_ENABLED] = settings.watermarkEnabled
         this[KEY_WATERMARK_TEXT] = settings.watermarkText
     }

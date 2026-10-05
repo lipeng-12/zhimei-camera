@@ -39,6 +39,7 @@ import com.zhimei.camera.ai.composition.FrameRecommender
 import com.zhimei.camera.ai.composition.GeometryRules
 import com.zhimei.camera.ai.composition.GeometryRules.SubjectBox
 import com.zhimei.camera.ai.composition.HoldSteadyTrigger
+import com.zhimei.camera.ai.composition.ShootingMode
 import com.zhimei.camera.ai.composition.SmartFramer
 import com.zhimei.camera.ai.face.FaceDetector
 import com.zhimei.camera.ai.guidance.ClutterAdvisor
@@ -402,6 +403,20 @@ class MainActivity : AppCompatActivity() {
 
     /** 「读不到变焦范围」只告警一次，避免每帧刷屏（★ 主线程独占） */
     private var smartFramerZoomUnavailableLogged = false
+
+    // ===== 拍摄模式：自动 / 拍人 / 拍景（2026-10-05，老表要求）=====
+    //
+    // 老表原话："这 app 现在不是无法分清拍人还是拍景，可不可以设置个按钮，点一下就可以切换模式，
+    // 拍人就以人为主角、景为承托，拍景则相反。"
+    //
+    // ★ 这条需求正好补上一个**真机验证暴露的硬伤**：在此之前模式是"推断"出来的
+    //   （人像模型检出人 → 拍人，否则拍景），可那个模型**只认人**，画面里没人时必然返回 null
+    //   → 它的"拍景"结论其实是"没检出人"，**不等于"这是个风景"**；
+    //   再叠加偶发误检，模式会来回跳，用户看到的就是"相机一直在乱指挥"。
+    //   → 给用户一个**明确的手动开关**，自动判断只在 AUTO 档兜底。
+
+    /** 当前拍摄模式（★ 主线程独占，默认自动） */
+    private var shootingMode = ShootingMode.DEFAULT
 
 
     /** 双指捏合手势检测器（★ 主线程独占），在 [setupUI] 中初始化 */
@@ -866,6 +881,11 @@ class MainActivity : AppCompatActivity() {
         // 点哪个标签就切到哪个模式；已在目标模式则不做任何事（避免无谓的重绑相机）
         binding.btnModePhoto.setOnClickListener { switchCameraMode(toVideo = false) }
         binding.btnModeVideo.setOnClickListener { switchCameraMode(toVideo = true) }
+
+        // ★ 拍摄模式切换（2026-10-05，老表要求）：点一下就在 自动 → 拍人 → 拍景 之间循环。
+        //   放在顶部栏左侧 —— 右侧已被 滤镜/九宫格/更多 占满，左侧一直空着。
+        binding.tvShootingMode.setOnClickListener { cycleShootingMode() }
+        updateShootingModeLabel()
 
         // ★ 参数面板（2026-10-04 改版）：由「右侧竖排 4 条滑杆」改为
         //   「底部：点参数名 → 只出那一条横向滑杆」（见 ParamPanel）。
@@ -1990,13 +2010,30 @@ class MainActivity : AppCompatActivity() {
         //   ★ 判据：守卫要挡在**所有消费者**前面，而不是"用在一个地方就算加过了"。
         val personBox = subjectBox?.takeIf { FocalRecommender.isTrustworthySubject(it) }
 
-        // ★ 风景模式 = "既没有人工选的主体、也没有**可信的**人像主体，但有风景看点"。
-        //   手点选出来的主体一律按**拍人模式**处理 —— 用户已经明确指定了主体，
-        //   行为要和以前完全一致，不因为他点了风景就换一套逻辑。
-        val sceneMode = manual == null && personBox == null && interestBox != null
+        // ★ 拍摄模式决定"这一帧到底按拍人还是拍景走"（2026-10-05，规则见 [ShootingMode]）：
+        //   AUTO 档沿用原来的推断（有人像主体 → 拍人；否则看有没有看点 → 拍景）；
+        //   手动档由用户直接说了算，**不许跨档退化** ——
+        //   拍人档没人时不许悄悄变拍景（用户会以为开关坏了），
+        //   拍景档必须忽略人（"拍景则相反"，否则镜头里路过一个人就把主体抢走了）。
+        val resolved = ShootingMode.resolve(
+            mode = shootingMode,
+            hasTrustedPerson = personBox != null,
+            hasInterest = interestBox != null
+        )
+        //   ★ 但**用户手点选的主体优先**：他既然明确指了主体，就走「对准圆圈」那条路，
+        //     与之前的行为保持一致（`manual == null` 这个条件不能省）。
+        val sceneMode = resolved == ShootingMode.SCENERY && manual == null
 
-        // 主体优先级：人工 > 人像 > 风景看点
-        val effective = manual ?: personBox ?: interestBox
+        // ★ 自动主体的选择**只看结论，不做兜底猜测**：
+        //   判不出来时（拍人档没人 / 拍景档没看点 / 自动档两者都没有）**不给自动主体**，
+        //   只认用户手点 —— 这比"随便挑一个先动着"可靠（铁律：什么都不做优于给个错的）。
+        val autoBox: SubjectBox? = when (resolved) {
+            ShootingMode.PORTRAIT -> personBox
+            ShootingMode.SCENERY -> interestBox
+            // resolved 只可能是上面两种或 null；AUTO 这一支列出来只为满足穷尽性（不可达）
+            ShootingMode.AUTO, null -> null
+        }
+        val effective = manual ?: autoBox
 
         // ① 追踪
         trackState = SubjectTracker.update(trackState, effective)
@@ -2013,10 +2050,19 @@ class MainActivity : AppCompatActivity() {
             // ★ 主体丢失时收起顶部对准提示（没目标可对准，催用户对准反而困惑）
             //   并复位对准状态，等主体回来重新开始
             if (targetAlignState != TargetAlignAdvisor.State.SEARCHING) {
-                Log.d(TAG, "主体丢失，对准状态复位")
+                Log.d(TAG, "主体丢失，对准状态重置")
                 targetAlignState = TargetAlignAdvisor.State.SEARCHING
             }
-            updateTopAlignHint(null)
+            // ★ 例外（2026-10-05）：**拍人档**下没找到人时，别让顶部一片空白 ——
+            //   用户主动按了"拍人"，却看不到任何反馈会以为开关坏了。
+            //   给他一条"下一步怎么做"，而不是"什么都不显示"。
+            updateTopAlignHint(
+                if (shootingMode == ShootingMode.PORTRAIT) {
+                    getString(R.string.shooting_mode_no_person)
+                } else {
+                    null
+                }
+            )
             return
         }
 
@@ -2152,6 +2198,70 @@ class MainActivity : AppCompatActivity() {
 
         // ⑤ ★ 稳定选优（2026-10-03）：对准 + 举稳 → 收帧 → 挑最优出片
         updateStableShot(aligned, now)
+    }
+
+    // ===== 拍摄模式：自动 / 拍人 / 拍景（2026-10-05，老表要求）=====
+
+    /**
+     * 点一下循环切换拍摄模式：自动 → 拍人 → 拍景 → 自动（★ 主线程）。
+     *
+     * ★ 为什么用"点一下循环"而不是三个并列按钮：底部已有「拍照 / 录像」两个文字标签，
+     *   再加三个会在小屏上挤成一排；而且模式只有一个"当前值"，循环切换最省地方。
+     *   （老表原话就是"设置个按钮，点一下就可以切换模式"。）
+     */
+    private fun cycleShootingMode() {
+        setShootingMode(ShootingMode.next(shootingMode))
+        Toast.makeText(this, shootingModeTipRes(shootingMode), Toast.LENGTH_SHORT).show()
+    }
+
+    /** 设置拍摄模式并刷新标签（★ 主线程）。 */
+    private fun setShootingMode(mode: ShootingMode) {
+        val changed = mode != shootingMode
+        shootingMode = mode
+        settingsStore.setShootingMode(mode)
+        updateShootingModeLabel()
+        if (changed) {
+            // ★ 切模式要把**在途的界面状态收尾**：从拍人切到拍景时，屏幕上可能还挂着
+            //   上一模式的白点/圆圈或压暗提示框（易错点 55 那族：开关/模式切换必须显式复位）。
+            resetUiStateForModeSwitch()
+            Log.i(TAG, "拍摄模式 → ${mode.name}")
+        }
+    }
+
+    /**
+     * 切模式时清掉"上一种模式留下的界面状态"（★ 主线程）。
+     *
+     * 不清的后果：从"拍人"切到"拍景"后，白点/圆圈还挂在屏幕上（要等下一帧才被风景分支撤掉，
+     * 中间会闪一下）；反过来切时那个压暗框也会残留。一次清干净，切模式就是干净的起点。
+     */
+    private fun resetUiStateForModeSwitch() {
+        alignState = AlignmentStateMachine.State.NOT_ALIGNED
+        targetAlignState = TargetAlignAdvisor.State.SEARCHING
+        binding.compositionOverlay.setGuideTarget(null, null, false)
+        updateTopAlignHint(null)
+        resetSmartFramerWindow("切换拍摄模式")
+    }
+
+    /** 刷新拍摄模式标签的文案（★ 主线程）。 */
+    private fun updateShootingModeLabel() {
+        binding.tvShootingMode.text = getString(shootingModeLabelRes(shootingMode))
+        binding.tvShootingMode.contentDescription = getString(shootingModeTipRes(shootingMode))
+        // 自动档略微收敛（暗示"默认状态"），拍人/拍景 是用户明确指定的，全亮
+        binding.tvShootingMode.alpha = if (shootingMode == ShootingMode.AUTO) 0.75f else 1f
+    }
+
+    /** 模式 → 短标签文案（显示在标签上） */
+    private fun shootingModeLabelRes(mode: ShootingMode): Int = when (mode) {
+        ShootingMode.AUTO -> R.string.shooting_mode_auto
+        ShootingMode.PORTRAIT -> R.string.shooting_mode_portrait
+        ShootingMode.SCENERY -> R.string.shooting_mode_scenery
+    }
+
+    /** 模式 → 说明文案（Toast 与无障碍描述共用） */
+    private fun shootingModeTipRes(mode: ShootingMode): Int = when (mode) {
+        ShootingMode.AUTO -> R.string.shooting_mode_tip_auto
+        ShootingMode.PORTRAIT -> R.string.shooting_mode_tip_portrait
+        ShootingMode.SCENERY -> R.string.shooting_mode_tip_scenery
     }
 
     /**
@@ -3109,6 +3219,9 @@ class MainActivity : AppCompatActivity() {
 
         // ⑥c 智能自动取景开关（2026-10-04）：同上，只恢复状态
         smartFramerEnabled = saved.smartFramerEnabled
+
+        // ⑥d 拍摄模式（2026-10-05）：存的是枚举名，未知值自动回落 AUTO
+        shootingMode = ShootingMode.fromName(saved.shootingMode)
 
         // ⑦ 水印（M7-02）：开关 + 自定义文字（空串表示用设备型号）
         watermarkEnabled = saved.watermarkEnabled
