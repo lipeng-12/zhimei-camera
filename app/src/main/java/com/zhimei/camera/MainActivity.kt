@@ -2089,15 +2089,27 @@ class MainActivity : AppCompatActivity() {
         val smoothed = FrameRecommender.smoothFrame(guideFrame, recommended)
         guideFrame = smoothed
 
-        // ===== 风景模式（2026-10-04）：不画「白点套圆圈」，改由相机自己拉近 =====
-        if (sceneMode) {
-            // ① 撤掉"对准圆圈"这一套 —— 拍风景没有"把主体转进圆圈"这回事。
-            //    硬留着它就会复现今天录像里的毛病：一直催"请对准彩色圆环"+"向左移动"，
-            //    可画面本身并没有问题，用户只会觉得相机在瞎指挥。
-            //    （CompositionOverlay 内部对"值没变"会提前 return，这里每帧调用不产生额外开销）
+        // ===== 风景模式（2026-10-05 按老表选定的方案）=====
+        //
+        // 老表的选择："看点偏了就叫我对准" —— 也就是 Doka 的做法。分工：
+        //   · **看点离画面中心够近、够小** → 居中放大能用上 → 相机**自己拉近**（用户不用动手）
+        //   · **看点偏在边上（或太大）** → 任何居中可见窗都装不下它 → 拉近没有意义，
+        //     于是**退回统一的「请对准圆圈」流程**，请用户把它转进圆圈
+        //
+        // ★ 两条路**同一帧只会走一条**（`canFrame` 就是那个分岔判据），
+        //   保证"变焦只有一个主人"这条铁律不被破坏。
+        val autoFramable = sceneMode && SmartFramer.canFrame(tracked)
+        if (sceneMode && !autoFramable) {
+            // 看点偏了：把上一轮自动取景留下的压暗框收掉，然后**落到下面的通用对准流程**。
+            // ★ 不清圆圈相关的状态 —— 这里正要开始用它们。
+            resetSmartFramerWindow("看点偏出中心，改为请用户对准")
+        }
+        if (autoFramable) {
+            // ① 撤掉"对准圆圈"这一套 —— 看点已经在中间了，相机自己就能拉近，
+            //    这时再催用户对准只是打扰。
             binding.compositionOverlay.setGuideTarget(null, null, false)
 
-            // ② 复位两套对准状态，避免切回拍人模式时带着旧的"已对准"残留
+            // ② 复位两套对准状态，避免下次需要对准时带着旧的"已对准"残留
             if (alignState != AlignmentStateMachine.State.NOT_ALIGNED) {
                 alignState = AlignmentStateMachine.State.NOT_ALIGNED
             }
@@ -2105,20 +2117,18 @@ class MainActivity : AppCompatActivity() {
                 targetAlignState = TargetAlignAdvisor.State.SEARCHING
             }
 
-            // ③ 顶部提示：风景模式不催对准（只把上一帧的提示收掉）
+            // ③ 顶部提示：不需要用户做任何事，把上一帧的提示收掉
             updateTopAlignHint(null)
 
             // ④ ★ 唯一的变焦主人 = 智能自动取景。
-            //    刻意**不调** updateFocalTier（M4-04 三档焦段）—— 两套都在写 zoom 就会抢镜头，
-            //    "输出通道只能有一个主人"。
+            //    刻意**不调** updateFocalTier（M4-04 三档焦段）—— 两套都在写 zoom 就会抢镜头。
             updateSmartFramer(tracked)
             return
         }
 
-        // ★ 拍人模式：撤掉"风景取景"的提示框。
-        //   否则从"拍风景"切到"画面里进来一个人"时，那个压暗框会残留在画面上
-        //   （拍人模式不再调 updateSmartFramer，没人帮它收）。
-        resetSmartFramerWindow("切换到拍人模式")
+        // ★ 走到这里 = 需要用户对准（拍人模式，或风景模式但看点偏出了中心）。
+        //   先撤掉"自动取景"的压暗提示框，避免两种提示同时出现在画面上。
+        resetSmartFramerWindow("转入「请对准圆圈」流程")
 
         // ③ 对齐判定（滞回防抖在状态机内部）
         val distance = AlignmentStateMachine.alignmentDistance(tracked, smoothed)

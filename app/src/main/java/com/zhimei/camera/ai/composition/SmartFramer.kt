@@ -130,6 +130,43 @@ object SmartFramer {
         }
     }
 
+    /**
+     * 这个主体**能否被"居中放大"利用**（纯函数，2026-10-05 老表选的方案要用）。
+     *
+     * ## 为什么需要它
+     * 相机只能**居中放大、不能平移**，所以一个主体能不能通过"拉近"来取景，
+     * 完全取决于**它离画面中心够不够近、够不够小**：
+     * - 主体小且居中 → 拉近就能把它变成主角 → **相机自己动手即可**（[plan]）；
+     * - 主体偏在边上（或太大）→ 任何居中可见窗都装不下它 → **拉近没有意义**，
+     *   这时唯一的路是"请用户把它转进圆圈"（Doka 就是这么做的）。
+     *
+     * 本函数就是这个**分岔判据**：调用方据此决定
+     * "交给自动取景" 还是 "出圆圈请用户对准"，从而保证同一帧**只有一个变焦的主人**。
+     *
+     * 判据：**存在一个 >1 的放大档，使主体完整且不贴边地落在该档的居中可见窗内**。
+     *
+     * @param subject 主体/看点框（归一化）
+     * @param zoomSteps 候选放大档（可注入以便测试）
+     * @param maxZoom 硬件最大变焦
+     */
+    fun canFrame(
+        subject: SubjectBox?,
+        zoomSteps: FloatArray = ZOOM_STEPS,
+        maxZoom: Float = 4f
+    ): Boolean {
+        val box = subject ?: return false
+        if (!box.isValid) return false
+        val upper = if (maxZoom > 1f) maxZoom else 1f
+        for (step in zoomSteps) {
+            // ★ 只看 >1 的档：1.0 就是"原本那样"，不构成"取景"
+            if (step <= 1.001f) continue
+            val zoom = step.coerceAtMost(upper)
+            if (zoom <= 1.001f) continue
+            if (isSafelyInside(visibleWindow(zoom), box)) return true
+        }
+        return false
+    }
+
     // ===== 可见窗 =====
 
     /**

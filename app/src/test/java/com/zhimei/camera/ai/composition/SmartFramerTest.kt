@@ -385,4 +385,71 @@ class SmartFramerTest {
             }
         }
     }
+
+    // ===== canFrame：决定"相机自己拉近" 还是 "请用户对准圆圈"（2026-10-05 老表选的方案）=====
+
+    @Test
+    fun `主体居中且偏小时可以被居中放大利用`() {
+        assertTrue(
+            "居中的小主体，拉近就能变成主角 → 应当交给自动取景",
+            SmartFramer.canFrame(box(0.42f, 0.42f, 0.58f, 0.58f))
+        )
+        assertTrue(
+            "居中中等大小的主体也可以",
+            SmartFramer.canFrame(box(0.35f, 0.35f, 0.65f, 0.65f))
+        )
+    }
+
+    @Test
+    fun `主体偏在画面边上时无法被居中放大利用（只能请用户对准）`() {
+        // ★ 真机实测的那个框：宽 0.50、中心 0.71，贴到画面右侧
+        assertFalse(
+            "偏右的宽框：任何居中可见窗都装不下它 → 必须请用户对准",
+            SmartFramer.canFrame(box(0.46f, 0.11f, 0.96f, 0.48f))
+        )
+        // 贴左上角（真机早期的糊墙场景）
+        assertFalse(SmartFramer.canFrame(box(0.00f, 0.00f, 0.23f, 0.31f)))
+        // 偏左侧
+        assertFalse(SmartFramer.canFrame(box(0.05f, 0.40f, 0.35f, 0.60f)))
+    }
+
+    @Test
+    fun `主体太大时也无法被居中放大利用`() {
+        // 占满整幅 → 拉近只会切掉它
+        assertFalse(SmartFramer.canFrame(box(0.0f, 0.0f, 1.0f, 1.0f)))
+        assertFalse(SmartFramer.canFrame(box(0.05f, 0.05f, 0.95f, 0.95f)))
+    }
+
+    @Test
+    fun `无主体时不能利用`() {
+        assertFalse(SmartFramer.canFrame(null))
+        assertFalse(SmartFramer.canFrame(box(0.4f, 0.4f, 0.4f, 0.6f)))  // 宽为 0，非法
+    }
+
+    @Test
+    fun `硬件不支持变焦时不能被居中放大利用`() {
+        assertFalse(
+            "只有 1 倍可用 = 没有'取景'可言",
+            SmartFramer.canFrame(box(0.42f, 0.42f, 0.58f, 0.58f), maxZoom = 1f)
+        )
+    }
+
+    @Test
+    fun `canFrame 与 plan 不矛盾：能被利用时 plan 至少有可能动手`() {
+        // canFrame 是"有没有可能"，plan 是"值不值得"——
+        // 所以 canFrame=false 时 plan 必须也是 IDLE（不能出现"说不能利用却又动手"）
+        val probes = listOf(
+            box(0.46f, 0.11f, 0.96f, 0.48f),
+            box(0.00f, 0.00f, 0.23f, 0.31f),
+            box(0.0f, 0.0f, 1.0f, 1.0f)
+        )
+        for (b in probes) {
+            assertFalse("该框不该被判定为可利用：$b", SmartFramer.canFrame(b))
+            assertEquals(
+                "canFrame=false 时 plan 必须也不动手（$b）",
+                SmartFramer.Plan.IDLE,
+                SmartFramer.plan(b)
+            )
+        }
+    }
 }
