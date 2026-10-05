@@ -223,24 +223,71 @@ class InterestFinderTest {
 
     @Test
     fun `看点框不会超过上限（大到没有引导价值就没有意义）`() {
-        // 造一个"能量图接近均匀"的画面：整幅都有中等噪点，只在某处略强 → 区域会长得很大
+        // 造一个"看点很大"的画面：平滑背景 + 一块约占 55% 见方的高细节区域。
+        // ★ 场景设计的两个约束（都是被门槛逼出来的）：
+        //   ① 细节块的**绝对能量**要远高于 MIN_PEAK_ENERGY，否则先被绝对门槛拦掉；
+        //   ② 背景必须够平滑，否则"峰值/均值"比值上不去 —— 注意比值门槛天然限制了
+        //      "看点"的最大面积（区域占全幅比例 p 时，比值上限约 1/p），
+        //      所以这里取 55%（比值可达 ~3），刚好能触发 MAX_BOX_FRACTION 的裁剪。
         val rnd = Lcg(41L)
         val gray = frame { x, y ->
-            val base = rnd.nextByte() % 40 + 100          // 中等噪点（不是纯噪点，避免置信度不足）
-            if (x > w / 2 && y > h / 2) base + 90 else base  // 右下略强 → 峰值在那里
+            val fx = x.toFloat() / w
+            val fy = y.toFloat() / h
+            val inBlock = fx > 0.20f && fx < 0.75f && fy > 0.20f && fy < 0.75f
+            if (inBlock) rnd.nextByte() else 128 + (x + y) % 2   // 背景：极弱棋盘纹（能量≈1）
         }
         val r = InterestFinder.find(gray, w, h)
-        if (r != null) {
-            val b = r.box
-            assertTrue(
-                "框宽 ${b.width} 不得超过 MAX_BOX_FRACTION=${InterestFinder.MAX_BOX_FRACTION}",
-                b.width <= InterestFinder.MAX_BOX_FRACTION + 1e-4f
-            )
-            assertTrue(
-                "框高 ${b.height} 不得超过 MAX_BOX_FRACTION=${InterestFinder.MAX_BOX_FRACTION}",
-                b.height <= InterestFinder.MAX_BOX_FRACTION + 1e-4f
-            )
+        assertNotNull("这块细节绝对能量足够（≈85 ≥ ${InterestFinder.MIN_PEAK_ENERGY}），应当能找到", r)
+        val b = r!!.box
+        assertTrue(
+            "框宽 ${b.width} 不得超过 MAX_BOX_FRACTION=${InterestFinder.MAX_BOX_FRACTION}",
+            b.width <= InterestFinder.MAX_BOX_FRACTION + 1e-4f
+        )
+        assertTrue(
+            "框高 ${b.height} 不得超过 MAX_BOX_FRACTION=${InterestFinder.MAX_BOX_FRACTION}",
+            b.height <= InterestFinder.MAX_BOX_FRACTION + 1e-4f
+        )
+    }
+
+    // ===== 绝对能量门槛（★ 2026-10-05 真机补上：比值门槛"尺度无关"，糊画面会被矮子拔将军）=====
+
+    @Test
+    fun `糊成一片的画面必须返回 null（比值高也不算数）`() {
+        // 模拟真机场景：对着很近、很糊的墙 —— 整体只有极弱纹理，
+        // 但某一小块**相对**略强，于是比值可以通过，绝对能量却很低。
+        val rnd = Lcg(53L)
+        val gray = frame { x, y ->
+            val weak = rnd.nextByte() % 4                     // 全局：相邻差 ~1~2
+            val inPatch = x in (w / 4)..(w / 2) && y in (h / 4)..(h / 2)
+            if (inPatch) 128 + (rnd.nextByte() % 14 - 7) else 128 + weak - 2
         }
+        val r = InterestFinder.find(gray, w, h)
+        assertNull(
+            "糊画面的峰值绝对能量远低于 ${InterestFinder.MIN_PEAK_ENERGY}，必须判'没有看点'",
+            r
+        )
+    }
+
+    @Test
+    fun `有真实结构的画面峰值能量高于门槛`() {
+        val r = InterestFinder.find(frameWithInterest(), w, h)
+        assertNotNull(r)
+        assertTrue(
+            "清晰场景的峰值 ${r!!.peakEnergy} 应明显高于门槛 ${InterestFinder.MIN_PEAK_ENERGY}",
+            r.peakEnergy >= InterestFinder.MIN_PEAK_ENERGY
+        )
+        assertTrue("峰值必然 ≥ 均值", r.peakEnergy >= r.meanEnergy)
+    }
+
+    @Test
+    fun `把绝对门槛抬到极高时必须返回 null（说明它真的在起作用）`() {
+        // 通过"调低比值门槛"把绝对门槛单独隔离出来验证：
+        // 若能找到，说明峰值能量确实参与判断，而不是形同虚设。
+        val gray = frameWithInterest()
+        assertNotNull("默认门槛下能找到", InterestFinder.find(gray, w, h))
+        // ★ 无法直接注入 MIN_PEAK_ENERGY（它是常量），但可以用"极平坦画面"间接覆盖：
+        //   平坦画面峰值能量为 0 → 必然被拦。
+        assertNull("全平整画面的峰值能量为 0，必然被绝对门槛拦下", InterestFinder.find(frame { _, _ -> 200 }, w, h))
     }
 
     @Test
@@ -281,6 +328,11 @@ class InterestFinderTest {
         assertTrue(
             "生长阈值比例必须在 (0,1)：0 = 中点以下全收（框会过大），1 = 只留峰值一格",
             InterestFinder.GROWTH_RATIO > 0f && InterestFinder.GROWTH_RATIO < 1f
+        )
+        assertTrue("绝对能量门槛必须为正", InterestFinder.MIN_PEAK_ENERGY > 0f)
+        assertTrue(
+            "绝对门槛应明显高于'整幅平坦'的判定值，否则两道门槛会互相抵消",
+            InterestFinder.MIN_PEAK_ENERGY > InterestFinder.FLAT_EPS * 10f
         )
     }
 

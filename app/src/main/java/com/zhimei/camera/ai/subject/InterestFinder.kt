@@ -61,6 +61,25 @@ object InterestFinder {
     /** 判定"整幅画面基本平坦"的梯度下限（低于它说明没有内容可言，直接放弃）。 */
     const val FLAT_EPS = 0.6f
 
+    /**
+     * ★★ 峰值格的**绝对**能量下限（2026-10-05 真机补上）。
+     *
+     * 为什么光有 [MIN_CONFIDENCE] 不够：那个门槛是**比值**（峰值/全局均值），
+     * 是"尺度无关"的 —— 画面越糊、越没内容，均值越低，**一个稍微有结构的角落**
+     * 反而更容易把比值顶上去。
+     * 真机实测就撞上了：对着**一面很近、很糊的墙**，画面几乎没有纹理，
+     * 它照样通过了 1.5 的比值门槛，并把"看点"落在画面左上角
+     * （`[0.00,0.00,0.23,0.31]`）—— 一个贴着边缘的所谓"看点"，
+     * 下游的安全闸必然全挡（居中放大装不下贴边的框），于是**永远不动作**。
+     *
+     * → 补一道**绝对量**的门槛：峰值格的平均梯度必须真的够大，
+     *   才算"这里有东西可拍"。
+     *
+     * 取值 25（梯度单位，单像素 `|dx|+|dy|` 的理论上限是 510）：
+     * 约等于"相邻像素平均差 12 个灰阶"，是肉眼能分辨的结构；糊墙通常在 10 以下。
+     */
+    const val MIN_PEAK_ENERGY = 25f
+
     /** 看点框外扩余量（占画面比例）：别贴着细节边缘切，留一点呼吸。 */
     const val BOX_PADDING = 0.06f
 
@@ -92,12 +111,60 @@ object InterestFinder {
     const val GROWTH_RATIO = 0.6f
 
     /**
+     * 看点强度的诊断数据（★ 2026-10-05 真机补上：**判不出看点时也要有数**）。
+     *
+     * 为什么需要：原来日志只在"找到看点"时打峰值/均值 —— 于是**被门槛拦下的那一半情况
+     * 反而没有数据**，无法判断门槛（[MIN_CONFIDENCE] / [MIN_PEAK_ENERGY]）是偏松还是偏严，
+     * 也就无法回答"这块风景是真没看点，还是门槛把它误拦了"。诊断必须覆盖**两种结果**。
+     */
+    data class Stats(val peakEnergy: Float, val meanEnergy: Float, val confidence: Float)
+
+    /**
+     * 只算看点强度统计，**不做任何门槛判断**（纯诊断用，调用方不打日志时别调它）。
+     *
+     * @return 输入非法时返回 null；画面完全平坦（均值 ≈ 0）时 [Stats.confidence] 为 0
+     */
+    fun energyStats(
+        gray: IntArray,
+        width: Int,
+        height: Int,
+        grid: Int = GRID
+    ): Stats? {
+        if (grid < 3) return null
+        if (width < grid * 2 || height < grid * 2) return null
+        if (gray.size < width * height) return null
+        val energy = cellEnergies(gray, width, height, grid) ?: return null
+
+        var sum = 0f
+        var used = 0
+        for (v in energy) {
+            if (v >= 0f) {
+                sum += v
+                used++
+            }
+        }
+        if (used == 0) return null
+        val mean = sum / used
+        val smoothed = smooth(energy, grid)
+        var peak = 0f
+        for (v in smoothed) if (v > peak) peak = v
+        return Stats(peak, mean, if (mean > 0f) peak / mean else 0f)
+    }
+
+    /**
      * 一次看点检测的结果。
      *
      * @param box 归一化看点包围框（0~1）
      * @param confidence 峰值 / 全局均值；越大说明"看点越集中、越值得拍"
+     * @param peakEnergy 峰值格的平均梯度（绝对值，用于区分"真有结构"与"糊成一片"）
+     * @param meanEnergy 全图平均梯度
      */
-    data class Interest(val box: SubjectBox, val confidence: Float)
+    data class Interest(
+        val box: SubjectBox,
+        val confidence: Float,
+        val peakEnergy: Float,
+        val meanEnergy: Float
+    )
 
     /**
      * 在灰度图上找"最值得拍的那一块"（纯函数）。
@@ -155,6 +222,11 @@ object InterestFinder {
         // ⑥ 置信度：峰值相对全局平均高出多少
         val confidence = peak / globalMean
         if (confidence < minConfidence) return null
+
+        // ⑥b ★ 绝对能量门槛（2026-10-05 真机补上）：比值门槛是尺度无关的，
+        //     画面越糊越容易"矮子里拔将军"（真机对着糊墙也通过了 1.5 倍）。
+        //     这里再要求峰值格**绝对**够强，才算"真有东西可拍"。
+        if (peak < MIN_PEAK_ENERGY) return null
 
         // ⑦ 从峰值格连通生长（阈值取"均值 → 峰值"之间的 [GROWTH_RATIO] 处，比中点更严）
         val threshold = globalMean + (peak - globalMean) * GROWTH_RATIO
@@ -215,7 +287,7 @@ object InterestFinder {
 
         if (right <= left || bottom <= top) return null
 
-        return Interest(SubjectBox(left, top, right, bottom), confidence)
+        return Interest(SubjectBox(left, top, right, bottom), confidence, peak, globalMean)
     }
 
     /**

@@ -1936,10 +1936,23 @@ class MainActivity : AppCompatActivity() {
             // ★ 风景「看点」检测（2026-10-04）：没有人像主体时，用**边缘能量**找"最值得拍的那一块"。
             //   只在"无人像主体 + 无人脸 + 无人体"时才算，保证"有主要人物就拍人"，
             //   不会出现"给风景选的框"和"给人选的框"打架。
-            val interestBox: SubjectBox? =
+            //   ★ 保留整个 Interest 对象（不只 .box）：峰值/均值要进日志做诊断 ——
+            //     "为什么没找到看点"和"为什么找到了一个贴边的看点"靠比值是分不出来的。
+            val interest: InterestFinder.Interest? =
                 if (subjectBox == null && faces.isEmpty() && persons.isEmpty() && gray != null) {
-                    InterestFinder.find(gray, bitmap.width, bitmap.height)?.box
+                    InterestFinder.find(gray, bitmap.width, bitmap.height)
                 } else null
+            val interestBox: SubjectBox? = interest?.box
+
+            // ★ 诊断（2026-10-05）：看点强度统计。**判不出看点时也要有数** ——
+            //   否则无法回答"这块风景是真没看点，还是门槛把它误拦了"。
+            //   只在"没找到看点"时补算一次（找得到时直接复用 interest 里的值），
+            //   避免每帧多跑一遍网格能量。
+            val interestStats = interest?.let {
+                InterestFinder.Stats(it.peakEnergy, it.meanEnergy, it.confidence)
+            } ?: if (gray != null) {
+                InterestFinder.energyStats(gray, bitmap.width, bitmap.height)
+            } else null
 
             // ★ 选优用的清晰度（2026-10-03）：只有"稳定选优"开着、且检测到主体时才算。
             //   拉普拉斯方差要在灰度图上算，而上面的 gray 只在有人脸时才转 ——
@@ -1962,7 +1975,14 @@ class MainActivity : AppCompatActivity() {
                 TAG,
                 "主体+人脸+灰度+场景检测耗时=${SystemClock.elapsedRealtime() - startedAt}ms，" +
                         "人脸=${faces.size}，主体=${if (subjectBox != null) "有" else "无"}，" +
-                        "风景看点=${box2(interestBox)}，" +
+                        "风景看点=${box2(interestBox)}" +
+                        (interestStats?.let {
+                            "[峰值=${String.format(Locale.US, "%.0f", it.peakEnergy)}" +
+                                    " 均值=${String.format(Locale.US, "%.0f", it.meanEnergy)}" +
+                                    " 比值=${String.format(Locale.US, "%.2f", it.confidence)}" +
+                                    " 门槛=${InterestFinder.MIN_PEAK_ENERGY.toInt()}" +
+                                    "/${String.format(Locale.US, "%.1f", InterestFinder.MIN_CONFIDENCE)}]"
+                        } ?: "") + "，" +
                         "规则场景=${ruleScene.sceneType.displayName}"
             )
             FrameAnalysisResult(
