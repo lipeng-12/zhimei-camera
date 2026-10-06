@@ -4,9 +4,14 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.view.Choreographer
 import android.util.Log
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
@@ -39,6 +44,7 @@ import com.zhimei.camera.ai.composition.FrameRecommender
 import com.zhimei.camera.ai.composition.GeometryRules
 import com.zhimei.camera.ai.composition.GeometryRules.SubjectBox
 import com.zhimei.camera.ai.composition.HoldSteadyTrigger
+import com.zhimei.camera.ai.composition.GuideSmoother
 import com.zhimei.camera.ai.composition.ShootingMode
 import com.zhimei.camera.ai.composition.SmartFramer
 import com.zhimei.camera.ai.face.FaceDetector
@@ -387,13 +393,16 @@ class MainActivity : AppCompatActivity() {
     private var smartFramerWindow: SmartFramer.Window? = null
 
     /**
-     * 同一个裁切窗重复多少帧才采纳（★ 防抖）。
+     * 同一个裁切窗**持续**多久才采纳（★ 防抖，2026-10-06 由帧数改为时长）。
      *
-     * ★ 复用「连续 N 帧才判定」的教训（易错点 6）：主体框逐帧会抖，
+     * 起始时间戳（单调毫秒）；0 表示"当前没有在计时的候选窗"。
+     *
+     * ★ 复用「连续确认才判定」的教训（易错点 6）：主体框逐帧会抖，
      *   单帧的"最佳窗"可能这次在左、下次在右 → 相机疯狂来回拉。
-     *   要求连续 4 帧（≈0.5 秒 @30fps）都指向同一个档位才真正下发。
+     *   要求持续 [SMART_FRAMER_CONFIRM_MS] 都指向同一个档位才真正下发。
+     *   ★ 用时长而不是帧数：帧率一变（自适应快慢档），"N 帧"的物理时长就变了。
      */
-    private var smartFramerStreak = 0
+    private var smartFramerStreakSinceMs = 0L
 
     /** 上一次决策的倍数（与本次比较，判断是否"同一个窗"） */
     private var smartFramerLastZoom = 0f
@@ -490,12 +499,25 @@ class MainActivity : AppCompatActivity() {
     private var lastPersonSeenAtMs = 0L
 
     /**
-     * 「连续检测到人」的帧计数（★ 主线程独占，2026-09-30 二修）。
+     * 「连续检测到人」的**起始时间戳**（★ 主线程独占，2026-09-30 引入 / 2026-10-06 改为时长）。
      *
      * 单帧命中不足以判定画面里有人（真机实测人脸/人体检测会偶发单帧误检，
-     * 约每 3 秒蹦一次 → 提示文字反复闪）。需连续 [PERSON_CONFIRM_FRAMES] 帧命中才算有人。
+     * 约每 3 秒蹦一次 → 提示文字反复闪）。需**持续** [PERSON_CONFIRM_MS] 命中才算有人。
+     *
+     * ★ 原来是"连续 2 帧"，分析提速后帧间隔从 500ms 变成 ~150ms，
+     *   2 帧的防抖窗口从 1 秒缩到 0.3 秒 —— 必须改成时长才不会被静默削弱。
      */
-    private var personStreak = 0
+    private var personStreakSinceMs = 0L
+
+    /**
+     * 取景引导是否"正在被用户看着"（★ 跨线程：主线程写、分析线程读，故 `@Volatile`）。
+     *
+     * 分析线程据此选采样间隔（见 [ANALYSIS_INTERVAL_ACTIVE_MS]）：
+     * 引导激活时提速让位置跟得上手，空闲时回落省电。
+     * 默认 false —— 分析线程在没收到任何引导信号时按空闲档跑，不会因为读不到而乱提速。
+     */
+    @Volatile
+    private var guideActive = false
 
     /** 上次文案切换的单调时间戳（用于 3 秒防抖，★ 主线程独占） */
     private var guideMessageSwitchAtMs = 0L
@@ -612,13 +634,101 @@ class MainActivity : AppCompatActivity() {
         private val REQUIRED_PERMISSIONS = arrayOf(Manifest.permission.CAMERA)
 
         /**
-         * 图像分析的采样间隔（毫秒）。
+         * 图像分析的采样间隔（毫秒）—— **自适应两档**（2026-10-06）。
          *
-         * 借鉴 Shotune 的"采样 + 门控"思路：CameraX 预览约 30fps，
-         * 逐帧做 YUV→JPEG→Bitmap→推理 会产生大量临时对象并高频触发 GC，
-         * 同时让 runOnUiThread 每帧排队。实测每 500ms 取一帧已足够。
+         * ## 为什么不能再是固定 500ms
+         * 老表反馈"引导时一卡一卡的，没有 Doka 丝滑"。真机日志实测到根因：
+         * 节流固定在 500ms，而单帧分析本身要 ~385ms（场景分类 105ms + 主体/人脸/人体/灰度/看点 280ms）
+         * → **实际分析帧率只有约 1.7 帧/秒**。
+         * 白点/圆圈的位置只在分析出结果时才更新，1.7Hz 的位置更新在人眼里就是"一跳一跳"。
+         *
+         * ## 为什么要回落到 500ms
+         * 帧分析是这条链路上最贵的一段（要跑 3 个 TFLite 模型 + 整帧灰度）。
+         * 没人看引导的时候（没对准、没在自动取景）跑那么快纯属耗电发热，
+         * 所以空闲时仍保持原来的 500ms；**只有引导真正需要跟手时才提速**。
+         *
+         * ★ 判据是 [guideActive]（主线程写、分析线程读，故为 `@Volatile`）。
          */
-        private const val ANALYSIS_INTERVAL_MS = 500L
+        private const val ANALYSIS_INTERVAL_IDLE_MS = 500L
+
+        /** 引导激活时的采样间隔：让位置更新跟得上手（实际速率仍受单帧耗时限制）。 */
+        private const val ANALYSIS_INTERVAL_ACTIVE_MS = 100L
+
+        /**
+         * 场景分类的独立节流（毫秒，2026-10-06）。
+         *
+         * 场景模型是**最贵的一步**（真机实测单帧 85~137ms，其中推理 50~97ms）。
+         * 但它服务的只是"场景标签 + 场景参数下发"，而这些**本来就过防抖器**
+         * （[com.zhimei.camera.ai.SceneStabilizer] 要求连续 3 次判定才切换），
+         * 每帧重跑一遍纯属浪费 —— 省下来的 100ms 直接变成引导的跟手度。
+         *
+         * ★ 取 600ms：配合 3 次确认 ≈ 1.8 秒生效（原来 500ms × 3 = 1.5 秒，基本持平）。
+         */
+        private const val SCENE_CLASSIFY_INTERVAL_MS = 600L
+
+        /**
+         * 人体姿态检测的独立节流（毫秒，2026-10-06）。
+         *
+         * 它服务两件事：判断"画面里有没有人"（给 [PERSON_HOLD_MS] 那套防闪用）、
+         * 以及姿势贴士。两者都不需要每帧——人不会 100ms 内进出画面。
+         * 走 400ms 档，省下来的时间留给"主体/看点"这条真正影响跟手的链路。
+         */
+        private const val POSE_DETECT_INTERVAL_MS = 400L
+
+        /**
+         * 三个检测器共用的**方形预缩放位图**边长（像素，2026-10-06）。
+         *
+         * ## 为什么要有这张图
+         * 三个检测器的模型输入分别是 256（主体）/ 128（人脸）/ 224（人体），
+         * 而 `ModelRunner.fillImageInput` 会**各自**把整幅 720×1280 缩一遍
+         * → 每帧三次大图降采样。改成先把整帧缩成一张方图、三个检测器都从它再缩，
+         * 大图降采样就从 3 次变成 1 次（后面两次是 256→128/224，代价可忽略）。
+         *
+         * ## 为什么"方图"是等价的（不是近似）
+         * `fillImageInput` 本来就无条件把输入**压成方形**（模型输入是正方形），
+         * 所以"整帧 → 方图 → 模型"与"整帧 → 模型"在几何上完全一致，
+         * 检测器输出的归一化框因此也完全一致。
+         *
+         * ## 为什么是 256
+         * 取三个模型输入里的**最大值**（主体模型 [com.zhimei.camera.ai.subject.SubjectDetector]
+         * 用的 `selfie_multiclass_256x256`）—— 这样主体检测连一次缩放都不用做。
+         * ★ 若将来换更大的模型，这里要跟着调大，否则会从 256 放大、白白糊掉细节。
+         */
+        private const val DETECTOR_SQUARE_SIZE = 256
+
+        /**
+         * 看点框时间平滑的时间常数（毫秒，2026-10-06）。
+         *
+         * 比显示层（[com.zhimei.camera.ai.composition.GuideSmoother.DEFAULT_TAU_MS] = 80ms）大得多，
+         * 因为两者治的是不同的病：
+         * - 显示层治"台阶感"（两帧之间的跳跃）→ 小 τ，只要不黏手
+         * - 这一层治"框在两个候选区域之间来回横跳"→ 大 τ，压住的是**目标本身**的噪声
+         *
+         * 250ms ≈ 1.5 个分析帧：既能明显压住横跳，又不会让"用户换了目标"之后反应迟钝。
+         */
+        private const val INTEREST_SMOOTH_TAU_MS = 250f
+
+        /**
+         * 看点框"位置跳变过大"的阈值（归一化，2026-10-06）。
+         *
+         * 超过它就不复现历史、直接对齐到新框 —— 依据是"这一定换了主体"。
+         * 0.30 ≈ 画面短边的三成：白点在帧内横跳通常远小于它，
+         * 而"从左边那丛树跳到右边那栋楼"会明显超过它。
+         */
+        private const val INTEREST_SNAP_DISTANCE = 0.30f
+
+        /**
+         * 判定「画面里确实有人」所需的**连续命中时长**（毫秒，2026-10-06 从帧数改为时长）。
+         *
+         * ## 为什么必须从"2 帧"改成"700 毫秒"
+         * 原实现是"连续 2 帧命中"（写死按 500ms 一帧 ≈ 1 秒）。分析提速后帧间隔变成 ~150ms，
+         * 2 帧只要 0.3 秒 —— **防抖窗口凭空缩水 3 倍**，真机实测那种"偶发单帧误检"
+         * （约每 3 秒蹦一次）就会重新有机会攒够帧数，提示文字又开始闪。
+         *
+         * ★★ 这是一条通用教训：**任何"连续 N 帧"的防抖，一旦帧率会变，就必须换成"连续 T 毫秒"**。
+         *   否则调快帧率会静默削弱所有防抖（单测还全绿 —— 因为单测也是按帧喂的）。
+         */
+        private const val PERSON_CONFIRM_MS = 700L
 
         /**
          * 手动变焦后 AI 让位时长（毫秒，2026-09-25）。
@@ -636,16 +746,6 @@ class MainActivity : AppCompatActivity() {
          * 检测到人后保持这段时间内都算「有人」，让提示稳定不闪。
          */
         private const val PERSON_HOLD_MS = 2500L
-
-        /**
-         * 判定「画面里确实有人」所需的**连续命中帧数**（2026-09-30 二修）。
-         *
-         * 真机日志（09-30）显示人脸/人体检测存在**偶发单帧误检**：单独一帧命中就切换，
-         * 会让构图提示反复闪（实测 13.4s 清空 → 16.1s 恢复 → 16.5s 又清空）。
-         * 要求连续 2 帧（分析间隔 500ms ≈ 1 秒）都命中，偶发误检永远攒不够帧数，
-         * 真人入镜则每帧都命中、约 1 秒内即生效。
-         */
-        private const val PERSON_CONFIRM_FRAMES = 2
 
         /**
          * 相册入口缩略图的目标边长（像素，2026-09-30）。
@@ -723,13 +823,16 @@ class MainActivity : AppCompatActivity() {
         private const val EXECUTOR_SHUTDOWN_TIMEOUT_MS = 500L
 
         /**
-         * 智能自动取景的确认帧数（2026-10-04）。
+         * 智能自动取景的确认时长（毫秒，2026-10-04；2026-10-06 从帧数改为时长）。
          *
-         * 主体框逐帧会抖 → 单帧的"最佳窗"可能忽左忽右。要求连续这么多帧都指向
-         * 同一个倍数档才采纳，误检攒不够帧数（复用易错点 6 "连续 N 帧才判定"的教训）。
-         * 帧分析约 500ms 一次，4 帧 ≈ 2 秒。
+         * 主体框逐帧会抖 → 单帧的"最佳窗"可能忽左忽右。要求**持续**这么久都指向
+         * 同一个倍数档才采纳，误检攒不够时长（复用易错点 6 "连续确认"的教训）。
+         *
+         * ★ 原为"连续 4 帧 ≈ 2 秒 @500ms"。分析提速到 ~150ms 一帧后，
+         *   4 帧只有 0.6 秒 → 防抖窗口缩水 3 倍。**帧率可变时"连续 N 帧"必须换成"连续 T 毫秒"**，
+         *   否则提速会静默削弱防抖，而且单测（按帧喂）永远是绿的。
          */
-        private const val SMART_FRAMER_STREAK = 4
+        private const val SMART_FRAMER_CONFIRM_MS = 700L
 
         /**
          * 智能自动取景两次动作之间的冷却（毫秒，2026-10-04）。
@@ -753,7 +856,7 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         launchStartedAt = SystemClock.elapsedRealtime()   // ★ M7-01 打点起点
         super.onCreate(savedInstanceState)
-        Log.i(TAG, "onCreate: 智美相机启动 (SDK=${Build.VERSION.SDK_INT}, 采样间隔=${ANALYSIS_INTERVAL_MS}ms)")
+        Log.i(TAG, "onCreate: 智美相机启动 (SDK=${Build.VERSION.SDK_INT}, 分析间隔=空闲 ${ANALYSIS_INTERVAL_IDLE_MS}ms / 引导中 ${ANALYSIS_INTERVAL_ACTIVE_MS}ms, 场景 ${SCENE_CLASSIFY_INTERVAL_MS}ms, 人体 ${POSE_DETECT_INTERVAL_MS}ms)")
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
         markLaunch("视图 inflate 完成")
@@ -1626,12 +1729,50 @@ class MainActivity : AppCompatActivity() {
         /** 分类器未就绪的提示是否已打过（避免每帧重复记，2026-09-24 R-4） */
         private var notReadyLogged = false
 
+        /** 上次**真正跑**场景分类的时间戳（2026-10-06：场景走独立慢档） */
+        private var lastSceneAtMs = 0L
+
+        /** 最近一次场景结果（慢档期间复用，避免"没重跑就等于没有结果"） */
+        private var lastSceneResult: SceneResult? = null
+
+        /** 上次**真正跑**人体姿态检测的时间戳（2026-10-06：人体走独立慢档） */
+        private var lastPoseAtMs = 0L
+
+        /** 最近一次人体检测结果（慢档期间复用） */
+        private var lastPersons: List<PoseDetector.Person> = emptyList()
+
+        /**
+         * 三个检测器共用的**方形预缩放位图**（复用，见 [DETECTOR_SQUARE_SIZE] 的注释）。
+         *
+         * 必须 **mutable**：复用靠"把新帧画进去"，而 `Bitmap.createScaledBitmap` 等
+         * 便捷方法返回的位图通常是不可写的（`isMutable == false`）→ 每帧还得新建一张。
+         * 所以这里显式 `Bitmap.createBitmap(w, h, ARGB_8888)`（默认可写）后反复重画。
+         */
+        private var squareBitmap: Bitmap? = null
+
+        /** 画方图用的 Canvas / Paint（复用；每帧新建会白白产生对象与 GC 压力） */
+        private var squareCanvas: Canvas? = null
+        private var squarePaint: Paint? = null
+
+        /** 整帧取数缓冲（复用；见 [FrameConverter.grayAndArgb]） */
+        private var pixelScratch: IntArray? = null
+
+        /** 看点框的上一次平滑结果（★ 仅在分析线程访问） */
+        private var smoothedInterest: SubjectBox? = null
+
+        /** 上次看点框平滑的时刻（算 dt 用）；0 = 尚未跟过 */
+        private var interestSmoothAtMs = 0L
+
         override fun analyze(imageProxy: ImageProxy) {
             try {
-                // ① 节流：未到采样间隔直接丢弃本帧
+                // ① 节流：间隔**自适应**（引导激活 → 快速档，让位置跟得上手；空闲 → 省电档）
                 val now = SystemClock.elapsedRealtime()
-                val gap = now - lastAnalysisAt
-                if (gap < ANALYSIS_INTERVAL_MS) {
+                val interval = if (guideActive) {
+                    ANALYSIS_INTERVAL_ACTIVE_MS
+                } else {
+                    ANALYSIS_INTERVAL_IDLE_MS
+                }
+                if (now - lastAnalysisAt < interval) {
                     // ★ 这里刻意**不打日志**（2026-09-24 真机检测 R-5 修复）：
                     //   约 30fps 下每秒会打 30 条，真机实测把 logcat 刷满、有用的 W/E 全被冲掉；
                     //   而且 Kotlin 字符串模板**无论如何都会求值**，白白产生拼接开销。
@@ -1641,44 +1782,30 @@ class MainActivity : AppCompatActivity() {
                 lastAnalysisAt = now
                 analyzedFrames++
 
-                // ② 场景分类推理（分析线程里唯一的重活：推理必须留在这里，不能上主线程）
-                val startedAt = now
-                val classifier = sceneClassifier
-                val sceneResult = classifier?.analyzeImage(imageProxy)
-                val costMs = SystemClock.elapsedRealtime() - startedAt
-
-                // 上报性能仪表（M1-05）：成功与失败都记录，便于发现异常帧
-                perfMonitor?.recordAnalysis(costMs, classifier?.lastInferenceMs ?: -1L)
-
-                if (sceneResult == null) {
-                    // ★ 区分"分类器未就绪"与"真的失败"（2026-09-24 真机检测 R-4 修复）：
-                    //   延后初始化完成之前 sceneClassifier 为 null，这是**设计内的预期状态**
-                    //   （三个模型要 3~4 秒才加载完）。原先一律打 w 级
-                    //   "图像转换失败或推理异常"，真机实测每次冷启动连报 6~8 条，会把排查带偏
-                    //   —— `耗时=0ms` 本身就是"根本没执行"的线索。
-                    if (classifier == null) {
-                        if (!notReadyLogged) {
-                            notReadyLogged = true
-                            Log.d(TAG, "场景分类器尚未就绪（延后初始化进行中），后续帧静默跳过场景分析")
-                        }
-                    } else {
-                        Log.w(TAG, "第 $analyzedFrames 帧场景分析返回空结果（图像转换失败或推理异常），耗时=${costMs}ms")
-                    }
-                } else {
-                    Log.v(TAG, "分析第 $analyzedFrames 帧: ${imageProxy.width}x${imageProxy.height} " +
-                            "format=${imageProxy.format} rotation=${imageProxy.imageInfo.rotationDegrees} " +
-                            "耗时=${costMs}ms → " +
-                            "${sceneResult.sceneType.displayName}(${sceneResult.getConfidencePercent()}%)")
+                // ② ★★ 整帧**只转一次**位图（2026-10-06 提速，这是最大的一处浪费）。
+                //   原来场景分类自己在内部又转了一次、analyzeSubjects 再转一次 ——
+                //   同一帧转两遍，每遍含 RGBA 拷贝 + 720×1280 软件旋转，真机实测合计 40~60ms。
+                //   现在转换与回收都归这里，两个消费者共用。
+                val bitmap = FrameConverter.imageProxyToBitmap(imageProxy)
+                if (bitmap == null) {
+                    Log.w(TAG, "第 $analyzedFrames 帧：帧转 bitmap 失败，跳过本帧")
+                    return
                 }
+                try {
+                    // ③ 场景分类（**独立慢档** [SCENE_CLASSIFY_INTERVAL_MS]）
+                    //    返回的关键第二项：本帧是否真的重跑了分类 —— 上层据此决定要不要喂防抖器。
+                    val sceneRun = runSceneClassificationIfDue(bitmap, now)
 
-                // ③ 主体检测 + 人脸检测 + 灰度（M3 集成）：合并为**一次** bitmap 转换，
-                //    避免主体/人脸/光线各自转一遍造成重复解码。两条链路相互独立，
-                //    场景分类失败也不影响主体与人脸检测。
-                val frameResult = analyzeSubjects(imageProxy)
+                    // ④ 主体 + 人脸 + 人体 + 灰度 + 看点（每个分析帧都做，它们才影响"跟手度"）
+                    val frameResult = analyzeSubjects(bitmap, sceneRun.result, now)
 
-                // ④ ★ 收口到主线程：场景处理（标签/构图提示/下发参数）+ 取景引导管线（追踪/推荐/对齐/绘制）
-                //    + 拍人指导（姿势/光线文案）。分析线程只做推理，读字段、写 UI 的动作全归主线程。
-                runOnUiThread { onFrameAnalyzed(sceneResult, frameResult) }
+                    // ⑤ 收口到主线程：场景处理 + 取景引导 + 拍人指导
+                    val freshScene = sceneRun.ran
+                    runOnUiThread { onFrameAnalyzed(sceneRun.result, frameResult, freshScene) }
+                } finally {
+                    // 位图由本方法统一回收（消费方都不再各自回收 —— 否则会双重回收崩溃）
+                    if (!bitmap.isRecycled) bitmap.recycle()
+                }
             } catch (e: Throwable) {
                 // ★ 必须是 Throwable，不能是 Exception（2026-09-23 体检 🔴-1）：
                 //   这里是整条分析链的**最后一环**。上游（ModelRunner 推理 / SceneClassifier）
@@ -1690,7 +1817,274 @@ class MainActivity : AppCompatActivity() {
                 imageProxy.close()
             }
         }
+
+        /** 一次场景分类的调用结果（见 [runSceneClassificationIfDue]） */
+        private inner class SceneRun(val result: SceneResult?, val ran: Boolean)
+
+        /**
+         * **按慢档**跑场景分类（2026-10-06）。
+         *
+         * ## 为什么要独立节流
+         * 场景模型是全链路最贵的一步（真机实测 85~137ms，含 GPU 推理 50~97ms），
+         * 但它只服务"场景标签 + 场景参数下发"，而这些本来就过 [SceneStabilizer] 防抖。
+         * 每帧重跑等于把引导的跟手度白送给一个每秒变不了几次的标签。
+         *
+         * ## `ran` 为什么必须返回给上层
+         * [SceneStabilizer] 是**按次数**计数的（连续 3 次判定同一场景才切换）。
+         * 若慢档期间把"复用的旧结果"再喂给防抖器一次，防抖窗口就会被凭空缩短 ——
+         * 上层必须知道"这一次是新测量还是复用"，只在新测量时推进防抖。
+         *
+         * @return [SceneRun]：`result` 是本帧应当采用的场景结果（可能是复用的旧值），
+         *   `ran = true` 表示本帧真的跑了一次分类
+         */
+        private fun runSceneClassificationIfDue(bitmap: Bitmap, nowMs: Long): SceneRun {
+            val due = nowMs - lastSceneAtMs >= SCENE_CLASSIFY_INTERVAL_MS
+            if (!due && lastSceneResult != null) {
+                return SceneRun(lastSceneResult, ran = false)
+            }
+            lastSceneAtMs = nowMs
+
+            val classifier = sceneClassifier
+            val startedAt = SystemClock.elapsedRealtime()
+            val result = classifier?.analyze(bitmap)
+            val costMs = SystemClock.elapsedRealtime() - startedAt
+
+            // 上报性能仪表（M1-05）：成功与失败都记录，便于发现异常帧
+            perfMonitor?.recordAnalysis(costMs, classifier?.lastInferenceMs ?: -1L)
+
+            if (result == null) {
+                // ★ 区分"分类器未就绪"与"真的失败"（2026-09-24 真机检测 R-4 修复）：
+                //   延后初始化完成之前 sceneClassifier 为 null，这是**设计内的预期状态**
+                //   （三个模型要 3~4 秒才加载完）。原先一律打 w 级
+                //   "图像转换失败或推理异常"，真机实测每次冷启动连报 6~8 条，会把排查带偏
+                //   —— `耗时=0ms` 本身就是"根本没执行"的线索。
+                if (classifier == null) {
+                    if (!notReadyLogged) {
+                        notReadyLogged = true
+                        Log.d(TAG, "场景分类器尚未就绪（延后初始化进行中），场景分析暂走规则引擎兜底")
+                    }
+                } else {
+                    Log.w(TAG, "第 $analyzedFrames 帧场景分析返回空结果（推理异常），耗时=${costMs}ms")
+                }
+            } else {
+                lastSceneResult = result
+                Log.v(
+                    TAG,
+                    "场景分类第 $analyzedFrames 帧: ${bitmap.width}x${bitmap.height} " +
+                            "耗时=${costMs}ms（含推理 ${classifier?.lastInferenceMs ?: -1}ms）→ " +
+                            "${result.sceneType.displayName}(${result.getConfidencePercent()}%)"
+                )
+            }
+            // 失败时沿用上一次成功的结果（比"这一帧没有场景"更有用；真的从没有过则为 null）
+            return SceneRun(result ?: lastSceneResult, ran = true)
+        }
+
+        /**
+         * 看点框的时间平滑（★ 只在分析线程调用）。
+         *
+         * 见调用点的长注释：看点框是**拍景模式下的主体**，它一跳，白点/圆圈就跳、
+         * 对准判定就被抖得反复翻转 —— 用户看到的是"识别不出来"。
+         *
+         * 三条规则：
+         * 1. 原始框消失 → 立刻清状态（别让旧框"赖"在画面上，也别在下一次出现时从旧位置飘过来）
+         * 2. 位置**跳变过大**（> [INTEREST_SNAP_DISTANCE]）→ 当作换了主体，**直接对齐**，
+         *    否则白点会慢悠悠地飘过整个画面（那比"跳一下"更让人困惑）
+         * 3. 其余情况 → 按实际经过毫秒缓动（帧率无关，见 [GuideSmoother]）
+         */
+        private fun smoothInterestBox(raw: SubjectBox?, nowMs: Long): SubjectBox? {
+            if (raw == null) {
+                smoothedInterest = null
+                interestSmoothAtMs = 0L
+                return null
+            }
+            val prev = smoothedInterest
+            val dt = if (interestSmoothAtMs == 0L) 0f else (nowMs - interestSmoothAtMs).toFloat()
+            interestSmoothAtMs = nowMs
+
+            val jump = prev?.let {
+                val dx = it.centerX - raw.centerX
+                val dy = it.centerY - raw.centerY
+                kotlin.math.sqrt(dx * dx + dy * dy)
+            } ?: Float.MAX_VALUE
+            val seed = if (prev != null && jump <= INTEREST_SNAP_DISTANCE) prev else null
+
+            val smoothed = GuideSmoother.step(seed, raw, dt, INTEREST_SMOOTH_TAU_MS)
+            smoothedInterest = smoothed
+            return smoothed
+        }
+
+        /**
+         * 把整帧缩成一张**方形**小图，供三个检测器共用（2026-10-06 提速）。
+         *
+         * 见 [DETECTOR_SQUARE_SIZE]：原来是三个检测器各自把 720×1280 缩一遍（三次大图降采样），
+         * 现在只缩一次。因为模型输入本来就是方形的、`fillImageInput` 也会压成方形，
+         * 所以"整帧 → 方图 → 模型"与"整帧 → 模型"**几何等价**（不是近似）。
+         *
+         * 复用同一张可写位图（每帧只做一次绘制），避免每帧新建。
+         */
+        private fun detectorSquare(src: Bitmap): Bitmap? {
+            return try {
+                val size = DETECTOR_SQUARE_SIZE
+                var target = squareBitmap
+                if (target == null || target.isRecycled || target.width != size || target.height != size) {
+                    target?.recycle()
+                    target = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+                    squareBitmap = target
+                    squareCanvas = Canvas(target)
+                    squarePaint = Paint(Paint.FILTER_BITMAP_FLAG)
+                    Log.d(TAG, "检测器共用方图已建立：${size}x${size}")
+                }
+                val canvas = squareCanvas ?: return null
+                val paint = squarePaint ?: return null
+                // 把整帧绘制进方图（带滤波）—— 这一步就是"压成方形"，与模型预处理口径一致
+                canvas.drawBitmap(
+                    src, null,
+                    Rect(0, 0, size, size),
+                    paint
+                )
+                target
+            } catch (e: Throwable) {
+                // 拿不到方图不算致命：调用方会回落到直接用整帧（代价只是慢一点）
+                Log.w(TAG, "构建检测器方图失败，本帧回落到整帧输入：${e.message}")
+                null
+            }
+        }
+
+        /**
+         * 主体 + 人脸 + 灰度检测（★ **在分析线程调用**，M3 集成）。
+         *
+         * 整帧位图由调用方（[SceneAnalyzer.analyze]）转好并回收，本方法**不回收**。
+         * 依次做主体检测、人脸检测、人体检测（慢档）、看点检测；
+         * 灰度与 ARGB 由**一趟取数**同时产出（[FrameConverter.grayAndArgb]）。
+         * 任一步失败都只是该项降级，不影响其余链路。
+         *
+         * @param bitmap 已转正的整帧位图（调用方持有并回收）
+         * @param sceneResult 本帧的场景结果（用于判断要不要跑规则引擎兜底；可为 null）
+         * @param nowMs 本帧的单调时间戳（给人体检测的慢档计时用）
+         */
+        private fun analyzeSubjects(
+            bitmap: Bitmap,
+            sceneResult: SceneResult?,
+            nowMs: Long
+        ): FrameAnalysisResult {
+            val startedAt = SystemClock.elapsedRealtime()
+            return try {
+                // ★ 三个检测器共用一张方形预缩放图（2026-10-06 提速）。
+                //   原来是各自把 720×1280 缩一遍（三次大图降采样）；几何等价，见 [DETECTOR_SQUARE_SIZE]。
+                //   拿不到方图（极端情况下 OOM）就回落到整帧 —— 只是慢一点，结果一样。
+                val square = detectorSquare(bitmap) ?: bitmap
+
+                // 主体检测（M2）：模型不可用或掩码无主体时返回 null
+                val t0 = SystemClock.elapsedRealtime()
+                val subjectBox = subjectDetector?.detect(square)
+                val subjectMs = SystemClock.elapsedRealtime() - t0
+
+                // 人脸检测（M3-01）：模型不可用或无人脸时返回空列表
+                val t1 = SystemClock.elapsedRealtime()
+                val faces = faceDetector?.detect(square) ?: emptyList()
+                val faceMs = SystemClock.elapsedRealtime() - t1
+
+                // 人体姿态检测（M8-03）：走**独立慢档**（[POSE_DETECT_INTERVAL_MS]）。
+                // ★ 为什么可以慢：它只服务"画面里有没有人"（那边还有 700ms 确认 + 2.5s 保持）
+                //   和姿势贴士（本来就 12 秒才换一次）。而它每帧 ~50ms，是仅次于场景分类的开销。
+                val t2 = SystemClock.elapsedRealtime()
+                val poseDue = nowMs - lastPoseAtMs >= POSE_DETECT_INTERVAL_MS
+                val persons = if (poseDue) {
+                    lastPoseAtMs = nowMs
+                    poseDetector?.detect(square)?.also { lastPersons = it } ?: emptyList()
+                } else {
+                    lastPersons
+                }
+                val poseMs = SystemClock.elapsedRealtime() - t2
+
+                // ★ 灰度 +（按需）ARGB —— **一趟取数**（2026-10-06 提速）。
+                //   原来 bitmapToGray 与 bitmapToArgb 各做一次全图 getPixels（各 3.7MB）。
+                val t3 = SystemClock.elapsedRealtime()
+                val ruleNeeded = sceneResult == null || sceneResult.sceneType == SceneType.UNKNOWN
+                val ga = FrameConverter.grayAndArgb(bitmap, wantArgb = ruleNeeded, scratch = pixelScratch)
+                pixelScratch = ga.scratch
+                val gray = ga.gray
+                val grayMs = SystemClock.elapsedRealtime() - t3
+
+                // ★ 风景「看点」检测（2026-10-04）：用**边缘能量**找"最值得拍的那一块"。
+                //
+                // ★★ 2026-10-05 真机修正：**去掉**了原来 `subjectBox == null` 的前置条件。
+                //   原写法"只在无人像主体时才算看点"看起来能避免两套主体打架，实际是错的：
+                //   拍景档（SCENERY）的语义就是**忽略人脸/人体**，
+                //   可一旦自拍模型**误判**出一个框（真机实测：对着一个白杯子也判"有主体"），
+                //   看点检测就**整个不执行** → 拍景档等于失效（日志：`主体=有，风景看点=(无)`）。
+                //   而"该用哪一路主体"本来就该由**主线程**按拍摄模式决定
+                //   （见 updateGuideFrame 的 ShootingMode.resolve），
+                //   分析线程只负责**把两个都算出来**，不该替主线程做取舍。
+            val t4 = SystemClock.elapsedRealtime()
+            val interest: InterestFinder.Interest? =
+                InterestFinder.find(gray, bitmap.width, bitmap.height)
+            // ★★ 看点框的**时间平滑**（2026-10-06，老表"拍景时还是无法自动识别好画面"）
+            //   [InterestFinder] 每帧独立算一次峰值连通区域，**没有任何跨帧记忆** ——
+            //   画面里细节分布稍有变化，峰值区域就会从这一块跳到那一块。
+            //   而它在拍景模式下就是"主体"：框一跳，白点/圆圈就跟着跳、
+            //   对准判定还会被抖得反复翻转 → 用户看到的就是"识别不出来 / 乱指挥"。
+            //   → 按时间缓动（同 [GuideSmoother] 的口径，帧率无关），
+            //     只在"框一下子挪了很远"时才当作换了主体、直接对齐（否则会飘过整个画面）。
+            val rawInterestBox = interest?.box
+            val interestBox: SubjectBox? = smoothInterestBox(rawInterestBox, nowMs)
+            val interestMs = SystemClock.elapsedRealtime() - t4
+
+                // ★ 诊断（2026-10-05）：看点强度统计。**判不出看点时也要有数** ——
+                //   否则无法回答"这块风景是真没看点，还是门槛把它误拦了"。
+                //   只在"没找到看点"时补算一次（找得到时直接复用 interest 里的值），
+                //   避免每帧多跑一遍网格能量。
+                val interestStats = interest?.let {
+                    InterestFinder.Stats(it.peakEnergy, it.meanEnergy, it.confidence)
+                } ?: InterestFinder.energyStats(gray, bitmap.width, bitmap.height)
+
+                // ★ 选优用的清晰度（2026-10-03）：只有"稳定选优"开着、且检测到主体时才算。
+                //   灰度图现在已无条件算出（见上），直接复用，不必再转换一次。
+                val sharpness = if (stableShotEnabled && subjectBox != null) {
+                    AestheticScorer.sharpnessVariance(gray, bitmap.width, bitmap.height)
+                } else 0f
+
+                // 场景规则识别（M4-01）：提取 ARGB 特征 → 规则判定。
+                // 它**只在模型没结果 / 判为 UNKNOWN 时才被采用**（见 onFrameAnalyzed），
+                // → 2026-10-06 起改为**按需计算**：模型正常工作时连 ARGB 都不取
+                //   （省一次 3.7MB 数组分配 + 一趟特征遍历，约 20ms）。
+                val ruleScene = ga.argb?.let { argb ->
+                    SceneRuleEngine.classify(SceneRuleEngine.extractFeatures(argb, faces.isNotEmpty()))
+                }
+
+                Log.v(
+                    TAG,
+                    "分析第 $analyzedFrames 帧 总耗时=${SystemClock.elapsedRealtime() - startedAt}ms " +
+                            "| 主体=${subjectMs}ms 人脸=${faceMs}ms " +
+                            "人体=${poseMs}ms${if (poseDue) "" else "(复用)"} " +
+                            "灰度=${grayMs}ms 看点=${interestMs}ms " +
+                            "| 人脸数=${faces.size}，主体=${if (subjectBox != null) "有" else "无"}，" +
+                            "风景看点=${box2(interestBox)}" +
+                        (if (rawInterestBox != null && rawInterestBox != interestBox) {
+                            "(原始 ${box2(rawInterestBox)})"
+                        } else "") +
+                            (interestStats?.let {
+                                "[峰值=${String.format(Locale.US, "%.0f", it.peakEnergy)}" +
+                                        " 均值=${String.format(Locale.US, "%.0f", it.meanEnergy)}" +
+                                        " 比值=${String.format(Locale.US, "%.2f", it.confidence)}" +
+                                        " 门槛=${InterestFinder.MIN_PEAK_ENERGY.toInt()}" +
+                                        "/${String.format(Locale.US, "%.1f", InterestFinder.MIN_CONFIDENCE)}]"
+                            } ?: "") + "，" +
+                            "规则场景=${ruleScene?.sceneType?.displayName ?: "(未计算)"}"
+                )
+                FrameAnalysisResult(
+                    subjectBox, faces, gray, bitmap.width, bitmap.height, ruleScene, persons, sharpness,
+                    interestBox
+                )
+            } catch (e: Throwable) {
+                // ★ Throwable：整帧里任何一步漏出 Error 都不能把分析线程打死（否则那一帧之后
+                //   相机流就再无分析结果，表现为"引导整个不动了"）。降级为空结果，下一帧照常。
+                Log.e(TAG, "主体/人脸/看点分析失败，本帧降级为空结果", e)
+                FrameAnalysisResult(null, emptyList(), null, bitmap.width, bitmap.height, null, emptyList())
+            }
+        }
     }
+
 
     /**
      * 处理场景分析结果（★ **只在主线程调用**，M1-07 第 3 步收口）。
@@ -1756,8 +2150,19 @@ class MainActivity : AppCompatActivity() {
      * 分析线程推理出「场景结果」与「主体框」后，这里统一编排两条链路：
      * ① 场景处理（标签/构图提示/下发参数，沿用 [onSceneAnalyzed]）
      * ② 取景引导管线（追踪 → 推荐框 → 对齐 → 绘制，见 [updateGuideFrame]）
+     *
+     * @param freshScene 本帧是否**真的重跑了**场景分类（2026-10-06）。
+     *   ★ 为什么必须由调用方告知：场景分类走的是独立慢档（[SCENE_CLASSIFY_INTERVAL_MS]），
+     *   慢档期间 `sceneResult` 是**上一次的复用值**。而 [onSceneAnalyzed] 内部会推进
+     *   [SceneStabilizer]（按**次数**防抖，连续 3 次同一场景才切换）——
+     *   若把复用值也喂进去，等于让同一个测量被数了 6 次，防抖窗口凭空缩短。
+     *   → 只有新测量才推进防抖与参数下发。
      */
-    private fun onFrameAnalyzed(sceneResult: SceneResult?, frame: FrameAnalysisResult) {
+    private fun onFrameAnalyzed(
+        sceneResult: SceneResult?,
+        frame: FrameAnalysisResult,
+        freshScene: Boolean
+    ) {
         // ★ 销毁守卫（2026-09-23 体检 🟠-7）：分析线程投递的 runnable 可能在页面销毁**之后**
         //   才被主线程执行 —— onDestroy 里的 unbind() 只阻止"新帧投递"，拦不住已进队列的这一个。
         //   缺了它，下面的管线会在 CompositionOverlay 已 detach 之后重启一个 INFINITE 动画，
@@ -1772,17 +2177,23 @@ class MainActivity : AppCompatActivity() {
         //   → 录像时 AI 构图/姿势/光线建议**本来就无意义**（用户在录视频，不是拍照），
         //     故整条链路直接跳过，让 updateModeUi 独占提示位。
         //   ★ 顺带收益：录像时也省掉了每帧的引导计算开销。
-        if (isVideoMode) return
+        if (isVideoMode) {
+            // ★ 录像时引导整条链路都不参与 → 60fps 显示层也必须停（2026-10-06）
+            stopGuideTick("录像模式")
+            return
+        }
 
         // ★ M4-01：模型降级兜底。SceneClassifier 依赖的 scene_model.tflite 尚未下载，
         //   恒返回 UNKNOWN（或推理失败返回 null），此时改用规则引擎的结果，
         //   让人像/夜景/美食/风景能真正被识别出来，而不是一律 UNKNOWN。
+        // ★ 2026-10-06：只在**新测量**那一帧才走这里（慢档复用值不重跑，见 freshScene 注释）——
+        //   否则场景标签、构图提示、参数下发都会以 6 倍频率重复执行。
         val effective = when {
             sceneResult == null -> frame.ruleScene
             sceneResult.sceneType == SceneType.UNKNOWN -> frame.ruleScene
             else -> sceneResult
         }
-        if (effective != null) {
+        if (freshScene && effective != null) {
             onSceneAnalyzed(effective)
         }
         // ★ 两个主体一起传：有人像主体走拍人模式，只有风景看点走风景模式（见 updateGuideFrame）
@@ -1794,18 +2205,21 @@ class MainActivity : AppCompatActivity() {
         //   ★ 滞回（2026-09-30 二修）：真机日志发现人脸/人体检测会**偶发单帧误检**
         //     （约每 3 秒蹦一次），而单帧命中就会把景物提示切走、2.5 秒后再切回来，
         //     表现为提示文字反复闪（08.8 显示→13.4 空→16.1 显示→16.5 空）。
-        //     修法：**连续 [PERSON_CONFIRM_FRAMES] 帧**都检测到人才算「有人」——
-        //     偶发单帧误检永远攒不够帧数；真人入镜则每帧都命中，约 1 秒内即生效。
+        //     修法：**持续 [PERSON_CONFIRM_MS] 毫秒**都检测到人才算「有人」——
+        //     偶发单帧误检永远攒不够时长；真人入镜则每帧都命中，很快生效。
+        //   ★★ 2026-10-06：判据由"连续 2 帧"改为"连续 700ms"。
+        //     分析提速后帧间隔从 500ms 变 ~150ms，按帧计数会让防抖窗口缩水 3 倍
+        //     （详见 [PERSON_CONFIRM_MS] 的注释）。
         //   setGuideInfo 内部对相同值直接 return，故每帧调用无额外开销。
         val hasPerson = frame.faces.isNotEmpty() || frame.persons.isNotEmpty()
         val nowMs = SystemClock.elapsedRealtime()
         if (hasPerson) {
-            personStreak++
+            if (personStreakSinceMs == 0L) personStreakSinceMs = nowMs
             lastPersonSeenAtMs = nowMs
         } else {
-            personStreak = 0
+            personStreakSinceMs = 0L
         }
-        val personMode = personStreak >= PERSON_CONFIRM_FRAMES ||
+        val personMode = nowMs - personStreakSinceMs >= PERSON_CONFIRM_MS ||
                 nowMs - lastPersonSeenAtMs < PERSON_HOLD_MS
         // ★ 场景构图建议（2026-10-03 改版）：原来喂给 compositionOverlay 由它画在底部，
         //   但底部已改由「两行卡片」统一承载（见 showGuideCard）—— 两套都画会重叠。
@@ -1905,92 +2319,6 @@ class MainActivity : AppCompatActivity() {
     )
 
     /**
-     * 主体 + 人脸 + 灰度检测（★ **在分析线程调用**，M3 集成）。
-     *
-     * 帧转 bitmap **一次**，依次做主体检测、人脸检测，只有检测到人脸才转灰度（光线诊断用）。
-     * 返回归一化主体框 + 人脸列表 + 灰度；转换失败时返回空结果（各链路自动降级）。
-     */
-    private fun analyzeSubjects(imageProxy: ImageProxy): FrameAnalysisResult {
-        val startedAt = SystemClock.elapsedRealtime()
-        val bitmap = FrameConverter.imageProxyToBitmap(imageProxy)
-        if (bitmap == null) {
-            Log.w(TAG, "主体/人脸检测跳过：帧转 bitmap 失败")
-            return FrameAnalysisResult(null, emptyList(), null, 0, 0, null, emptyList())
-        }
-        return try {
-            // 主体检测（M2）：模型不可用或掩码无主体时返回 null
-            val subjectBox = subjectDetector?.detect(bitmap)
-
-            // 人脸检测（M3-01）：模型不可用或无人脸时返回空列表
-            val faces = faceDetector?.detect(bitmap) ?: emptyList()
-
-            // 人体姿态检测（M8-03）：模型不可用或无人时返回空列表
-            val persons = poseDetector?.detect(bitmap) ?: emptyList()
-
-            // ★ 灰度图（2026-10-05 起**无条件**计算）。
-            //   理由：它同时服务三件事 —— 光线诊断（要人脸）、杂乱诊断、**风景看点检测**。
-            //   而看点检测**不能再被"有没有人像主体"闸住**（见下）。
-            val gray = FrameConverter.bitmapToGray(bitmap)
-
-            // ★ 风景「看点」检测（2026-10-04）：用**边缘能量**找"最值得拍的那一块"。
-            //
-            // ★★ 2026-10-05 真机修正：**去掉**了原来 `subjectBox == null` 的前置条件。
-            //   原写法"只在无人像主体时才算看点"看起来能避免两套主体打架，实际是错的：
-            //   拍景档（SCENERY）的语义就是**忽略人脸/人体**，
-            //   可一旦自拍模型**误判**出一个框（真机实测：对着一个白杯子也判"有主体"），
-            //   看点检测就**整个不执行** → 拍景档等于失效（日志：`主体=有，风景看点=(无)`）。
-            //   而"该用哪一路主体"本来就该由**主线程**按拍摄模式决定
-            //   （见 updateGuideFrame 的 ShootingMode.resolve），
-            //   分析线程只负责**把两个都算出来**，不该替主线程做取舍。
-            val interest: InterestFinder.Interest? =
-                InterestFinder.find(gray, bitmap.width, bitmap.height)
-            val interestBox: SubjectBox? = interest?.box
-
-            // ★ 诊断（2026-10-05）：看点强度统计。**判不出看点时也要有数** ——
-            //   否则无法回答"这块风景是真没看点，还是门槛把它误拦了"。
-            //   只在"没找到看点"时补算一次（找得到时直接复用 interest 里的值），
-            //   避免每帧多跑一遍网格能量。
-            val interestStats = interest?.let {
-                InterestFinder.Stats(it.peakEnergy, it.meanEnergy, it.confidence)
-            } ?: InterestFinder.energyStats(gray, bitmap.width, bitmap.height)
-
-            // ★ 选优用的清晰度（2026-10-03）：只有"稳定选优"开着、且检测到主体时才算。
-            //   灰度图现在已无条件算出（见上），直接复用，不必再转换一次。
-            val sharpness = if (stableShotEnabled && subjectBox != null) {
-                AestheticScorer.sharpnessVariance(gray, bitmap.width, bitmap.height)
-            } else 0f
-
-            // 场景规则识别（M4-01）：提取 ARGB 特征 → 规则判定。
-            // 作为 SceneClassifier 模型降级（scene_model.tflite 未下载）时的兜底，
-            // 让人像/夜景/美食/风景能真正被识别出来，而不是一律 UNKNOWN。
-            val argb = FrameConverter.bitmapToArgb(bitmap)
-            val features = SceneRuleEngine.extractFeatures(argb, faces.isNotEmpty())
-            val ruleScene = SceneRuleEngine.classify(features)
-
-            Log.v(
-                TAG,
-                "主体+人脸+灰度+场景检测耗时=${SystemClock.elapsedRealtime() - startedAt}ms，" +
-                        "人脸=${faces.size}，主体=${if (subjectBox != null) "有" else "无"}，" +
-                        "风景看点=${box2(interestBox)}" +
-                        (interestStats?.let {
-                            "[峰值=${String.format(Locale.US, "%.0f", it.peakEnergy)}" +
-                                    " 均值=${String.format(Locale.US, "%.0f", it.meanEnergy)}" +
-                                    " 比值=${String.format(Locale.US, "%.2f", it.confidence)}" +
-                                    " 门槛=${InterestFinder.MIN_PEAK_ENERGY.toInt()}" +
-                                    "/${String.format(Locale.US, "%.1f", InterestFinder.MIN_CONFIDENCE)}]"
-                        } ?: "") + "，" +
-                        "规则场景=${ruleScene.sceneType.displayName}"
-            )
-            FrameAnalysisResult(
-                subjectBox, faces, gray, bitmap.width, bitmap.height, ruleScene, persons, sharpness,
-                interestBox
-            )
-        } finally {
-            if (!bitmap.isRecycled) bitmap.recycle()
-        }
-    }
-
-    /**
      * 取景引导管线（★ **只在主线程调用**，M2 集成）。
      *
      * ## 两种模式（2026-10-04，老表明确要求"没人的时候拍风景，有主要人物的时侯拍人"）
@@ -2010,6 +2338,12 @@ class MainActivity : AppCompatActivity() {
      *   且风景模式**跳过** [updateFocalTier]（M4-04 三档焦段），否则三方抢镜头。
      */
     private fun updateGuideFrame(subjectBox: SubjectBox?, interestBox: SubjectBox?) {
+        // ★ 变焦范围在本层（测量层）读一次并缓存 —— 60fps 显示层每帧读是浪费（见字段注释）
+        CameraZoomController.zoomBounds(cameraController.camera)?.let {
+            cachedZoomCurrent = it.current
+            cachedZoomMax = it.max
+        }
+
         // ★ 手动指定主体优先（2026-09-30，对齐 Mola「手动选主体」）：
         //   用户点过目标时，用手动框覆盖自动检测；超时后自动回落，避免长期锁死在错误位置。
         val nowMs = SystemClock.elapsedRealtime()
@@ -2027,10 +2361,10 @@ class MainActivity : AppCompatActivity() {
         val personBox = subjectBox?.takeIf { FocalRecommender.isTrustworthySubject(it) }
 
         // ★ 拍摄模式决定"这一帧到底按拍人还是拍景走"（2026-10-05，规则见 [ShootingMode]）：
-        //   AUTO 档沿用原来的推断（有人像主体 → 拍人；否则看有没有看点 → 拍景）；
-        //   手动档由用户直接说了算，**不许跨档退化** ——
+        //   只有一个"用户选的档"，**不许跨档退化** ——
         //   拍人档没人时不许悄悄变拍景（用户会以为开关坏了），
         //   拍景档必须忽略人（"拍景则相反"，否则镜头里路过一个人就把主体抢走了）。
+        //   （2026-10-06 去掉「自动」档后，这里不再有"相机自己挑"这一支。）
         val resolved = ShootingMode.resolve(
             mode = shootingMode,
             hasTrustedPerson = personBox != null,
@@ -2041,19 +2375,26 @@ class MainActivity : AppCompatActivity() {
         val sceneMode = resolved == ShootingMode.SCENERY && manual == null
 
         // ★ 自动主体的选择**只看结论，不做兜底猜测**：
-        //   判不出来时（拍人档没人 / 拍景档没看点 / 自动档两者都没有）**不给自动主体**，
+        //   判不出来时（拍人档没人 / 拍景档没看点）**不给自动主体**，
         //   只认用户手点 —— 这比"随便挑一个先动着"可靠（铁律：什么都不做优于给个错的）。
         val autoBox: SubjectBox? = when (resolved) {
             ShootingMode.PORTRAIT -> personBox
             ShootingMode.SCENERY -> interestBox
-            // resolved 只可能是上面两种或 null；AUTO 这一支列出来只为满足穷尽性（不可达）
-            ShootingMode.AUTO, null -> null
+            // resolved 只可能是上面两种或 null（判不出来）
+            null -> null
         }
         val effective = manual ?: autoBox
 
-        // ① 追踪
-        trackState = SubjectTracker.update(trackState, effective)
+        // ① 追踪（★ 传时间戳：跟丢超时按**时长**判定，见 [SubjectTracker.LOST_TIMEOUT_MS]）
+        trackState = SubjectTracker.update(trackState, effective, nowMs)
         val tracked = trackState.box
+
+        // ★ 分析档位由"眼前有没有引导"决定（2026-10-06）：
+        //   有主体/看点 → 用户正看着引导，分析跑快档让位置跟得上手；
+        //   什么都没有 → 没人需要快速反应，回落到省电档。
+        //   ★ 与"显示层心跳"是两件事：风景自动取景时**不画圆圈**（心跳停），
+        //     但相机仍在等"何时能自动拉近"，那个判断同样需要跟手（分析不停快）。
+        guideActive = tracked != null
 
         if (tracked == null) {
             // 彻底丢失：隐藏推荐框并复位对齐状态
@@ -2063,6 +2404,10 @@ class MainActivity : AppCompatActivity() {
                 alignState = AlignmentStateMachine.State.NOT_ALIGNED
                 binding.compositionOverlay.setGuideTarget(null, null, false)
             }
+            // ★★ 同时停掉 60fps 显示层（2026-10-06）：没有主体就没有可画的白点/圆圈，
+            //   继续每帧 invalidate 只是白耗电。停掉之后分析也会自动回落到省电档
+            //   （[guideActive] 置 false）。
+            stopGuideTick("主体彻底丢失")
             // ★ 主体丢失时收起顶部对准提示（没目标可对准，催用户对准反而困惑）
             //   并复位对准状态，等主体回来重新开始
             if (targetAlignState != TargetAlignAdvisor.State.SEARCHING) {
@@ -2120,6 +2465,12 @@ class MainActivity : AppCompatActivity() {
             // ③ 顶部提示：不需要用户做任何事，把上一帧的提示收掉
             updateTopAlignHint(null)
 
+            // ③b ★ 本模式下**没有**白点/圆圈可画 → 停掉 60fps 显示层
+            //    （相机自己拉近的提示框由 CompositionOverlay 单独绘制，不走这条心跳）
+            //    ★ 但**不降分析档**（idleAnalysis=false）：相机正等着"主体什么时候
+            //      变得可以被居中放大"，那一刻越早发现越好。
+            stopGuideTick("风景自动取景中（无圆圈引导）", idleAnalysis = false)
+
             // ④ ★ 唯一的变焦主人 = 智能自动取景。
             //    刻意**不调** updateFocalTier（M4-04 三档焦段）—— 两套都在写 zoom 就会抢镜头。
             updateSmartFramer(tracked)
@@ -2130,22 +2481,160 @@ class MainActivity : AppCompatActivity() {
         //   先撤掉"自动取景"的压暗提示框，避免两种提示同时出现在画面上。
         resetSmartFramerWindow("转入「请对准圆圈」流程")
 
-        // ③ 对齐判定（滞回防抖在状态机内部）
-        val distance = AlignmentStateMachine.alignmentDistance(tracked, smoothed)
-        alignState = AlignmentStateMachine.next(alignState, distance)
-
-        // ④ 绘制（Mola 式白点套圆圈，2026-09-25）：当前主体 = 白点，目标锚点 = 圆圈，锁定变绿
-        binding.compositionOverlay.setGuideTarget(tracked, smoothed, AlignmentStateMachine.isLocked(alignState))
-
-        // ⑤ 智能焦段推荐（M4-04）：主体占比 → 焦段档位（滞回 + 冷却防抖）
+        // ③ 智能焦段推荐（M4-04）：主体占比 → 焦段档位（滞回 + 冷却防抖）
         updateFocalTier(tracked)
 
-        // ⑥ ★ Doka 式「对准圆圈 + 自动拉近」（2026-10-03）：
-        //    以**推荐框中心**为圆圈目标，以**当前主体中心**为白点，判定是否套准；
-        //    套准后由 AutoZoomController 逐级推近。
-        //    ★ 通往这里的只有"拍人模式"：风景模式在上面的 sceneMode 分支里已经 return，
-        //      所以这一条与 [updateSmartFramer] **天然互斥**，不会两套一起写变焦。
-        updateTargetAlign(tracked, smoothed)
+        // ④ ★ 交给 60fps 显示层（2026-10-06，见 [stepGuideDisplay]）。
+        //    本方法（测量层，~5 帧/秒）只负责"算出目标框"；
+        //    白点怎么平滑地飘过去、以及"算不算对准"，都由显示层在**每个显示帧**推进 ——
+        //    老表那句"一卡一卡的，没有 Doka 丝滑"就是被这一层治好的。
+        //
+        // ★★ 为什么要在这里 return、而不是就地调用 updateTargetAlign：
+        //   判定"是否对准"必须用**画出来的那个位置**（缓动后的白点），
+        //   否则又会出现"看着在圈外，系统却说对准了"（项目铁律：容差必须与看得见的反馈一致）。
+        //   所以判定与绘制一起搬到显示层，两者永远用同一个框。
+        latestMeasuredBox = tracked
+        guideCircleBox = smoothed
+        startGuideTick()
+
+        // ⑤ 稳定选优（2026-10-03）留在**测量层**推进 —— 它是"连续收几帧挑最清晰的"，
+        //   若放到 60fps 显示层，3 帧只要 50ms 就收满，等于当场失效（帧数语义被帧率吞掉）。
+        updateStableShot(TargetAlignAdvisor.isAligned(targetAlignState), nowMs)
+    }
+
+    // ===== 取景引导的 60fps 平滑渲染（2026-10-06）=====
+
+    /**
+     * 缓动后的**显示用**主体框（白点）—— ★ 主线程独占。
+     *
+     * 判定"是否对准"与"画面画的什么"都读它，保证两者永远是同一个位置（见 [GuideSmoother] 的注释）。
+     */
+    private var displayBox: SubjectBox? = null
+
+    /** 本帧测到的最新主体框（缓动的**目标**）；null = 当前没有引导 */
+    private var latestMeasuredBox: SubjectBox? = null
+
+    /** 目标圆圈框（推荐构图点）；null = 不画引导 */
+    private var guideCircleBox: SubjectBox? = null
+
+    /** 缓动后的显示用圆圈框（同样平滑，避免圆圈每次换锚点就"跳"一下） */
+    private var displayCircleBox: SubjectBox? = null
+
+    /**
+     * 变焦范围的**缓存**（★ 主线程独占，2026-10-06）。
+     *
+     * 为什么要有缓存：`CameraZoomController.zoomBounds()` 每次都会新建一个 `ZoomBounds`
+     * 并读一次相机状态。它原来一个分析帧只调一次，但自 2026-10-06 起"对准判定 + 自动拉近"
+     * 跑在 **60fps 显示层**上 —— 每显示帧读一次就是每秒 60 次对象分配 + 60 次相机状态查询。
+     * 变焦范围本身几乎不变（只在切镜头/切模式时变），**一个测量帧读一次已经完全够用**。
+     */
+    private var cachedZoomCurrent = 1f
+    private var cachedZoomMax = AutoZoomController.MAX_ZOOM
+
+    /** 显示层心跳是否在跑（★ 主线程独占；没在跑时必须不要重复 post） */
+    private var guideTickRunning = false
+
+    /** 上一显示帧的时间戳（算 dt 用） */
+    private var lastGuideTickAtMs = 0L
+
+    /**
+     * 显示层心跳：每显示帧推进一次缓动 + 重绘（★ 主线程）。
+     *
+     * ★ 为什么用 [Choreographer] 而不是 `postDelayed(16)`：
+     *   前者跟着屏幕的 vsync 走（60/90/120Hz 自适应、且和系统渲染合拍），
+     *   后者是"尽力而为"的定时器，在掉帧时会排队堆积，反而更容易一顿一顿。
+     */
+    private val guideFrameCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            if (!guideTickRunning) return
+            stepGuideDisplay(SystemClock.elapsedRealtime())
+            // 继续下一帧（stopGuideTick 里会摘掉回调并置位，所以这里先判位再 post）
+            if (guideTickRunning) {
+                Choreographer.getInstance().postFrameCallback(this)
+            }
+        }
+    }
+
+    /** 启动显示层心跳（已在跑则什么都不做）。 */
+    private fun startGuideTick() {
+        guideActive = true
+        if (guideTickRunning) return
+        guideTickRunning = true
+        lastGuideTickAtMs = 0L
+        Choreographer.getInstance().postFrameCallback(guideFrameCallback)
+        Log.d(TAG, "引导显示层启动（60fps 平滑）")
+    }
+
+    /**
+     * 停止显示层心跳并清掉显示状态。
+     *
+     * ★ 为什么每个早退分支都必须调它：这是一个每显示帧都会 `invalidate()` 的循环，
+     *   忘了停就是持续耗电 + 持着 Activity。
+     *
+     * @param idleAnalysis 是否**同时**把分析降回省电档（默认 true）。
+     *   ★ 只有"用户眼前确实没有需要我们快速反应的引导"时才降档。
+     *   反例：**风景自动取景**模式下没有白点/圆圈可画（所以要停绘制），
+     *   但相机正等着"主体什么时候变得可以被居中放大"——那一刻越早发现越好，
+     *   分析必须留在快档。所以那里传 `false`。
+     */
+    private fun stopGuideTick(reason: String, idleAnalysis: Boolean = true) {
+        val wasRunning = guideTickRunning
+        guideTickRunning = false
+        if (wasRunning) {
+            Choreographer.getInstance().removeFrameCallback(guideFrameCallback)
+            Log.d(TAG, "引导显示层停止（$reason）")
+        }
+        displayBox = null
+        displayCircleBox = null
+        latestMeasuredBox = null
+        guideCircleBox = null
+        if (idleAnalysis) {
+            guideActive = false
+        }
+    }
+
+    /**
+     * 推进一帧显示（★ 主线程，每个显示帧调用一次）。
+     *
+     * 做三件事，**顺序不能变**：
+     * ① 把显示框朝最新测量值缓动一步；
+     * ② 用**缓动后的框**判定对准并驱动自动拉近（[updateTargetAlign]）；
+     * ③ 用同一个框重绘。
+     *
+     * ★ ① 必须在 ② 之前：否则判的是上一帧的位置、画的是这一帧的，白点会"先到圈里、
+     *   判定却还没到"，用户看到自相矛盾的反馈。
+     */
+    private fun stepGuideDisplay(nowMs: Long) {
+        val target = latestMeasuredBox
+        val circle = guideCircleBox
+        if (target == null || circle == null) {
+            // 没有要画的引导了 → 收尾（这里立刻停，不再每帧空转）
+            binding.compositionOverlay.setGuideTarget(null, null, false)
+            stopGuideTick("无可绘制的引导目标")
+            return
+        }
+
+        // ① 缓动一步。首个显示帧（lastGuideTickAtMs == 0）走 dt=0 分支 → 直接对齐，不飘
+        val dt = if (lastGuideTickAtMs == 0L) 0f else (nowMs - lastGuideTickAtMs).toFloat()
+        lastGuideTickAtMs = nowMs
+        val easedDot = GuideSmoother.step(displayBox, target, dt)
+        val easedCircle = GuideSmoother.step(displayCircleBox, circle, dt)
+        displayBox = easedDot
+        displayCircleBox = easedCircle
+
+        // ② 对齐锁定状态（驱动"构图就绪自动拍摄"，M5-05）—— 与下面的判定同源同框
+        val distance = AlignmentStateMachine.alignmentDistance(easedDot, easedCircle)
+        alignState = AlignmentStateMachine.next(alignState, distance)
+
+        // ③ 判定"是否套准" + 自动拉近（用缓动后的框，与下面画出来的完全一致）
+        updateTargetAlign(easedDot, easedCircle)
+
+        // ④ 绘制（Mola 式白点套圆圈）
+        binding.compositionOverlay.setGuideTarget(
+            easedDot,
+            easedCircle,
+            AlignmentStateMachine.isLocked(alignState)
+        )
     }
 
     /**
@@ -2186,9 +2675,10 @@ class MainActivity : AppCompatActivity() {
 
         // ③ 自动拉近决策
         val now = SystemClock.elapsedRealtime()
-        val bounds = CameraZoomController.zoomBounds(cameraController.camera)
-        val currentZoom = bounds?.current ?: currentZoomRatio
-        val maxZoom = bounds?.max ?: AutoZoomController.MAX_ZOOM
+        // ★ 用测量层缓存的范围（见 [cachedZoomCurrent] 的注释）——
+        //   本方法跑在 60fps 显示层上，每帧读相机状态是纯浪费。
+        val currentZoom = cachedZoomCurrent
+        val maxZoom = cachedZoomMax
         val manualActive = now < manualZoomUntilMs
 
         val plan = AutoZoomController.next(
@@ -2205,6 +2695,8 @@ class MainActivity : AppCompatActivity() {
             if (applied != null) {
                 autoZoomAtMs = now
                 currentZoomRatio = applied
+                // ★ 同步缓存：下一次决策必须看到"刚推到的倍数"，否则会在冷却结束后重复推同一级
+                cachedZoomCurrent = applied
                 // ★ 让老路（M4-04 三档焦段）在这段时间内消停，避免与自动拉近抢镜头
                 manualZoomUntilMs = now + AutoZoomController.STEP_COOLDOWN_MS
                 updateZoomLabel()
@@ -2219,21 +2711,27 @@ class MainActivity : AppCompatActivity() {
         // ④ 顶部提示：**优先报进度**（"继续拉近 / 已到最大变焦"），这样用户能看到对准后的反应；
         //    没有进度提示时才显示"请对准圆环"（首次引导、对准后仍偏小但冷却中等）。
         //    ★ 顺序反了的话，"请对准圆环"会永远盖住进度提示 —— 用户以为对准没生效。
+        //    ★ 本方法现在跑在 **60fps 显示层**上（2026-10-06），但 [updateTopAlignHint] 内部
+        //      对"文案没变"直接 return，所以不会每帧刷 UI。
         val hint = plan.hint ?: if (!aligned) HINT_ALIGN_TARGET else null
         updateTopAlignHint(hint)
 
-        // ⑤ ★ 稳定选优（2026-10-03）：对准 + 举稳 → 收帧 → 挑最优出片
-        updateStableShot(aligned, now)
+        // ★ 稳定选优（2026-10-03）**不在这里**调 —— 它由测量层推进（见 updateGuideFrame 第 ⑤ 步）。
+        //   放在 60fps 层会让"连续收 3 帧"在 50ms 内收满，帧数语义被帧率吞掉、等于功能失效。
     }
 
-    // ===== 拍摄模式：自动 / 拍人 / 拍景（2026-10-05，老表要求）=====
+    // ===== 拍摄模式：拍人 / 拍景（2026-10-05 老表要求；2026-10-06 去掉「自动」档）=====
 
     /**
-     * 点一下循环切换拍摄模式：自动 → 拍人 → 拍景 → 自动（★ 主线程）。
+     * 点一下切换拍摄模式：拍人 ⇄ 拍景（★ 主线程）。
      *
-     * ★ 为什么用"点一下循环"而不是三个并列按钮：底部已有「拍照 / 录像」两个文字标签，
-     *   再加三个会在小屏上挤成一排；而且模式只有一个"当前值"，循环切换最省地方。
+     * ★ 为什么用"点一下切换"而不是并列按钮：底部已有「拍照 / 录像」两个文字标签，
+     *   再加两个会在小屏上挤成一排；而且模式只有一个"当前值"，就地切换最省地方。
      *   （老表原话就是"设置个按钮，点一下就可以切换模式"。）
+     *
+     * ★★ 2026-10-06 老表要求**去掉原来的「自动」档**（原为三档循环）。
+     *   改成两档之后，"点一下必到另一档" —— 用户不用再数"要点几下才到我要的"。
+     *   详见 [ShootingMode] 的类注释。
      */
     private fun cycleShootingMode() {
         setShootingMode(ShootingMode.next(shootingMode))
@@ -2263,6 +2761,9 @@ class MainActivity : AppCompatActivity() {
     private fun resetUiStateForModeSwitch() {
         alignState = AlignmentStateMachine.State.NOT_ALIGNED
         targetAlignState = TargetAlignAdvisor.State.SEARCHING
+        // ★ 60fps 显示层一并收尾（2026-10-06）：否则上一模式的缓动框会继续画几帧，
+        //   切模式时会看到白点"从旧位置飘过来"的残影。
+        stopGuideTick("切换拍摄模式")
         binding.compositionOverlay.setGuideTarget(null, null, false)
         updateTopAlignHint(null)
         resetSmartFramerWindow("切换拍摄模式")
@@ -2272,20 +2773,19 @@ class MainActivity : AppCompatActivity() {
     private fun updateShootingModeLabel() {
         binding.tvShootingMode.text = getString(shootingModeLabelRes(shootingMode))
         binding.tvShootingMode.contentDescription = getString(shootingModeTipRes(shootingMode))
-        // 自动档略微收敛（暗示"默认状态"），拍人/拍景 是用户明确指定的，全亮
-        binding.tvShootingMode.alpha = if (shootingMode == ShootingMode.AUTO) 0.75f else 1f
+        // ★ 两档都"全亮"：都是用户明确指定的一档，没有"默认态/非默认态"之分了
+        //   （原先 AUTO 档用 0.75 透明度表达"这是默认"，档位删掉后这个区分也没意义了）
+        binding.tvShootingMode.alpha = 1f
     }
 
     /** 模式 → 短标签文案（显示在标签上） */
     private fun shootingModeLabelRes(mode: ShootingMode): Int = when (mode) {
-        ShootingMode.AUTO -> R.string.shooting_mode_auto
         ShootingMode.PORTRAIT -> R.string.shooting_mode_portrait
         ShootingMode.SCENERY -> R.string.shooting_mode_scenery
     }
 
     /** 模式 → 说明文案（Toast 与无障碍描述共用） */
     private fun shootingModeTipRes(mode: ShootingMode): Int = when (mode) {
-        ShootingMode.AUTO -> R.string.shooting_mode_tip_auto
         ShootingMode.PORTRAIT -> R.string.shooting_mode_tip_portrait
         ShootingMode.SCENERY -> R.string.shooting_mode_tip_scenery
     }
@@ -2354,7 +2854,7 @@ class MainActivity : AppCompatActivity() {
 
         // ④ 用户正在手动变焦 → 完全让位（用户说了算，优先于一切自动行为）
         if (now < manualZoomUntilMs) {
-            smartFramerStreak = 0
+            smartFramerStreakSinceMs = 0L
             return
         }
 
@@ -2383,21 +2883,31 @@ class MainActivity : AppCompatActivity() {
         }
         if (verdict != smartFramerVerdict) {
             smartFramerVerdict = verdict
-            Log.d(TAG, "自动取景决策：$verdict（连续帧 ${smartFramerStreak}）")
+            Log.d(
+                TAG,
+                "自动取景决策：$verdict" +
+                        "（同一档已持续 ${if (smartFramerStreakSinceMs == 0L) 0L else now - smartFramerStreakSinceMs}ms）"
+            )
         }
 
         // ⑥ 没有更优的档 → 不动。★ 这里**不撤销已有提示框**（见第 ③ 步的说明）
         if (!plan.shouldAct || plan.window == null) {
-            smartFramerStreak = 0
+            smartFramerStreakSinceMs = 0L
             smartFramerLastZoom = 0f
             return
         }
 
-        // ⑦ 防抖：连续 N 帧指向同一倍数档才采纳
+        // ⑦ 防抖：**持续** [SMART_FRAMER_CONFIRM_MS] 都指向同一倍数档才采纳。
+        //    ★ 用时长而不是帧数：分析间隔是自适应的（引导中 ~150ms、空闲 500ms），
+        //      "N 帧"在不同档位下代表的物理时长完全不同（见 [SMART_FRAMER_CONFIRM_MS]）。
         val sameAsBefore = abs(plan.zoom - smartFramerLastZoom) < 0.05f
-        smartFramerStreak = if (sameAsBefore) smartFramerStreak + 1 else 1
+        if (sameAsBefore && smartFramerStreakSinceMs != 0L) {
+            // 延续计时
+        } else {
+            smartFramerStreakSinceMs = now
+        }
         smartFramerLastZoom = plan.zoom
-        if (smartFramerStreak < SMART_FRAMER_STREAK) return
+        if (smartFramerStreakSinceMs == 0L || now - smartFramerStreakSinceMs < SMART_FRAMER_CONFIRM_MS) return
 
         // ⑧ 冷却中 → 等相机对焦/曝光稳一稳再动（也顺带挡掉"下发后 current 还没更新"的抖动）
         if (now - smartFramerAtMs < SMART_FRAMER_COOLDOWN_MS) return
@@ -2643,10 +3153,10 @@ class MainActivity : AppCompatActivity() {
      * @param reason 日志用；只有确实收了东西才打，避免每帧刷屏
      */
     private fun resetSmartFramerWindow(reason: String) {
-        if (smartFramerWindow == null && smartFramerStreak == 0) return
+        if (smartFramerWindow == null && smartFramerStreakSinceMs == 0L) return
         Log.d(TAG, "自动取景：撤销提示（$reason）")
         smartFramerWindow = null
-        smartFramerStreak = 0
+        smartFramerStreakSinceMs = 0L
         smartFramerLastZoom = 0f
         binding.compositionOverlay.setSmartFramerWindow(null)
     }
@@ -3744,6 +4254,15 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         refreshGalleryThumbnail()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        // ★ 60fps 引导显示层必须随页面一起停（2026-10-06）：
+        //   它是一个"每显示帧都 invalidate"的循环，页面不可见时继续跑 = 白耗电，
+        //   而且会一直持着 Activity（同 CompositionOverlay 呼吸动画的坑，见易错点 55 那族）。
+        //   回到前台后由下一帧分析结果自然重启（updateGuideFrame 会再调 startGuideTick）。
+        stopGuideTick("页面不可见")
     }
 
     override fun onDestroy() {

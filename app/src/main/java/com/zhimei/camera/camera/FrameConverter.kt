@@ -290,6 +290,64 @@ object FrameConverter {
     }
 
     /**
+     * 一趟取数同时产出**灰度 + ARGB**（2026-10-06 提速）。
+     *
+     * ## 为什么合并
+     * 原先 `bitmapToGray` 与 `bitmapToArgb` 各调一次 `getPixels`，也就是**每帧把整幅图
+     * 从 native 位图搬两遍**（720×1280 各 3.7MB）。真机实测一轮分析 ~385ms，
+     * 其中这份重复搬运是可以直接省掉的。合并后只搬一遍，灰度在同一次循环里顺带算出。
+     *
+     * ## `wantArgb` 为什么要可关
+     * ARGB 只有一个消费者 —— 场景规则引擎，而它**只在模型没结果/UNKNOWN 时才被采用**
+     * （模型正常时结果直接被丢掉）。默认把整幅 ARGB 算出来纯属浪费，故由调用方按需索取。
+     *
+     * ## 取数缓冲复用
+     * 内部先取进 `scratch` 再逐像素转。`scratch` 由调用方持有并跨帧复用 —— 每帧新建一个
+     * 3.7MB 的 IntArray 会把 GC 压力堆起来，而 **GC 停顿恰恰也是"一卡一卡"的一部分**
+     * （不只是平均帧率的问题）。传入的缓冲不够大时会新建一个，并通过返回值交回给调用方保存。
+     *
+     * ★ 线程约定：`scratch` 只在**帧分析线程**上使用，不得跨线程共享。
+     *
+     * @param bitmap 输入位图（不回收、不由本方法持有）
+     * @param wantArgb 是否需要 ARGB 结果（false 时 [GrayArgb.argb] 为 null，省一趟填充）
+     * @param scratch 复用的取数缓冲；null 或长度不足时内部重建
+     * @return 灰度数组 + （可选）ARGB 数组 + 实际使用的取数缓冲
+     */
+    fun grayAndArgb(bitmap: Bitmap, wantArgb: Boolean, scratch: IntArray?): GrayArgb {
+        val width = bitmap.width
+        val height = bitmap.height
+        val needed = width * height
+
+        // 缓冲不够就换一个更大的（只在分辨率变化时发生一次，不是每帧）
+        val pixels = if (scratch != null && scratch.size >= needed) scratch else IntArray(needed)
+
+        bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+
+        val gray = IntArray(needed)
+        val argb = if (wantArgb) IntArray(needed) else null
+        for (i in 0 until needed) {
+            val p = pixels[i]
+            val r = (p shr 16) and 0xFF
+            val g = (p shr 8) and 0xFF
+            val b = p and 0xFF
+            // ITU-R BT.601 亮度加权，与 bitmapToGray / ModelRunner.luma 口径一致
+            gray[i] = (299 * r + 587 * g + 114 * b) / 1000
+            argb?.set(i, p)
+        }
+        return GrayArgb(gray, argb, pixels)
+    }
+
+    /**
+     * [grayAndArgb] 的返回结果。
+     *
+     * @param gray 灰度图（0~255，行优先，长度 = 宽×高）
+     * @param argb ARGB 像素（每像素高 8 位 alpha、低 24 位 RGB）；
+     *   `wantArgb = false` 时为 null
+     * @param scratch 本次实际使用的取数缓冲 —— 调用方应保存下来，下一帧传回去复用
+     */
+    class GrayArgb(val gray: IntArray, val argb: IntArray?, val scratch: IntArray)
+
+    /**
      * 按旋转角度矫正位图。
      *
      * **内存约定**：若确实产生了新的位图对象，会**回收传入的源位图**；

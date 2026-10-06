@@ -8,6 +8,7 @@ import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
+import android.os.SystemClock
 import android.util.AttributeSet
 import android.util.Log
 import android.view.View
@@ -50,6 +51,15 @@ class CompositionOverlay @JvmOverloads constructor(
          *   "我明明套进去了它却说没对准"（或反过来）。两处都是 0.12。
          */
         private const val ALIGN_RING_RATIO = 0.12f
+
+        /**
+         * 「引导目标更新」日志的最小间隔（毫秒，2026-10-06）。
+         *
+         * 调用方跑在 60fps 显示层上（白点位置每显示帧都会变一点），
+         * 不节流会把 logcat 刷爆。800ms 既保留"能看到白点在跟随"的排查价值，
+         * 又不至于挤掉真正有用的 W/E；对齐状态的**跳变**不受此限（永远立刻打）。
+         */
+        private const val GUIDE_LOG_THROTTLE_MS = 800L
 
         /**
          * 底部安全区比例（2026-09-24 真机反馈修复）：预览是全屏铺到底的，
@@ -127,6 +137,17 @@ class CompositionOverlay @JvmOverloads constructor(
     // 中间连线；移动手机让白点套进圆圈即对齐变绿。
     private var currentBox: SubjectBox? = null
     private var targetBox: SubjectBox? = null
+
+    /**
+     * 「引导目标更新」日志的上次打印时刻（★ 节流，2026-10-06）。
+     *
+     * ★★ 为什么必须加：白点/圆圈的调用方自 2026-10-06 起跑在 **60fps 显示层**上
+     *   （见 `MainActivity.stepGuideDisplay`）。原来这行 `Log.d` 是"每次变化就打一条"，
+     *   在 60fps 下每秒能刷出几十条 —— 既把 logcat 冲掉（真机排查时最有用的 W/E 会被挤走），
+     *   又白费 CPU（Kotlin 字符串模板无论如何都会求值）。
+     *   这与项目自身「禁止在每帧回调里打日志」的规矩是同一件事。
+     */
+    private var lastGuideLogAtMs = 0L
 
     // ★ 水平校正条（2026-09-30，对齐 Doka/Mola）：
     // rollDeg = 手机绕镜头光轴的倾斜角（来自 LevelMonitor）；visible=false 时不画。
@@ -780,7 +801,13 @@ class CompositionOverlay @JvmOverloads constructor(
         targetBox = target
         val alignmentChanged = guideFrameAligned != aligned
         guideFrameAligned = aligned
-        Log.d(TAG, "引导目标更新: 当前=$current, 目标=$target, 对齐=$aligned")
+        // ★ 节流（2026-10-06）：调用方跑在 60fps 显示层上，不能每次变化都打日志。
+        //   对齐状态的**跳变**必须立刻可见（那是关键里程碑），位置微动则按 800ms 采样。
+        val now = SystemClock.elapsedRealtime()
+        if (alignmentChanged || now - lastGuideLogAtMs >= GUIDE_LOG_THROTTLE_MS) {
+            lastGuideLogAtMs = now
+            Log.d(TAG, "引导目标更新: 当前=$current, 目标=$target, 对齐=$aligned")
+        }
         if (alignmentChanged) {
             updateBreatheAnimation(aligned)
         }

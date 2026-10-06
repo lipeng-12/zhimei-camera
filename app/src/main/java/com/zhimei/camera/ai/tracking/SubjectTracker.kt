@@ -56,8 +56,16 @@ object SubjectTracker {
         val phase: Phase,
         /** 当前应显示的主体框；`HIDDEN` 时为 null */
         val box: SubjectBox?,
-        /** 连续跟丢帧数 */
-        val missFrames: Int
+        /** 连续跟丢帧数（★ 仅用于日志/诊断；判定用的是时长，见 [LOST_TIMEOUT_MS]） */
+        val missFrames: Int,
+        /**
+         * 本段连续跟丢的**起始时刻**（毫秒，单调时钟）；0 = 当前没有在跟丢。
+         *
+         * ★ 2026-10-06 补上：原来"跟丢超时"是按**帧数**算的（6 帧 ≈ 3 秒 @500ms）。
+         *   分析提速到 ~150ms 一帧之后，6 帧只有 0.9 秒 —— **容错窗口缩水到不足三分之一**，
+         *   表现为"主体框比原来更容易突然消失"。帧率可变时，任何"N 帧"都必须换成"T 毫秒"。
+         */
+        val missSinceMs: Long = 0L
     ) {
         companion object {
             /** 初始状态：未见过任何主体，隐藏 */
@@ -65,28 +73,37 @@ object SubjectTracker {
         }
     }
 
-    /** 跟丢容错帧数：连续跟丢超过该值才隐藏（约 3 秒，按 500ms/帧） */
-    const val LOST_TIMEOUT_FRAMES = 6
+    /**
+     * 跟丢容错时长（毫秒）：连续跟丢超过该时长才隐藏。
+     *
+     * ★ 2026-10-06 由 `LOST_TIMEOUT_FRAMES = 6`（≈3 秒 @500ms/帧）改为等价的时长。
+     *   为什么必须改：分析间隔是**自适应**的（引导中 ~150ms、空闲 500ms），
+     *   按帧数算的话同一个常数在不同档位下代表的真实时长差 3 倍。
+     */
+    const val LOST_TIMEOUT_MS = 3000L
 
     /**
      * 更新跟踪状态（纯函数）。
      *
      * @param prev      上一帧状态
      * @param detection 本帧检测结果（主体框，null 表示跟丢）
+     * @param nowMs     本帧的单调时间戳（毫秒）—— 用于按**时长**判定跟丢超时
      */
-    fun update(prev: State, detection: SubjectBox?): State {
+    fun update(prev: State, detection: SubjectBox?, nowMs: Long): State {
         if (detection != null) {
             // 检测成功：立即恢复跟踪，清零跟丢计数
-            return State(Phase.TRACKING, box = detection, missFrames = 0)
+            return State(Phase.TRACKING, box = detection, missFrames = 0, missSinceMs = 0L)
         }
         // 检测失败（跟丢）
         val miss = prev.missFrames + 1
-        return if (miss >= LOST_TIMEOUT_FRAMES) {
+        // 刚开始跟丢：记下起点（现在是 0 说明上一帧还是 TRACKING）
+        val since = if (prev.missSinceMs == 0L) nowMs else prev.missSinceMs
+        return if (nowMs - since >= LOST_TIMEOUT_MS) {
             // 连续跟丢超时：彻底隐藏
-            State(Phase.HIDDEN, box = null, missFrames = miss)
+            State(Phase.HIDDEN, box = null, missFrames = miss, missSinceMs = since)
         } else {
             // 容错期内：保持最后位置，不闪
-            State(Phase.LOST, box = prev.box, missFrames = miss)
+            State(Phase.LOST, box = prev.box, missFrames = miss, missSinceMs = since)
         }
     }
 }

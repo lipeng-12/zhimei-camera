@@ -4,8 +4,6 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.os.SystemClock
 import android.util.Log
-import androidx.camera.core.ImageProxy
-import com.zhimei.camera.camera.FrameConverter
 
 /**
  * 场景分类器 —— 基于 TensorFlow Lite 的场景识别。
@@ -424,53 +422,49 @@ class SceneClassifier(private val context: Context) {
     }
 
     /**
-     * 分析 ImageProxy 图像，返回场景结果。
+     * 分析**已转好的位图**，返回场景结果（2026-10-06 提速）。
      *
-     * 返回 `null` 表示本帧分析未成功（图像转换失败或推理异常），调用方应跳过本帧。
+     * 返回 `null` 表示本帧分析未成功（推理异常），调用方应跳过本帧；
      * 模型不可用时返回 UNKNOWN（而非 null），以区分"识别不出"与"处理失败"。
+     *
+     * ## ★★ 为什么从"收 ImageProxy"改成"收 Bitmap"（真机实测的病根）
+     * 原来本方法自己又调了一次 `FrameConverter.imageProxyToBitmap`，
+     * 而**同一帧** `MainActivity.analyzeSubjects` 也要转一次 —— 也就是说
+     * **同一帧被转了两遍全尺寸位图**，每遍含一次 RGBA 拷贝 **加**一次 720×1280 的
+     * 软件旋转（`Bitmap.createBitmap(...matrix...)`）。真机实测这两遍合计吃掉约 **40~60ms**，
+     * 而整条分析链路一帧总共才 ~385ms，白扔掉的这一份占了六分之一。
+     * 现在由调用方（帧分析链路）转**一次**，本方法复用。
+     *
+     * ## 内存约定（★ 与旧版相反，容易踩）
+     * 本方法**不回收**传入的位图 —— 它由调用方统一回收。
+     * 若沿用旧的"自己转、自己回收"，两处共用同一个位图时就会**双重回收**（use-after-recycle 崩溃）。
+     *
+     * ## 失败与降级路径（都保留）
+     * - 模型未加载 → 提前返回 `simulateClassification()`（**不再白白转一张图**，
+     *   这是 2026-09-19 体检雷 3 修过的行为，改造后依然成立）
+     * - 推理异常 → 返回 `null`，调用方跳过本帧
      */
-    fun analyzeImage(imageProxy: ImageProxy): SceneResult? {
+    fun analyze(bitmap: Bitmap): SceneResult? {
         val startedAt = SystemClock.elapsedRealtime()
-        // ★ 位图在 try **之外**声明、在 finally 里回收（2026-09-23 体检 🟠-B2）：
-        //   若在 try 内声明，异常时 catch 作用域拿不到它 → 整帧位图（可达 MB 级）无人回收；
-        //   而这里是每 500ms 触发一次的高频路径，连续几帧异常就会叠加几十 MB 堆占用。
-        var bitmap: Bitmap? = null
         return try {
-            // ★ 先判模型、再解码（2026-09-19 体检雷 3 修复）
-            // 旧实现在这里无条件把整帧转成 Bitmap，进 classifyImage 后才发现"模型没加载"，
-            // 于是把刚解出来的位图直接丢弃 —— 每帧白做一次全尺寸 YUV 解码，白耗性能与电量；
-            // 接入真实模型后更会退化成"每帧解码两次"，性能腰斩。故提前到解码之前判断。
+            // ★ 先判模型、再干活：模型没加载就没必要往下走
             if (!isModelLoaded) {
-                Log.v(TAG, "模型未加载，直接返回 UNKNOWN（已跳过整帧解码）")
+                Log.v(TAG, "模型未加载，直接返回 UNKNOWN（已跳过整帧分析）")
                 return simulateClassification()
             }
 
-            // 将 ImageProxy 转换为 Bitmap（统一走 FrameConverter，不再各写一份）
-            bitmap = FrameConverter.imageProxyToBitmap(imageProxy)
-            val bmp = bitmap
-            if (bmp == null) {
-                Log.e(TAG, "图像转换失败: ${imageProxy.width}x${imageProxy.height}, " +
-                        "planes=${imageProxy.planes.size}")
-                return null
-            }
-
-            // 进行分类
-            val result = classifyImage(bmp)
+            val result = classifyImage(bitmap)
 
             val resultText = if (result == null) {
                 "null"
             } else {
                 "${result.sceneType.displayName}(${result.getConfidencePercent()}%)"
             }
-            Log.v(TAG, "单帧分析结束: 耗时=${SystemClock.elapsedRealtime() - startedAt}ms, 结果=$resultText")
+            Log.v(TAG, "单帧场景分析结束: 耗时=${SystemClock.elapsedRealtime() - startedAt}ms, 结果=$resultText")
             result
         } catch (e: Throwable) {
-            Log.e(TAG, "图像分析失败（耗时=${SystemClock.elapsedRealtime() - startedAt}ms）", e)
+            Log.e(TAG, "场景分析失败（耗时=${SystemClock.elapsedRealtime() - startedAt}ms）", e)
             null
-        } finally {
-            // 正常返回 / 提前 return / 异常，三条路径都在这里回收
-            val b = bitmap
-            if (b != null && !b.isRecycled) b.recycle()
         }
     }
 
