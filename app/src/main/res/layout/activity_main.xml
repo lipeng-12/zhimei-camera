@@ -96,7 +96,7 @@
             android:minWidth="64dp"
             android:paddingStart="14dp"
             android:paddingEnd="14dp"
-            android:text="@string/shooting_mode_auto"
+            android:text="@string/shooting_mode_portrait"
             android:textColor="@color/white"
             android:textSize="13sp"
             android:textStyle="bold" />
