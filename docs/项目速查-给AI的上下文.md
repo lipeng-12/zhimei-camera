@@ -678,7 +678,7 @@
 
 ## 三、真机调试
 
-- 设备（2026-09-21 起）：`IVMBDUKNORAUAIC6`，Redmi 22041211AC / Android 14 / arm64。adb 在 `C:/android/sdk/platform-tools/adb.exe`。
+- 设备（2026-09-21 起）：`XXXXDEVICEID`，Redmi 22041211AC / Android 14 / arm64。adb 在 `C:/android/sdk/platform-tools/adb.exe`。
 - 常用：`adb devices` →（offline 时 `adb reconnect offline`）→ `adb install -r app-debug.apk` →
   `adb logcat -c` → `adb shell am start -n com.zhimei.camera/.MainActivity` → `adb logcat -d | grep -E "FATAL|加载成功|降级"`。
 - 抓崩溃：`adb logcat -d -b crash`。
@@ -721,7 +721,7 @@
   下一次 cmd 打开同名文件就失败。
   → 绕过办法：用工作区的 **`verify-run.js`**（环境设置与 build.js 完全一致，但**日志名带时间戳**）。
 - ★★ **绝不要用 `cd /c/zhimei && gradle.bat …` 这种命令行方式**（2026-09-23 实测踩坑）：
-  **bash 的 `cd` 会解析 junction**，Gradle 最终拿到的是含中文的真实路径（`C:\Users\李鹏 鹏\Desktop\智美相机`）
+  **bash 的 `cd` 会解析 junction**，Gradle 最终拿到的是含中文的真实路径（`C:\Users\<用户名>\Desktop\智美相机`）
   → 测试 worker 的 classpath argfile 含中文 → **33 个测试类全部 `ClassNotFoundException`**
   （Gradle 会报"测试失败"，极易误判成代码被改坏了）。
   正确姿势只有一种：**由 Node 传 `cwd: 'C:\\zhimei'`**（Windows CreateProcess 原样传递，不解析 junction）。

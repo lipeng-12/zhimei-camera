@@ -29,8 +29,8 @@ set -uo pipefail
 # 本机 bash 的 PATH 不完整，需手动补齐 coreutils
 export PATH="/usr/bin:/bin:/usr/local/bin:$PATH"
 
-GH="/c/Users/李鹏 鹏/AppData/Local/Programs/GitHubCLI/gh.exe"
-PROJECT_DIR="/c/Users/李鹏 鹏/Desktop/智美相机"
+GH="/c/Users/<用户名>/AppData/Local/Programs/GitHubCLI/gh.exe"
+PROJECT_DIR="/c/Users/<用户名>/Desktop/智美相机"
 
 TOKEN="${1:-}"
 REPO_NAME="${2:-zhimei-camera}"
