@@ -19,3 +19,17 @@ Thumbs.db
 *.jks
 *.keystore
 keystore.properties
+
+# 构建日志 / 产物（仓库只放源码，不放构建输出）
+*.log
+*.apk
+*.aab
+*.hprof
+
+# 本地内部流程文档（含账号/令牌操作说明，不适合公开）
+P0-GitHub上传-续传指南.md
+
+# 本机环境
+local.properties
+.env
+.local/
